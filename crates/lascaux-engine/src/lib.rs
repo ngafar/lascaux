@@ -64,27 +64,61 @@ fn invalid_command(error: serde_json::Error) -> EngineError {
     EngineError::InvalidCommand(error.to_string())
 }
 
+/// One state of a session's document.
+///
+/// Two equal revisions from one session name the same document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Revision(u64);
+
+#[derive(Debug)]
+struct State {
+    document: Document,
+    revision: Revision,
+}
+
 /// A document plus the undo stack and the redo stack.
 #[derive(Debug)]
 pub struct Session {
-    document: Document,
-    undo: Vec<Document>,
-    redo: Vec<Document>,
+    current: State,
+    undo: Vec<State>,
+    redo: Vec<State>,
+    next_revision: u64,
 }
 
 impl Session {
     /// Starts a session whose undo and redo stacks are empty.
     pub fn new(document: Document) -> Self {
         Self {
-            document,
+            current: State {
+                document,
+                revision: Revision(0),
+            },
             undo: Vec::new(),
             redo: Vec::new(),
+            next_revision: 1,
         }
     }
 
     /// Returns the current document.
     pub fn document(&self) -> &Document {
-        &self.document
+        &self.current.document
+    }
+
+    /// Returns the revision of the current document.
+    ///
+    /// A successful edit gives a revision this session never returned before.
+    /// Undo and redo return the revision the restored document had.
+    /// A failed command keeps the revision.
+    pub fn revision(&self) -> Revision {
+        self.current.revision
+    }
+
+    /// Makes `document` current with empty undo and redo stacks and a revision
+    /// this session never returned before.
+    pub fn replace_document(&mut self, document: Document) {
+        self.current = self.fresh(document);
+        self.undo.clear();
+        self.redo.clear();
     }
 
     /// Applies `command` to the current document.
@@ -100,12 +134,11 @@ impl Session {
     /// Undo and redo exchange the current document with the previous or next one.
     /// An empty stack returns [`EngineError::EmptyHistory`].
     pub fn execute(&mut self, command: Command) -> Result<(), EngineError> {
+        let document = self.document();
         let next = match command {
-            Command::Resize { width, height } => resize(&self.document, width, height)?,
-            Command::Rotate { degrees } => {
-                rotate_clockwise(&self.document, quarter_turns(degrees)?)
-            }
-            Command::GaussianBlur { radius } => gaussian_blur(&self.document, radius)?,
+            Command::Resize { width, height } => resize(document, width, height)?,
+            Command::Rotate { degrees } => rotate_clockwise(document, quarter_turns(degrees)?),
+            Command::GaussianBlur { radius } => gaussian_blur(document, radius)?,
             Command::Undo => return self.undo(),
             Command::Redo => return self.redo(),
         };
@@ -113,8 +146,15 @@ impl Session {
         Ok(())
     }
 
+    fn fresh(&mut self, document: Document) -> State {
+        let revision = Revision(self.next_revision);
+        self.next_revision += 1;
+        State { document, revision }
+    }
+
     fn commit(&mut self, next: Document) {
-        self.undo.push(replace(&mut self.document, next));
+        let next = self.fresh(next);
+        self.undo.push(replace(&mut self.current, next));
         self.redo.clear();
     }
 
@@ -122,7 +162,7 @@ impl Session {
         let Some(previous) = self.undo.pop() else {
             return Err(EngineError::EmptyHistory);
         };
-        self.redo.push(replace(&mut self.document, previous));
+        self.redo.push(replace(&mut self.current, previous));
         Ok(())
     }
 
@@ -130,7 +170,7 @@ impl Session {
         let Some(next) = self.redo.pop() else {
             return Err(EngineError::EmptyHistory);
         };
-        self.undo.push(replace(&mut self.document, next));
+        self.undo.push(replace(&mut self.current, next));
         Ok(())
     }
 }
