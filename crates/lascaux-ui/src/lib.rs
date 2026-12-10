@@ -3,7 +3,7 @@
 //! The window shows the current document. Resize, rotate, blur, undo, and redo
 //! call [`Session::execute`].
 
-use lascaux_engine::{Command, Document, Rgba, Session};
+use lascaux_engine::{Command, Document, Revision, Rgba, Session};
 
 struct LascauxApp {
     session: Session,
@@ -11,7 +11,13 @@ struct LascauxApp {
     height_text: String,
     radius_text: String,
     status: String,
-    texture: Option<egui::TextureHandle>,
+    texture: Option<CanvasTexture>,
+}
+
+/// The uploaded image of the document at `revision`.
+struct CanvasTexture {
+    revision: Revision,
+    handle: egui::TextureHandle,
 }
 
 impl LascauxApp {
@@ -141,8 +147,8 @@ impl LascauxApp {
     }
 
     fn paint_document(&mut self, ui: &mut egui::Ui) {
-        let width = self.session.document().width();
-        let height = self.session.document().height();
+        let document = self.session.document();
+        let (width, height) = (document.width(), document.height());
         let max_side = ui.ctx().input(|input| input.max_texture_side);
         if width as usize > max_side || height as usize > max_side {
             self.texture = None;
@@ -150,24 +156,28 @@ impl LascauxApp {
             return;
         }
 
-        let bytes = self.session.document().composite_rgba8();
-        let image =
-            egui::ColorImage::from_rgba_unmultiplied([width as usize, height as usize], &bytes);
+        let revision = self.session.revision();
         let options = egui::TextureOptions::NEAREST;
-        if let Some(texture) = &mut self.texture {
-            texture.set(image, options);
-        } else {
-            self.texture = Some(ui.ctx().load_texture("document", image, options));
-        }
+        let texture = match &mut self.texture {
+            Some(texture) if texture.revision == revision => texture,
+            Some(texture) => {
+                texture.handle.set(document_image(document), options);
+                texture.revision = revision;
+                texture
+            }
+            None => self.texture.insert(CanvasTexture {
+                revision,
+                handle: ui
+                    .ctx()
+                    .load_texture("document", document_image(document), options),
+            }),
+        };
 
         let scale = canvas_scale(width, height, ui.available_size());
-        let texture = self.texture.as_ref().expect("document texture");
-        ui.add(egui::Image::from_texture(texture).fit_to_original_size(scale));
+        ui.add(egui::Image::from_texture(&texture.handle).fit_to_original_size(scale));
     }
-}
 
-impl eframe::App for LascauxApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn show(&mut self, ui: &mut egui::Ui) {
         egui::Panel::top("menu").show(ui, |ui| self.menu(ui));
         egui::Panel::left("controls")
             .resizable(true)
@@ -175,6 +185,17 @@ impl eframe::App for LascauxApp {
             .show(ui, |ui| self.controls(ui));
         egui::CentralPanel::default().show(ui, |ui| self.paint_document(ui));
     }
+}
+
+impl eframe::App for LascauxApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.show(ui);
+    }
+}
+
+fn document_image(document: &Document) -> egui::ColorImage {
+    let size = [document.width() as usize, document.height() as usize];
+    egui::ColorImage::from_rgba_unmultiplied(size, &document.composite_rgba8())
 }
 
 /// Opens the desktop window and runs until it closes.
@@ -271,6 +292,58 @@ mod tests {
     fn canvas_size(app: &LascauxApp) -> (u32, u32) {
         let document = app.session.document();
         (document.width(), document.height())
+    }
+
+    /// Runs one frame and returns the images uploaded for textures other than the font atlas.
+    fn frame_uploads(ctx: &egui::Context, app: &mut LascauxApp) -> Vec<egui::ColorImage> {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(960.0, 640.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| app.show(ui));
+        let uploads = output
+            .textures_delta
+            .set
+            .drain()
+            .filter(|(id, _)| *id != egui::TextureId::default())
+            .flat_map(|(_, deltas)| deltas)
+            .map(|delta| {
+                let egui::ImageData::Color(image) = delta.image;
+                (*image).clone()
+            })
+            .collect();
+        output.drop_without_applying_deltas();
+        uploads
+    }
+
+    fn document_pixels(app: &LascauxApp) -> egui::ColorImage {
+        let document = app.session.document();
+        let size = [document.width() as usize, document.height() as usize];
+        egui::ColorImage::from_rgba_unmultiplied(size, &document.composite_rgba8())
+    }
+
+    #[test]
+    fn canvas_texture_uploads_only_when_the_document_changes() {
+        let ctx = egui::Context::default();
+        let mut app = LascauxApp::new();
+
+        assert_eq!(frame_uploads(&ctx, &mut app), [document_pixels(&app)]);
+        assert_eq!(frame_uploads(&ctx, &mut app), []);
+
+        app.rotate();
+        assert_eq!(frame_uploads(&ctx, &mut app), [document_pixels(&app)]);
+        assert_eq!(frame_uploads(&ctx, &mut app), []);
+
+        app.undo();
+        assert_eq!(frame_uploads(&ctx, &mut app), [document_pixels(&app)]);
+        assert_eq!(frame_uploads(&ctx, &mut app), []);
+
+        app.undo();
+        assert!(!app.status.is_empty());
+        assert_eq!(frame_uploads(&ctx, &mut app), []);
     }
 
     #[test]
