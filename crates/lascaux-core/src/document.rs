@@ -219,7 +219,7 @@ impl Document {
     ///
     /// A hidden layer is skipped. A visible layer uses source-over with its opacity
     /// and each pixel's alpha. One visible, fully opaque layer copies its pixels.
-    pub(crate) fn composite_rgba8(&self) -> Vec<u8> {
+    pub fn composite_rgba8(&self) -> Vec<u8> {
         let len = self.layers[0].pixels.len();
         let mut pixels = vec![Rgba::TRANSPARENT; len];
         for layer in &self.layers {

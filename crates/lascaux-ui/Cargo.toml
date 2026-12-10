@@ -6,6 +6,8 @@ publish.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+eframe = "0.38"
+egui = "0.38"
 lascaux-engine = { path = "../lascaux-engine" }
 
 [lints]

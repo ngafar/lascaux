@@ -2,7 +2,13 @@
 
 Lascaux is a raster image editor. The editing engine is a library. The desktop, the browser, and the CLI are clients of the editing engine.
 
-`lascaux-core` resizes, rotates, and blurs a document. It opens a document from PNG bytes and exports a document to PNG bytes. `lascaux-engine` runs resize, rotate, and blur as commands and can undo and redo them. `lascaux-cli` runs those three edits, a JSON command, and a workflow file. The window is still not implemented.
+`lascaux-core` resizes, rotates, and blurs a document. It opens a document from PNG bytes and exports a document to PNG bytes. `lascaux-engine` runs resize, rotate, and blur as commands and can undo and redo them. `lascaux-cli` runs those three edits, a JSON command, and a workflow file.
+
+## Desktop
+
+`lascaux` opens a window on the current document. The window sends resize, rotate, blur, undo, and redo to the session. The browser package is still not served.
+
+`cargo run -p lascaux` opens the window.
 
 ## CLI
 
