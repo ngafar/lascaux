@@ -5,6 +5,38 @@ use lascaux_engine::{Document, Revision};
 /// Zoom limits in device pixels per document pixel.
 const MIN_ZOOM: f32 = 0.01;
 const MAX_ZOOM: f32 = 128.0;
+/// Levels the Zoom tool steps through, ascending, `MIN_ZOOM` first and `MAX_ZOOM` last.
+const ZOOM_STOPS: &[f32] = &[
+    0.01,
+    0.02,
+    0.03,
+    0.04,
+    0.05,
+    1.0 / 16.0,
+    1.0 / 12.0,
+    1.0 / 8.0,
+    1.0 / 6.0,
+    1.0 / 4.0,
+    1.0 / 3.0,
+    1.0 / 2.0,
+    2.0 / 3.0,
+    1.0,
+    2.0,
+    3.0,
+    4.0,
+    5.0,
+    6.0,
+    7.0,
+    8.0,
+    12.0,
+    16.0,
+    24.0,
+    32.0,
+    48.0,
+    64.0,
+    96.0,
+    128.0,
+];
 
 /// The canvas area for one frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -21,9 +53,6 @@ pub(crate) struct View {
 }
 
 impl View {
-    /// The whole document, centered, at the largest zoom that fits. A whole number when that is at least 100%.
-    ///
-    /// `document` is the document size in pixels.
     fn fit(document: Vec2, screen: Screen) -> Self {
         let fit = (screen.rect.size() * screen.pixels_per_point / document).min_elem();
         let zoom = if fit >= 1.0 { fit.floor() } else { fit };
@@ -39,6 +68,31 @@ impl View {
         let translation = screen.rect.center().to_vec2() - self.center.to_vec2() * scale;
         TSTransform::new(translation, scale)
     }
+
+    /// Screen points → document pixels.
+    pub fn screen_to_document(self, screen: Screen) -> TSTransform {
+        self.document_to_screen(screen).inverse()
+    }
+
+    /// Zooms to `zoom` (clamped to the limits) keeping the document point under `anchor` at `anchor`.
+    fn zoom_around(self, screen: Screen, anchor: Pos2, zoom: f32) -> Self {
+        let point = self.screen_to_document(screen).mul_pos(anchor);
+        let zoom = clamp_zoom(zoom);
+        let scale = zoom / screen.pixels_per_point;
+        Self {
+            zoom,
+            center: point - (anchor - screen.rect.center()) / scale,
+        }
+    }
+
+    /// Moves the document by `delta` screen points.
+    fn pan(self, screen: Screen, delta: Vec2) -> Self {
+        let scale = self.zoom / screen.pixels_per_point;
+        Self {
+            center: self.center - delta / scale,
+            ..self
+        }
+    }
 }
 
 fn clamp_zoom(zoom: f32) -> f32 {
@@ -49,8 +103,57 @@ fn clamp_zoom(zoom: f32) -> f32 {
     }
 }
 
-/// The cached texture for the canvas area.
+/// A zoom within 0.01% of a stop counts as that stop.
+fn stop_above(zoom: f32) -> f32 {
+    ZOOM_STOPS
+        .iter()
+        .copied()
+        .find(|&stop| stop > zoom * (1.0 + 1e-4))
+        .unwrap_or(MAX_ZOOM)
+}
+
+/// A zoom within 0.01% of a stop counts as that stop.
+fn stop_below(zoom: f32) -> f32 {
+    ZOOM_STOPS
+        .iter()
+        .copied()
+        .rev()
+        .find(|&stop| stop < zoom * (1.0 - 1e-4))
+        .unwrap_or(MIN_ZOOM)
+}
+
+/// How the canvas places the document. Never part of the document or its history.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub(crate) enum Viewport {
+    /// The whole document, centered, at the largest zoom that fits. A whole number when that is at least 100%.
+    #[default]
+    Fit,
+    Fixed(View),
+}
+
+impl Viewport {
+    /// `document` is the document size in pixels.
+    pub fn view(self, document: Vec2, screen: Screen) -> View {
+        match self {
+            Self::Fit => View::fit(document, screen),
+            Self::Fixed(view) => view,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) enum Tool {
+    #[default]
+    Hand,
+    Zoom,
+}
+
+/// Navigation state and the cached texture for the canvas area.
 pub(crate) struct Canvas {
+    viewport: Viewport,
+    tool: Tool,
+    /// Canvas area from the latest frame. None before the first frame.
+    screen: Option<Screen>,
     texture: Option<DocumentTexture>,
 }
 
@@ -62,7 +165,31 @@ struct DocumentTexture {
 
 impl Canvas {
     pub fn new() -> Self {
-        Self { texture: None }
+        Self {
+            viewport: Viewport::default(),
+            tool: Tool::default(),
+            screen: None,
+            texture: None,
+        }
+    }
+
+    pub fn fit(&mut self) {
+        self.viewport = Viewport::Fit;
+    }
+
+    pub fn actual_size(&mut self, document: &Document) {
+        let center = match self.viewport {
+            Viewport::Fit => (document_size(document) / 2.0).to_pos2(),
+            Viewport::Fixed(view) => view.center,
+        };
+        self.viewport = Viewport::Fixed(View { zoom: 1.0, center });
+    }
+
+    pub fn tool_picker(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.tool, Tool::Hand, "Hand");
+            ui.selectable_value(&mut self.tool, Tool::Zoom, "Zoom");
+        });
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui, document: &Document, revision: Revision) {
@@ -93,32 +220,133 @@ impl Canvas {
                     .load_texture("document", document_image(document), options),
             }),
         };
+        let texture = texture.handle.id();
 
-        let rect = ui.available_rect_before_wrap();
+        let available = ui.available_rect_before_wrap();
+        let line = ui.text_style_height(&egui::TextStyle::Body);
+        let (rect, status) = available.split_top_bottom_at_y(available.bottom() - line);
         let screen = Screen {
             rect,
             pixels_per_point: ui.ctx().pixels_per_point(),
         };
-        ui.allocate_rect(rect, egui::Sense::hover());
+        self.screen = Some(screen);
+
+        let (space, alt) =
+            ui.input(|input| (input.key_down(egui::Key::Space), input.modifiers.alt));
+        let tool = if space && !ui.ctx().egui_wants_keyboard_input() {
+            Tool::Hand
+        } else {
+            self.tool
+        };
+        let sense = match tool {
+            Tool::Hand => egui::Sense::drag(),
+            Tool::Zoom => egui::Sense::click(),
+        };
+        let response = ui.allocate_rect(rect, sense);
         let size = document_size(document);
-        let view = View::fit(size, screen);
+        let view = self.navigate(&response, tool, alt, screen, size);
+
+        if response.hovered() {
+            ui.ctx().set_cursor_icon(match tool {
+                Tool::Hand if response.dragged() => egui::CursorIcon::Grabbing,
+                Tool::Hand => egui::CursorIcon::Grab,
+                Tool::Zoom if alt => egui::CursorIcon::ZoomOut,
+                Tool::Zoom => egui::CursorIcon::ZoomIn,
+            });
+        }
 
         let document_rect = view
             .document_to_screen(screen)
             .mul_rect(Rect::from_min_size(Pos2::ZERO, size));
         let visible = document_rect.intersect(rect);
-        if !visible.is_positive() {
-            return;
+        if visible.is_positive() {
+            let from = visible.min - document_rect.min;
+            let to = visible.max - document_rect.min;
+            let uv = Rect::from_min_max(
+                (from / document_rect.size()).to_pos2(),
+                (to / document_rect.size()).to_pos2(),
+            );
+            ui.painter_at(rect)
+                .image(texture, visible, uv, egui::Color32::WHITE);
         }
-        let from = visible.min - document_rect.min;
-        let to = visible.max - document_rect.min;
-        let uv = Rect::from_min_max(
-            (from / document_rect.size()).to_pos2(),
-            (to / document_rect.size()).to_pos2(),
-        );
-        ui.painter_at(rect)
-            .image(texture.handle.id(), visible, uv, egui::Color32::WHITE);
+
+        ui.scope_builder(egui::UiBuilder::new().max_rect(status), |ui| {
+            ui.label(format!("{}   {width} × {height} px", percent(view.zoom)));
+        });
     }
+
+    /// Applies this frame's drag, click, wheel, and pinch, and returns the view to paint.
+    fn navigate(
+        &mut self,
+        response: &egui::Response,
+        tool: Tool,
+        alt: bool,
+        screen: Screen,
+        size: Vec2,
+    ) -> View {
+        let before = self.viewport.view(size, screen);
+        let mut view = before;
+        match tool {
+            Tool::Hand if response.dragged_by(egui::PointerButton::Primary) => {
+                view = view.pan(screen, response.drag_delta());
+            }
+            Tool::Zoom if response.clicked() => {
+                if let Some(anchor) = response.interact_pointer_pos() {
+                    let zoom = if alt {
+                        stop_below(view.zoom)
+                    } else {
+                        stop_above(view.zoom)
+                    };
+                    view = view.zoom_around(screen, anchor, zoom);
+                }
+            }
+            Tool::Hand | Tool::Zoom => {}
+        }
+        if let Some(pointer) = response.hover_pos() {
+            let speed = response
+                .ctx
+                .options(|options| options.input_options.scroll_zoom_speed);
+            let factor = response
+                .ctx
+                .input(|input| input.zoom_delta() * (speed * input.smooth_scroll_delta.y).exp());
+            if factor != 1.0 {
+                view = view.zoom_around(screen, pointer, view.zoom * factor);
+            }
+        }
+        if view != before {
+            self.viewport = Viewport::Fixed(view);
+        }
+        view
+    }
+}
+
+#[cfg(test)]
+impl View {
+    pub fn zoom(self) -> f32 {
+        self.zoom
+    }
+}
+
+#[cfg(test)]
+impl Canvas {
+    pub fn view(&self, document: &Document) -> Option<View> {
+        self.screen
+            .map(|screen| self.viewport.view(document_size(document), screen))
+    }
+
+    pub fn screen(&self) -> Option<Screen> {
+        self.screen
+    }
+
+    pub fn set_tool(&mut self, tool: Tool) {
+        self.tool = tool;
+    }
+}
+
+/// `zoom` as a percent with at most two decimals and no trailing zeros.
+fn percent(zoom: f32) -> String {
+    let text = format!("{:.2}", zoom * 100.0);
+    format!("{}%", text.trim_end_matches('0').trim_end_matches('.'))
 }
 
 fn document_size(document: &Document) -> Vec2 {
@@ -132,9 +360,39 @@ fn document_image(document: &Document) -> egui::ColorImage {
 
 #[cfg(test)]
 mod tests {
-    use egui::{Rect, pos2, vec2};
+    use egui::{Pos2, Rect, pos2, vec2};
 
-    use super::{MAX_ZOOM, MIN_ZOOM, Screen, View};
+    use super::{MAX_ZOOM, MIN_ZOOM, Screen, View, percent, stop_above, stop_below};
+
+    fn assert_within(actual: Pos2, expected: Pos2, tolerance: f32) {
+        assert!(
+            (actual - expected).length() < tolerance,
+            "({}, {}) != ({}, {})",
+            actual.x,
+            actual.y,
+            expected.x,
+            expected.y
+        );
+    }
+
+    fn assert_near(actual: Pos2, expected: Pos2) {
+        assert_within(actual, expected, 1e-3);
+    }
+
+    fn views() -> Vec<(View, Screen)> {
+        let mut views = Vec::new();
+        for pixels_per_point in [1.0, 2.0] {
+            for zoom in [MIN_ZOOM, 0.25, 1.0, 3.0, MAX_ZOOM] {
+                for center in [pos2(0.0, 0.0), pos2(150.5, 80.25), pos2(-40.0, 900.0)] {
+                    views.push((
+                        View { zoom, center },
+                        screen((30.0, 20.0), (830.0, 620.0), pixels_per_point),
+                    ));
+                }
+            }
+        }
+        views
+    }
 
     fn screen(min: (f32, f32), max: (f32, f32), pixels_per_point: f32) -> Screen {
         Screen {
@@ -156,6 +414,58 @@ mod tests {
         let two = view.document_to_screen(screen((100.0, 50.0), (300.0, 250.0), 2.0));
         assert_eq!(two.mul_pos(pos2(10.0, 5.0)), pos2(200.0, 150.0));
         assert_eq!(two.mul_pos(pos2(11.0, 5.0)), pos2(201.0, 150.0));
+    }
+
+    #[test]
+    fn screen_to_document_undoes_document_to_screen() {
+        for (view, screen) in views() {
+            let to_screen = view.document_to_screen(screen);
+            let to_document = view.screen_to_document(screen);
+            // A thousandth of a screen point or of a document pixel, whichever is larger.
+            let tolerance = 1e-3 * to_document.scaling.max(1.0);
+            for point in [pos2(0.0, 0.0), pos2(3.5, 7.25), pos2(1200.0, 800.0)] {
+                assert_within(
+                    to_document.mul_pos(to_screen.mul_pos(point)),
+                    point,
+                    tolerance,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn zoom_around_keeps_the_anchored_document_point_still() {
+        for (view, screen) in views() {
+            let anchor = pos2(97.0, 431.5);
+            let under = view.screen_to_document(screen).mul_pos(anchor);
+            for (requested, expected) in [
+                (0.5, 0.5),
+                (7.0, 7.0),
+                (0.001, MIN_ZOOM),
+                (1000.0, MAX_ZOOM),
+                (f32::NAN, MIN_ZOOM),
+            ] {
+                let zoomed = view.zoom_around(screen, anchor, requested);
+                assert_eq!(zoomed.zoom(), expected);
+                assert_near(zoomed.document_to_screen(screen).mul_pos(under), anchor);
+            }
+        }
+    }
+
+    #[test]
+    fn pan_moves_every_document_point_by_the_delta() {
+        for (view, screen) in views() {
+            let delta = vec2(-37.0, 12.5);
+            let panned = view.pan(screen, delta);
+            assert_eq!(panned.zoom(), view.zoom());
+            for point in [pos2(0.0, 0.0), pos2(3.5, 7.25), pos2(1200.0, 800.0)] {
+                let before = view.document_to_screen(screen).mul_pos(point);
+                assert_near(
+                    panned.document_to_screen(screen).mul_pos(point),
+                    before + delta,
+                );
+            }
+        }
     }
 
     #[test]
@@ -200,5 +510,38 @@ mod tests {
 
         let empty = screen((5.0, 5.0), (5.0, 5.0), 1.0);
         assert_eq!(View::fit(vec2(300.0, 200.0), empty).zoom, MIN_ZOOM);
+    }
+
+    #[test]
+    fn zoom_stops_step_from_on_and_between_stops() {
+        assert_eq!(stop_above(1.0), 2.0);
+        assert_eq!(stop_below(1.0), 2.0 / 3.0);
+        assert_eq!(stop_above(1.0 / 3.0), 1.0 / 2.0);
+        assert_eq!(stop_below(1.0 / 3.0), 1.0 / 4.0);
+        assert_eq!(stop_above(0.333_333_3), 1.0 / 2.0);
+
+        assert_eq!(stop_above(9.5), 12.0);
+        assert_eq!(stop_below(9.5), 8.0);
+        assert_eq!(stop_above(0.07), 1.0 / 12.0);
+        assert_eq!(stop_below(0.07), 1.0 / 16.0);
+    }
+
+    #[test]
+    fn zoom_stops_saturate_at_the_limits() {
+        assert_eq!(stop_above(MAX_ZOOM), MAX_ZOOM);
+        assert_eq!(stop_above(100.0), MAX_ZOOM);
+        assert_eq!(stop_below(MIN_ZOOM), MIN_ZOOM);
+        assert_eq!(stop_below(0.015), MIN_ZOOM);
+        assert_eq!(stop_below(MAX_ZOOM), 96.0);
+        assert_eq!(stop_above(MIN_ZOOM), 0.02);
+    }
+
+    #[test]
+    fn status_shows_the_zoom_as_a_short_percent() {
+        assert_eq!(percent(1.0), "100%");
+        assert_eq!(percent(1.0 / 3.0), "33.33%");
+        assert_eq!(percent(12.5), "1250%");
+        assert_eq!(percent(1.0 / 16.0), "6.25%");
+        assert_eq!(percent(MIN_ZOOM), "1%");
     }
 }
