@@ -37,6 +37,8 @@ const ZOOM_STOPS: &[f32] = &[
     96.0,
     128.0,
 ];
+/// Side of one checkerboard cell in points.
+const CHECKER_CELL: f32 = 8.0;
 
 /// The canvas area for one frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -148,13 +150,14 @@ pub(crate) enum Tool {
     Zoom,
 }
 
-/// Navigation state and the cached texture for the canvas area.
+/// Navigation state and the cached textures for the canvas area.
 pub(crate) struct Canvas {
     viewport: Viewport,
     tool: Tool,
     /// Canvas area from the latest frame. None before the first frame.
     screen: Option<Screen>,
     texture: Option<DocumentTexture>,
+    checkerboard: Option<egui::TextureHandle>,
 }
 
 /// The uploaded image of the document at `revision`.
@@ -170,6 +173,7 @@ impl Canvas {
             tool: Tool::default(),
             screen: None,
             texture: None,
+            checkerboard: None,
         }
     }
 
@@ -262,12 +266,20 @@ impl Canvas {
         if visible.is_positive() {
             let from = visible.min - document_rect.min;
             let to = visible.max - document_rect.min;
+            let painter = ui.painter_at(rect);
+            let checkerboard = self
+                .checkerboard
+                .get_or_insert_with(|| checkerboard(ui.ctx()));
+            let cells = Rect::from_min_max(
+                (from / (2.0 * CHECKER_CELL)).to_pos2(),
+                (to / (2.0 * CHECKER_CELL)).to_pos2(),
+            );
+            painter.image(checkerboard.id(), visible, cells, egui::Color32::WHITE);
             let uv = Rect::from_min_max(
                 (from / document_rect.size()).to_pos2(),
                 (to / document_rect.size()).to_pos2(),
             );
-            ui.painter_at(rect)
-                .image(texture, visible, uv, egui::Color32::WHITE);
+            painter.image(texture, visible, uv, egui::Color32::WHITE);
         }
 
         ui.scope_builder(egui::UiBuilder::new().max_rect(status), |ui| {
@@ -341,6 +353,10 @@ impl Canvas {
     pub fn set_tool(&mut self, tool: Tool) {
         self.tool = tool;
     }
+
+    pub fn document_texture(&self) -> Option<egui::TextureId> {
+        self.texture.as_ref().map(|texture| texture.handle.id())
+    }
 }
 
 /// `zoom` as a percent with at most two decimals and no trailing zeros.
@@ -356,6 +372,14 @@ fn document_size(document: &Document) -> Vec2 {
 fn document_image(document: &Document) -> egui::ColorImage {
     let size = [document.width() as usize, document.height() as usize];
     egui::ColorImage::from_rgba_unmultiplied(size, &document.composite_rgba8())
+}
+
+/// Two by two cells. The texture repeats, so one texel covers one cell.
+fn checkerboard(ctx: &egui::Context) -> egui::TextureHandle {
+    let light = egui::Color32::WHITE;
+    let dark = egui::Color32::from_gray(204);
+    let image = egui::ColorImage::new([2, 2], vec![light, dark, dark, light]);
+    ctx.load_texture("checkerboard", image, egui::TextureOptions::NEAREST_REPEAT)
 }
 
 #[cfg(test)]

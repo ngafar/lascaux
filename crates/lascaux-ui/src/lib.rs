@@ -684,7 +684,7 @@ mod tests {
     }
 
     struct Frame {
-        /// Images uploaded for textures other than the font atlas.
+        /// Images uploaded for the document texture.
         uploads: Vec<egui::ColorImage>,
         commands: Vec<egui::ViewportCommand>,
     }
@@ -696,11 +696,12 @@ mod tests {
         ));
         let ctx = app.ctx.clone();
         let mut output = ctx.run_ui(input, |ui| app.show(ui));
+        let document_texture = app.canvas.document_texture();
         let uploads = output
             .textures_delta
             .set
             .drain()
-            .filter(|(id, _)| *id != egui::TextureId::default())
+            .filter(|(id, _)| Some(*id) == document_texture)
             .flat_map(|(_, deltas)| deltas)
             .map(|delta| {
                 let egui::ImageData::Color(image) = delta.image;
@@ -1296,6 +1297,30 @@ mod tests {
         assert_eq!(app.status, EngineError::EmptyHistory.to_string());
         app.redo();
         assert_eq!(current(&app), edited);
+    }
+
+    #[test]
+    fn export_after_navigating_keeps_transparent_pixels_transparent() {
+        let (mut app, platform) = app();
+        frame_uploads(&mut app);
+        let transparent = |pixels: &[u8]| pixels.chunks(4).filter(|pixel| pixel[3] == 0).count();
+        assert!(transparent(&app.session.document().composite_rgba8()) > 0);
+        let (_, screen) = placement(&app);
+        let point = screen.rect.center() + egui::vec2(10.0, -10.0);
+
+        pinch(&mut app, point, 0.5);
+        drag(&mut app, point, point + egui::vec2(30.0, 10.0), true);
+        app.canvas.set_tool(Tool::Zoom);
+        click(&mut app, point, egui::Modifiers::ALT);
+        app.export();
+
+        let (_, bytes, _reply) = platform.take_export();
+        let exported = document_from_png(&bytes).unwrap();
+        assert_eq!(snapshot(&exported), current(&app));
+        assert_eq!(
+            transparent(&exported.composite_rgba8()),
+            transparent(&app.session.document().composite_rgba8())
+        );
     }
 
     #[test]
