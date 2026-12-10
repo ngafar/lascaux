@@ -8,13 +8,30 @@ rust-version.workspace = true
 [dependencies]
 lascaux-ui = { path = "../../crates/lascaux-ui" }
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+pollster = "1"
+rfd = "0.18"
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "0.3.107"
 wasm-bindgen = "0.2.130"
 wasm-bindgen-futures = "0.4.80"
 web-sys = { version = "0.3.107", features = [
+    "BeforeUnloadEvent",
+    "Blob",
+    "BlobPropertyBag",
     "Document",
     "Element",
+    "Event",
+    "EventTarget",
+    "File",
+    "FileList",
+    "HtmlAnchorElement",
     "HtmlCanvasElement",
+    "HtmlElement",
+    "HtmlInputElement",
+    "Node",
+    "Url",
     "Window",
 ] }
 

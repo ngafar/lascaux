@@ -1,5 +1,5 @@
 use lascaux_engine::{
-    Command, Document, DocumentError, EngineError, Rgba, Session, command_from_json,
+    Command, Document, DocumentError, EngineError, Revision, Rgba, Session, command_from_json,
 };
 
 fn rgba(r: u8, g: u8, b: u8, a: u8) -> Rgba {
@@ -260,6 +260,120 @@ fn resize_after_undo_discards_redo() {
     assert_eq!(
         session.execute(Command::Undo).unwrap_err(),
         EngineError::EmptyHistory
+    );
+}
+
+#[test]
+fn replace_document_clears_undo_and_redo() {
+    let mut session = Session::new(square());
+    session.execute(Command::Rotate { degrees: 90.0 }).unwrap();
+    session
+        .execute(Command::Resize {
+            width: 1,
+            height: 1,
+        })
+        .unwrap();
+    session.execute(Command::Undo).unwrap();
+
+    let replacement =
+        document_with(&[&[rgba(7, 8, 9, 255), rgba(1, 2, 3, 255), rgba(4, 5, 6, 255)]]);
+    let expected = colors(&replacement);
+    session.replace_document(replacement);
+
+    assert_eq!(colors(session.document()), expected);
+    assert_eq!(
+        session.execute(Command::Undo).unwrap_err(),
+        EngineError::EmptyHistory
+    );
+    assert_eq!(
+        session.execute(Command::Redo).unwrap_err(),
+        EngineError::EmptyHistory
+    );
+    assert_eq!(colors(session.document()), expected);
+    assert_eq!(
+        (session.document().width(), session.document().height()),
+        (3, 1)
+    );
+}
+
+#[test]
+fn revision_changes_on_success_and_holds_on_failure() {
+    let mut session = Session::new(square());
+    let start = session.revision();
+
+    assert!(session.execute(Command::Rotate { degrees: 45.0 }).is_err());
+    assert!(session.execute(Command::Undo).is_err());
+    assert!(session.execute(Command::Redo).is_err());
+    assert_eq!(session.revision(), start);
+
+    session.execute(Command::Rotate { degrees: 90.0 }).unwrap();
+    let rotated = session.revision();
+    assert_ne!(rotated, start);
+
+    session
+        .execute(Command::GaussianBlur { radius: 0.0 })
+        .unwrap();
+    let blurred = session.revision();
+    assert_ne!(blurred, start);
+    assert_ne!(blurred, rotated);
+
+    assert!(
+        session
+            .execute(Command::GaussianBlur { radius: -1.0 })
+            .is_err()
+    );
+    assert_eq!(session.revision(), blurred);
+}
+
+#[test]
+fn undo_and_redo_return_the_stored_revisions() {
+    let mut session = Session::new(square());
+    let start = session.revision();
+    session.execute(Command::Rotate { degrees: 90.0 }).unwrap();
+    let rotated = session.revision();
+    session
+        .execute(Command::Resize {
+            width: 1,
+            height: 1,
+        })
+        .unwrap();
+    let resized = session.revision();
+
+    session.execute(Command::Undo).unwrap();
+    assert_eq!(session.revision(), rotated);
+    session.execute(Command::Undo).unwrap();
+    assert_eq!(session.revision(), start);
+    session.execute(Command::Redo).unwrap();
+    assert_eq!(session.revision(), rotated);
+    session.execute(Command::Redo).unwrap();
+    assert_eq!(session.revision(), resized);
+}
+
+#[test]
+fn new_states_never_reuse_an_earlier_revision() {
+    let mut session = Session::new(square());
+    let mut seen: Vec<Revision> = vec![session.revision()];
+    session.execute(Command::Rotate { degrees: 90.0 }).unwrap();
+    seen.push(session.revision());
+    session.execute(Command::Rotate { degrees: 90.0 }).unwrap();
+    seen.push(session.revision());
+
+    session.execute(Command::Undo).unwrap();
+    session.execute(Command::Rotate { degrees: 180.0 }).unwrap();
+    let after_undo = session.revision();
+    assert!(!seen.contains(&after_undo), "{after_undo:?} in {seen:?}");
+    seen.push(after_undo);
+
+    session.replace_document(square());
+    let replaced = session.revision();
+    assert!(!seen.contains(&replaced), "{replaced:?} in {seen:?}");
+    seen.push(replaced);
+
+    session.replace_document(square());
+    let replaced_again = session.revision();
+    assert!(
+        !seen.contains(&replaced_again),
+        "{replaced_again:?} in {seen:?}"
     );
 }
 
