@@ -1,17 +1,38 @@
 //! Editor window for Lascaux.
 //!
 //! The window shows the current document. Resize, rotate, blur, undo, and redo
-//! call [`Session::execute`].
+//! call [`Session::execute`]. New and Open replace the document and its history.
+//! Open and Export reach files through the shell's [`Platform`].
 
-use lascaux_engine::{Command, Document, Revision, Rgba, Session};
+mod platform;
+
+use std::mem::replace;
+use std::sync::mpsc;
+
+use lascaux_engine::{Command, Document, Revision, Rgba, Session, document_from_png, png_bytes};
+
+pub use platform::{FileEvent, Platform, Reply};
+
+const UNTITLED: &str = "untitled.png";
 
 struct LascauxApp {
     session: Session,
+    platform: Box<dyn Platform>,
+    /// Suggested name for the next export.
+    file_name: String,
+    /// Revision last opened, created, or exported. Any other revision is unsaved.
+    saved: Revision,
     width_text: String,
     height_text: String,
     radius_text: String,
     status: String,
     texture: Option<CanvasTexture>,
+    file_task: Option<FileTask>,
+    modal: Modal,
+    ctx: egui::Context,
+    sender: mpsc::Sender<FileEvent>,
+    events: mpsc::Receiver<FileEvent>,
+    close_confirmed: bool,
 }
 
 /// The uploaded image of the document at `revision`.
@@ -20,29 +41,69 @@ struct CanvasTexture {
     handle: egui::TextureHandle,
 }
 
+/// The platform request whose [`Reply`] has not arrived. At most one at a time.
+enum FileTask {
+    Opening,
+    Exporting { revision: Revision },
+}
+
+enum Modal {
+    None,
+    NewDocument {
+        width_text: String,
+        height_text: String,
+    },
+    ConfirmDiscard(Discard),
+}
+
+/// What confirming the discard of unsaved edits does.
+enum Discard {
+    Replace {
+        document: Document,
+        file_name: String,
+    },
+    Close,
+}
+
 impl LascauxApp {
-    fn new() -> Self {
+    fn new(platform: Box<dyn Platform>, ctx: egui::Context) -> Self {
         let session = Session::new(startup_document());
+        let saved = session.revision();
         let width_text = session.document().width().to_string();
         let height_text = session.document().height().to_string();
+        let (sender, events) = mpsc::channel();
         Self {
             session,
+            platform,
+            file_name: UNTITLED.to_string(),
+            saved,
             width_text,
             height_text,
             radius_text: "1".to_string(),
             status: String::new(),
             texture: None,
+            file_task: None,
+            modal: Modal::None,
+            ctx,
+            sender,
+            events,
+            close_confirmed: false,
         }
     }
 
+    fn unsaved(&self) -> bool {
+        self.session.revision() != self.saved
+    }
+
+    fn file_menu_enabled(&self) -> bool {
+        self.file_task.is_none()
+    }
+
     fn resize(&mut self) {
-        let width = self.width_text.trim().parse::<u32>();
-        let height = self.height_text.trim().parse::<u32>();
-        let (Ok(width), Ok(height)) = (width, height) else {
-            self.status = "width and height must be whole numbers".to_string();
-            return;
-        };
-        self.execute(Command::Resize { width, height });
+        match parse_size(&self.width_text, &self.height_text) {
+            Ok((width, height)) => self.execute(Command::Resize { width, height }),
+            Err(message) => self.status = message.to_string(),
+        }
     }
 
     fn rotate(&mut self) {
@@ -72,8 +133,7 @@ impl LascauxApp {
             Ok(()) => {
                 let document = self.session.document();
                 if document.width() != width || document.height() != height {
-                    self.width_text = document.width().to_string();
-                    self.height_text = document.height().to_string();
+                    self.reset_size_fields();
                 }
                 self.status.clear();
             }
@@ -81,8 +141,166 @@ impl LascauxApp {
         }
     }
 
+    fn reset_size_fields(&mut self) {
+        let document = self.session.document();
+        self.width_text = document.width().to_string();
+        self.height_text = document.height().to_string();
+    }
+
+    fn new_document(&mut self) {
+        let document = self.session.document();
+        self.modal = Modal::NewDocument {
+            width_text: document.width().to_string(),
+            height_text: document.height().to_string(),
+        };
+        self.status.clear();
+    }
+
+    fn create_document(&mut self) {
+        let Modal::NewDocument {
+            width_text,
+            height_text,
+        } = &self.modal
+        else {
+            return;
+        };
+        let (width, height) = match parse_size(width_text, height_text) {
+            Ok(size) => size,
+            Err(message) => {
+                self.status = message.to_string();
+                return;
+            }
+        };
+        match Document::new(width, height) {
+            Ok(document) => self.offer(document, UNTITLED.to_string()),
+            Err(error) => self.status = error.to_string(),
+        }
+    }
+
+    fn open(&mut self) {
+        self.file_task = Some(FileTask::Opening);
+        self.platform.open_png(self.reply());
+    }
+
+    fn export(&mut self) {
+        match png_bytes(self.session.document()) {
+            Ok(bytes) => {
+                let revision = self.session.revision();
+                self.file_task = Some(FileTask::Exporting { revision });
+                self.platform
+                    .export_png(self.file_name.clone(), bytes, self.reply());
+            }
+            Err(error) => self.status = error.to_string(),
+        }
+    }
+
+    fn reply(&self) -> Reply {
+        Reply::new(self.sender.clone(), self.ctx.clone())
+    }
+
+    /// Handles answers from the platform until one of them opens a modal.
+    fn receive_file_events(&mut self) {
+        while matches!(self.modal, Modal::None) {
+            let Ok(event) = self.events.try_recv() else {
+                return;
+            };
+            self.file_event(event);
+        }
+    }
+
+    fn file_event(&mut self, event: FileEvent) {
+        let Some(task) = self.file_task.take() else {
+            return;
+        };
+        match (task, event) {
+            (FileTask::Opening, FileEvent::Opened { file_name, bytes }) => {
+                match document_from_png(&bytes) {
+                    Ok(document) => self.offer(document, file_name),
+                    Err(error) => self.status = format!("could not open {file_name}: {error}"),
+                }
+            }
+            (FileTask::Exporting { revision }, FileEvent::Exported { file_name }) => {
+                self.saved = revision;
+                self.file_name = file_name;
+            }
+            (_, FileEvent::Failed(message)) => self.status = message,
+            _ => {}
+        }
+    }
+
+    /// Installs `document`, or asks first when that would discard unsaved edits.
+    fn offer(&mut self, document: Document, file_name: String) {
+        if self.unsaved() {
+            self.modal = Modal::ConfirmDiscard(Discard::Replace {
+                document,
+                file_name,
+            });
+        } else {
+            self.modal = Modal::None;
+            self.install(document, file_name);
+        }
+    }
+
+    fn install(&mut self, document: Document, file_name: String) {
+        self.session.replace_document(document);
+        self.saved = self.session.revision();
+        self.file_name = file_name;
+        self.reset_size_fields();
+        self.status.clear();
+    }
+
+    fn confirm_discard(&mut self) {
+        let Modal::ConfirmDiscard(discard) = replace(&mut self.modal, Modal::None) else {
+            return;
+        };
+        match discard {
+            Discard::Replace {
+                document,
+                file_name,
+            } => self.install(document, file_name),
+            Discard::Close => {
+                self.close_confirmed = true;
+                self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+    }
+
+    fn close_modal(&mut self) {
+        self.modal = Modal::None;
+    }
+
+    /// Keeps the window open and asks first when closing would discard unsaved edits.
+    fn guard_close(&mut self, ctx: &egui::Context) {
+        let close_requested = ctx.input(|input| input.viewport().close_requested());
+        if close_requested && self.unsaved() && !self.close_confirmed {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.modal = Modal::ConfirmDiscard(Discard::Close);
+        }
+    }
+
     fn menu(&mut self, ui: &mut egui::Ui) {
         egui::MenuBar::new().ui(ui, |ui| {
+            ui.menu_button("File", |ui| {
+                let enabled = self.file_menu_enabled();
+                if ui.add_enabled(enabled, egui::Button::new("New…")).clicked() {
+                    self.new_document();
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(enabled, egui::Button::new("Open…"))
+                    .clicked()
+                {
+                    self.open();
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(enabled, egui::Button::new("Export…"))
+                    .clicked()
+                {
+                    self.export();
+                    ui.close();
+                }
+            });
             ui.menu_button("Image", |ui| {
                 if ui.button("Resize").clicked() {
                     self.resize();
@@ -114,6 +332,8 @@ impl LascauxApp {
                 let document = self.session.document();
                 (document.width(), document.height())
             };
+            let marker = if self.unsaved() { "*" } else { "" };
+            ui.label(format!("{}{marker}", self.file_name));
             ui.label(format!("{width} x {height}"));
             ui.separator();
             ui.label("Width");
@@ -177,13 +397,70 @@ impl LascauxApp {
         ui.add(egui::Image::from_texture(&texture.handle).fit_to_original_size(scale));
     }
 
+    fn modal(&mut self, ctx: &egui::Context) {
+        match &mut self.modal {
+            Modal::None => {}
+            Modal::NewDocument {
+                width_text,
+                height_text,
+            } => {
+                let status = &self.status;
+                let response = egui::Modal::new(egui::Id::unique("new-document")).show(ctx, |ui| {
+                    ui.heading("New document");
+                    ui.label("Width");
+                    ui.text_edit_singleline(width_text);
+                    ui.label("Height");
+                    ui.text_edit_singleline(height_text);
+                    if !status.is_empty() {
+                        let color = ui.visuals().error_fg_color;
+                        ui.colored_label(color, status);
+                    }
+                    ui.horizontal(|ui| {
+                        (ui.button("Create").clicked(), ui.button("Cancel").clicked())
+                    })
+                    .inner
+                });
+                let (create, cancel) = response.inner;
+                if create {
+                    self.create_document();
+                } else if cancel || response.should_close() {
+                    self.close_modal();
+                }
+            }
+            Modal::ConfirmDiscard(_) => {
+                let file_name = &self.file_name;
+                let response =
+                    egui::Modal::new(egui::Id::unique("confirm-discard")).show(ctx, |ui| {
+                        ui.label(format!("Discard unsaved changes to {file_name}?"));
+                        ui.horizontal(|ui| {
+                            (
+                                ui.button("Discard").clicked(),
+                                ui.button("Cancel").clicked(),
+                            )
+                        })
+                        .inner
+                    });
+                let (discard, cancel) = response.inner;
+                if discard {
+                    self.confirm_discard();
+                } else if cancel || response.should_close() {
+                    self.close_modal();
+                }
+            }
+        }
+    }
+
     fn show(&mut self, ui: &mut egui::Ui) {
+        self.receive_file_events();
+        self.guard_close(ui.ctx());
         egui::Panel::top("menu").show(ui, |ui| self.menu(ui));
         egui::Panel::left("controls")
             .resizable(true)
             .default_size(220.0)
             .show(ui, |ui| self.controls(ui));
         egui::CentralPanel::default().show(ui, |ui| self.paint_document(ui));
+        self.modal(ui.ctx());
+        self.platform.set_unsaved(self.unsaved());
     }
 }
 
@@ -198,9 +475,17 @@ fn document_image(document: &Document) -> egui::ColorImage {
     egui::ColorImage::from_rgba_unmultiplied(size, &document.composite_rgba8())
 }
 
+/// Parses two size fields, or returns the message to show.
+fn parse_size(width: &str, height: &str) -> Result<(u32, u32), &'static str> {
+    match (width.trim().parse(), height.trim().parse()) {
+        (Ok(width), Ok(height)) => Ok((width, height)),
+        _ => Err("width and height must be whole numbers"),
+    }
+}
+
 /// Opens the desktop window and runs until it closes.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn run() -> eframe::Result {
+pub fn run(platform: Box<dyn Platform>) -> eframe::Result {
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Lascaux")
@@ -208,7 +493,7 @@ pub fn run() -> eframe::Result {
         centered: true,
         ..Default::default()
     };
-    eframe::run_native("lascaux", native_options, app_creator())
+    eframe::run_native("lascaux", native_options, app_creator(platform))
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -221,14 +506,20 @@ pub use eframe::WebRunner;
 pub async fn run_web(
     runner: &WebRunner,
     canvas: eframe::web_sys::HtmlCanvasElement,
+    platform: Box<dyn Platform>,
 ) -> Result<(), eframe::wasm_bindgen::JsValue> {
     runner
-        .start(canvas, eframe::WebOptions::default(), app_creator())
+        .start(canvas, eframe::WebOptions::default(), app_creator(platform))
         .await
 }
 
-fn app_creator() -> eframe::AppCreator<'static> {
-    Box::new(|_creation| Ok(Box::new(LascauxApp::new())))
+fn app_creator(platform: Box<dyn Platform>) -> eframe::AppCreator<'static> {
+    Box::new(|creation| {
+        Ok(Box::new(LascauxApp::new(
+            platform,
+            creation.egui_ctx.clone(),
+        )))
+    })
 }
 
 fn startup_document() -> Document {
@@ -287,22 +578,154 @@ fn canvas_scale(width: u32, height: u32, available: egui::Vec2) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::LascauxApp;
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    use lascaux_engine::{
+        Command, Document, EngineError, PngError, Rgba, Session, document_from_png, png_bytes,
+    };
+
+    use super::{Discard, FileEvent, LascauxApp, Modal, Platform, Reply};
+
+    enum Request {
+        Open(Reply),
+        Export {
+            file_name: String,
+            bytes: Vec<u8>,
+            reply: Reply,
+        },
+    }
+
+    /// Records each request so the test can answer its reply.
+    #[derive(Clone, Default)]
+    struct FakePlatform {
+        requests: Rc<RefCell<Vec<Request>>>,
+        unsaved: Rc<Cell<bool>>,
+    }
+
+    impl Platform for FakePlatform {
+        fn open_png(&self, reply: Reply) {
+            self.requests.borrow_mut().push(Request::Open(reply));
+        }
+
+        fn export_png(&self, file_name: String, bytes: Vec<u8>, reply: Reply) {
+            self.requests.borrow_mut().push(Request::Export {
+                file_name,
+                bytes,
+                reply,
+            });
+        }
+
+        fn set_unsaved(&self, unsaved: bool) {
+            self.unsaved.set(unsaved);
+        }
+    }
+
+    impl FakePlatform {
+        fn take_open(&self) -> Reply {
+            match self.requests.borrow_mut().pop() {
+                Some(Request::Open(reply)) => reply,
+                _ => panic!("expected an open request"),
+            }
+        }
+
+        fn take_export(&self) -> (String, Vec<u8>, Reply) {
+            match self.requests.borrow_mut().pop() {
+                Some(Request::Export {
+                    file_name,
+                    bytes,
+                    reply,
+                }) => (file_name, bytes, reply),
+                _ => panic!("expected an export request"),
+            }
+        }
+    }
+
+    fn app() -> (LascauxApp, FakePlatform) {
+        let platform = FakePlatform::default();
+        let app = LascauxApp::new(Box::new(platform.clone()), egui::Context::default());
+        (app, platform)
+    }
 
     fn canvas_size(app: &LascauxApp) -> (u32, u32) {
         let document = app.session.document();
         (document.width(), document.height())
     }
 
-    /// Runs one frame and returns the images uploaded for textures other than the font atlas.
-    fn frame_uploads(ctx: &egui::Context, app: &mut LascauxApp) -> Vec<egui::ColorImage> {
-        let input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(960.0, 640.0),
-            )),
-            ..Default::default()
+    /// Size and composited RGBA bytes.
+    fn snapshot(document: &Document) -> (u32, u32, Vec<u8>) {
+        (
+            document.width(),
+            document.height(),
+            document.composite_rgba8(),
+        )
+    }
+
+    fn current(app: &LascauxApp) -> (u32, u32, Vec<u8>) {
+        snapshot(app.session.document())
+    }
+
+    fn photo() -> Document {
+        let mut document = Document::new(3, 2).unwrap();
+        let id = document.layer_ids().next().unwrap();
+        for (index, (x, y)) in [(0, 0), (1, 0), (2, 0), (0, 1), (1, 1), (2, 1)]
+            .into_iter()
+            .enumerate()
+        {
+            let step = u8::try_from(index).unwrap() * 40;
+            let pixel = Rgba {
+                r: step,
+                g: 255 - step,
+                b: 90,
+                a: 255,
+            };
+            document.set_pixel(id, x, y, pixel).unwrap();
+        }
+        document
+    }
+
+    fn photo_png() -> Vec<u8> {
+        png_bytes(&photo()).unwrap()
+    }
+
+    fn opened(file_name: &str, bytes: Vec<u8>) -> FileEvent {
+        FileEvent::Opened {
+            file_name: file_name.to_string(),
+            bytes,
+        }
+    }
+
+    /// Chooses Open, answers the request with `event`, and handles the answer.
+    fn open_with(app: &mut LascauxApp, platform: &FakePlatform, event: FileEvent) {
+        app.open();
+        platform.take_open().send(event);
+        app.receive_file_events();
+    }
+
+    fn set_new_size(app: &mut LascauxApp, width: &str, height: &str) {
+        let Modal::NewDocument {
+            width_text,
+            height_text,
+        } = &mut app.modal
+        else {
+            panic!("expected the New dialog");
         };
+        *width_text = width.to_string();
+        *height_text = height.to_string();
+    }
+
+    struct Frame {
+        /// Images uploaded for textures other than the font atlas.
+        uploads: Vec<egui::ColorImage>,
+        commands: Vec<egui::ViewportCommand>,
+    }
+
+    fn frame_with(app: &mut LascauxApp, mut input: egui::RawInput) -> Frame {
+        input.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(960.0, 640.0),
+        ));
+        let ctx = app.ctx.clone();
         let mut output = ctx.run_ui(input, |ui| app.show(ui));
         let uploads = output
             .textures_delta
@@ -315,40 +738,329 @@ mod tests {
                 (*image).clone()
             })
             .collect();
+        let commands = output
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|viewport| viewport.commands.clone())
+            .unwrap_or_default();
         output.drop_without_applying_deltas();
-        uploads
+        Frame { uploads, commands }
     }
 
-    fn document_pixels(app: &LascauxApp) -> egui::ColorImage {
-        let document = app.session.document();
+    fn frame_uploads(app: &mut LascauxApp) -> Vec<egui::ColorImage> {
+        frame_with(app, egui::RawInput::default()).uploads
+    }
+
+    fn close_requested_frame(app: &mut LascauxApp) -> Frame {
+        let info = egui::ViewportInfo {
+            events: vec![egui::ViewportEvent::Close],
+            ..Default::default()
+        };
+        let input = egui::RawInput {
+            viewports: std::iter::once((egui::ViewportId::ROOT, info)).collect(),
+            ..Default::default()
+        };
+        frame_with(app, input)
+    }
+
+    fn document_pixels(document: &Document) -> egui::ColorImage {
         let size = [document.width() as usize, document.height() as usize];
         egui::ColorImage::from_rgba_unmultiplied(size, &document.composite_rgba8())
     }
 
     #[test]
-    fn canvas_texture_uploads_only_when_the_document_changes() {
-        let ctx = egui::Context::default();
-        let mut app = LascauxApp::new();
-
-        assert_eq!(frame_uploads(&ctx, &mut app), [document_pixels(&app)]);
-        assert_eq!(frame_uploads(&ctx, &mut app), []);
+    fn open_rotate_undo_blur_export_matches_the_same_session_steps() {
+        let (mut app, platform) = app();
+        let input = photo_png();
+        open_with(&mut app, &platform, opened("photo.png", input.clone()));
+        assert_eq!(current(&app), snapshot(&photo()));
 
         app.rotate();
-        assert_eq!(frame_uploads(&ctx, &mut app), [document_pixels(&app)]);
-        assert_eq!(frame_uploads(&ctx, &mut app), []);
+        frame_uploads(&mut app);
+        assert!(platform.unsaved.get());
+        app.undo();
+        app.radius_text = "1.5".to_string();
+        app.blur();
+        app.export();
+        let (file_name, exported, reply) = platform.take_export();
+        assert_eq!(file_name, "photo.png");
+        reply.send(FileEvent::Exported {
+            file_name: "photo-blur.png".to_string(),
+        });
+        app.receive_file_events();
+
+        let mut expected = Session::new(document_from_png(&input).unwrap());
+        for command in [
+            Command::Rotate { degrees: 90.0 },
+            Command::Undo,
+            Command::GaussianBlur { radius: 1.5 },
+        ] {
+            expected.execute(command).unwrap();
+        }
+        assert_eq!(
+            snapshot(&document_from_png(&exported).unwrap()),
+            snapshot(expected.document())
+        );
+        assert_ne!(snapshot(expected.document()), snapshot(&photo()));
+        assert!(!app.unsaved());
+        assert_eq!(app.file_name, "photo-blur.png");
+        assert!(app.status.is_empty());
+        frame_uploads(&mut app);
+        assert!(!platform.unsaved.get());
+    }
+
+    #[test]
+    fn opening_resets_history() {
+        let (mut app, platform) = app();
+        app.rotate();
+        app.rotate();
+        app.undo();
+
+        open_with(&mut app, &platform, opened("photo.png", photo_png()));
+        app.confirm_discard();
+        assert_eq!(current(&app), snapshot(&photo()));
 
         app.undo();
-        assert_eq!(frame_uploads(&ctx, &mut app), [document_pixels(&app)]);
-        assert_eq!(frame_uploads(&ctx, &mut app), []);
+        assert_eq!(app.status, EngineError::EmptyHistory.to_string());
+        assert_eq!(current(&app), snapshot(&photo()));
+        app.redo();
+        assert_eq!(app.status, EngineError::EmptyHistory.to_string());
+        assert_eq!(current(&app), snapshot(&photo()));
+    }
+
+    #[test]
+    fn unsaved_edits_ask_before_open_replaces_them() {
+        let (mut app, platform) = app();
+        app.rotate();
+        let edited = current(&app);
+
+        open_with(&mut app, &platform, opened("photo.png", photo_png()));
+        assert!(matches!(
+            app.modal,
+            Modal::ConfirmDiscard(Discard::Replace { .. })
+        ));
+        assert_eq!(current(&app), edited);
+
+        app.close_modal();
+        assert!(matches!(app.modal, Modal::None));
+        assert_eq!(current(&app), edited);
+        assert!(app.unsaved());
+        assert_eq!(app.file_name, "untitled.png");
+
+        open_with(&mut app, &platform, opened("photo.png", photo_png()));
+        assert!(matches!(
+            app.modal,
+            Modal::ConfirmDiscard(Discard::Replace { .. })
+        ));
+        app.confirm_discard();
+        assert!(matches!(app.modal, Modal::None));
+        assert_eq!(current(&app), snapshot(&photo()));
+        assert_eq!(app.file_name, "photo.png");
+        assert!(!app.unsaved());
+    }
+
+    #[test]
+    fn undo_back_to_the_saved_revision_opens_without_asking() {
+        let (mut app, platform) = app();
+        app.rotate();
+        app.undo();
+
+        open_with(&mut app, &platform, opened("photo.png", photo_png()));
+        assert!(matches!(app.modal, Modal::None));
+        assert_eq!(current(&app), snapshot(&photo()));
+        assert_eq!(app.file_name, "photo.png");
+    }
+
+    #[test]
+    fn cancelled_or_dropped_open_changes_nothing() {
+        let (mut app, platform) = app();
+        let start = current(&app);
+        app.rotate();
+        let edited = current(&app);
+
+        app.open();
+        assert!(!app.file_menu_enabled());
+        platform.take_open().send(FileEvent::Cancelled);
+        app.receive_file_events();
+        assert_eq!(current(&app), edited);
+        assert!(app.status.is_empty());
+        assert!(matches!(app.modal, Modal::None));
+        assert!(app.file_menu_enabled());
+
+        app.open();
+        assert!(!app.file_menu_enabled());
+        drop(platform.take_open());
+        app.receive_file_events();
+        assert_eq!(current(&app), edited);
+        assert!(app.status.is_empty());
+        assert!(matches!(app.modal, Modal::None));
+        assert!(app.file_menu_enabled());
+
+        app.undo();
+        assert_eq!(current(&app), start);
+    }
+
+    #[test]
+    fn failed_open_and_malformed_png_keep_document_and_history() {
+        let (mut app, platform) = app();
+        let start = current(&app);
+        app.rotate();
+        let edited = current(&app);
+
+        let message = "could not read /photos/photo.png: permission denied";
+        open_with(&mut app, &platform, FileEvent::Failed(message.to_string()));
+        assert_eq!(app.status, message);
+        assert_eq!(current(&app), edited);
+        assert!(app.file_menu_enabled());
+
+        open_with(
+            &mut app,
+            &platform,
+            opened("broken.png", b"not a png".to_vec()),
+        );
+        assert!(app.status.contains("broken.png"), "{}", app.status);
+        assert!(
+            app.status.contains(&PngError::MalformedBytes.to_string()),
+            "{}",
+            app.status
+        );
+        assert!(matches!(app.modal, Modal::None));
+        assert_eq!(current(&app), edited);
+        assert_eq!(app.file_name, "untitled.png");
+
+        app.undo();
+        assert_eq!(current(&app), start);
+    }
+
+    #[test]
+    fn new_document_checks_size_then_starts_blank_with_empty_history() {
+        let (mut app, _platform) = app();
+        app.width_text = "6".to_string();
+        app.height_text = "3".to_string();
+        app.resize();
+        let edited = current(&app);
+
+        app.new_document();
+        assert!(matches!(
+            &app.modal,
+            Modal::NewDocument { width_text, height_text } if width_text == "6" && height_text == "3"
+        ));
+
+        for (width, height) in [("0", "3"), ("many", "3"), ("9000", "9000")] {
+            set_new_size(&mut app, width, height);
+            app.create_document();
+            assert!(!app.status.is_empty(), "{width} x {height}");
+            assert!(matches!(app.modal, Modal::NewDocument { .. }));
+            assert_eq!(current(&app), edited);
+        }
+
+        set_new_size(&mut app, "5", "2");
+        app.create_document();
+        app.confirm_discard();
+        assert_eq!(current(&app), snapshot(&Document::new(5, 2).unwrap()));
+        assert_eq!(app.file_name, "untitled.png");
+        assert_eq!(
+            (app.width_text.as_str(), app.height_text.as_str()),
+            ("5", "2")
+        );
+        assert!(app.status.is_empty());
+        assert!(!app.unsaved());
+
+        app.undo();
+        assert_eq!(app.status, EngineError::EmptyHistory.to_string());
+        assert_eq!(current(&app), snapshot(&Document::new(5, 2).unwrap()));
+    }
+
+    #[test]
+    fn failed_or_cancelled_export_leaves_the_document_unsaved() {
+        let (mut app, platform) = app();
+        app.rotate();
+
+        app.export();
+        let (_, _, reply) = platform.take_export();
+        let message = "could not write /photos/out.png: disk full";
+        reply.send(FileEvent::Failed(message.to_string()));
+        app.receive_file_events();
+        assert!(app.unsaved());
+        assert_eq!(app.status, message);
+        assert_eq!(app.file_name, "untitled.png");
+        assert!(app.file_menu_enabled());
+
+        app.export();
+        drop(platform.take_export());
+        app.receive_file_events();
+        assert!(app.unsaved());
+        assert!(app.file_menu_enabled());
+    }
+
+    #[test]
+    fn closing_with_unsaved_edits_asks_first() {
+        let (mut app, _platform) = app();
+        let clean = close_requested_frame(&mut app);
+        assert!(!clean.commands.contains(&egui::ViewportCommand::CancelClose));
+        assert!(matches!(app.modal, Modal::None));
+
+        app.rotate();
+        let edited = close_requested_frame(&mut app);
+        assert!(
+            edited
+                .commands
+                .contains(&egui::ViewportCommand::CancelClose)
+        );
+        assert!(matches!(app.modal, Modal::ConfirmDiscard(Discard::Close)));
+
+        app.close_modal();
+        frame_uploads(&mut app);
+        assert!(matches!(app.modal, Modal::None));
+
+        close_requested_frame(&mut app);
+        app.confirm_discard();
+        let discarded = close_requested_frame(&mut app);
+        assert!(discarded.commands.contains(&egui::ViewportCommand::Close));
+        assert!(
+            !discarded
+                .commands
+                .contains(&egui::ViewportCommand::CancelClose)
+        );
+        assert!(app.unsaved());
+    }
+
+    #[test]
+    fn canvas_texture_uploads_only_when_the_document_changes() {
+        let (mut app, platform) = app();
+
+        assert_eq!(
+            frame_uploads(&mut app),
+            [document_pixels(app.session.document())]
+        );
+        assert_eq!(frame_uploads(&mut app), []);
+
+        app.rotate();
+        assert_eq!(
+            frame_uploads(&mut app),
+            [document_pixels(app.session.document())]
+        );
+        assert_eq!(frame_uploads(&mut app), []);
+
+        app.undo();
+        assert_eq!(
+            frame_uploads(&mut app),
+            [document_pixels(app.session.document())]
+        );
+        assert_eq!(frame_uploads(&mut app), []);
 
         app.undo();
         assert!(!app.status.is_empty());
-        assert_eq!(frame_uploads(&ctx, &mut app), []);
+        assert_eq!(frame_uploads(&mut app), []);
+
+        open_with(&mut app, &platform, opened("photo.png", photo_png()));
+        assert_eq!(frame_uploads(&mut app), [document_pixels(&photo())]);
+        assert_eq!(frame_uploads(&mut app), []);
     }
 
     #[test]
     fn resize_undo_restores_canvas_size() {
-        let mut app = LascauxApp::new();
+        let (mut app, _platform) = app();
         assert_eq!(canvas_size(&app), (4, 4));
         let bytes = app.session.document().composite_rgba8();
         let opaque = bytes.chunks(4).filter(|pixel| pixel[3] != 0).count();
@@ -365,7 +1077,7 @@ mod tests {
 
     #[test]
     fn failed_commands_leave_canvas_size() {
-        let mut app = LascauxApp::new();
+        let (mut app, _platform) = app();
         app.undo();
         assert_eq!(canvas_size(&app), (4, 4));
 

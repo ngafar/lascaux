@@ -8,6 +8,10 @@ Lascaux is a raster image editor. The editing engine is a library. The desktop, 
 
 `lascaux` opens a window on the current document. The window sends resize, rotate, blur, undo, and redo to the session. From `apps/lascaux`, `trunk serve` opens that same window in a browser.
 
+The File menu has New, Open, and Export. New asks for a width and a height and starts a blank document. Open reads a PNG file. Export saves the current document as a PNG file. New and Open clear undo and redo. The side panel shows the file name. A `*` after the name means the document has edits that were not exported. New and Open ask before they discard those edits. Closing the desktop window asks too. Closing the browser tab shows the browser's leave-page warning.
+
+`lascaux-ui` defines the `Platform` trait for file access. The window asks the platform for PNG bytes to open and hands it PNG bytes to save. The desktop shell implements `Platform` with native file dialogs and the filesystem. The browser shell implements it with a file input and a download. Each request gets one `Reply`. A reply dropped without an answer counts as a cancel.
+
 `cargo run -p lascaux` opens the window.
 
 ## CLI
