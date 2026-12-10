@@ -23,3 +23,10 @@ jobs:
         run: cargo test --workspace
       - name: WebAssembly
         run: cargo check -p lascaux --target wasm32-unknown-unknown
+      - name: Install trunk
+        run: cargo install --locked trunk --version 0.22.2
+      - name: Browser package
+        working-directory: apps/lascaux
+        run: |
+          trunk build
+          grep -q 'id="lascaux"' dist/index.html

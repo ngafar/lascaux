@@ -1,4 +1,13 @@
-// Names lascaux_ui so Cargo keeps the dependency.
-use lascaux_ui as _;
+#[cfg(target_arch = "wasm32")]
+mod web;
 
-fn main() {}
+fn main() {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Err(error) = lascaux_ui::run() {
+        eprintln!("{error}");
+        std::process::exit(1);
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    web::start();
+}

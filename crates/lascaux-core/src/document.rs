@@ -1,0 +1,562 @@
+use std::num::NonZeroU32;
+
+use thiserror::Error;
+
+const MAX_PIXELS: u64 = 64_000_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum DocumentError {
+    #[error("canvas width and height must both be non-zero")]
+    ZeroDimension,
+    #[error("canvas exceeds 64_000_000 pixels")]
+    TooManyPixels,
+    #[error("opacity must be from 0.0 through 1.0")]
+    InvalidOpacity,
+    #[error("blur radius must be finite and at least 0.0")]
+    InvalidRadius,
+    #[error("layer id is not in this document")]
+    MissingLayer,
+    #[error("coordinate is outside the canvas")]
+    OutsideCanvas,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rgba {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+impl Rgba {
+    pub const TRANSPARENT: Self = Self {
+        r: 0,
+        g: 0,
+        b: 0,
+        a: 0,
+    };
+}
+
+/// Opacity in the closed unit interval. NaN is not a value of this type.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Opacity(f32);
+
+impl Opacity {
+    pub const OPAQUE: Self = Self(1.0);
+
+    pub fn new(value: f32) -> Result<Self, DocumentError> {
+        if (0.0..=1.0).contains(&value) {
+            Ok(Self(value))
+        } else {
+            Err(DocumentError::InvalidOpacity)
+        }
+    }
+
+    pub fn value(self) -> f32 {
+        self.0
+    }
+}
+
+/// Identity of a layer inside one document. Not a coordinate and not an opacity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct LayerId(u64);
+
+#[derive(Clone, Debug)]
+struct Layer {
+    id: LayerId,
+    name: String,
+    visible: bool,
+    opacity: Opacity,
+    pixels: Vec<Rgba>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Document {
+    width: NonZeroU32,
+    height: NonZeroU32,
+    next_id: u64,
+    layers: Vec<Layer>,
+}
+
+impl Document {
+    /// Creates a document with one visible, fully opaque layer named `Layer 1`.
+    ///
+    /// The layer is filled with transparent black. Its id is the first id this document issues.
+    /// A side of 0 returns [`DocumentError::ZeroDimension`]. More than 64_000_000 pixels returns [`DocumentError::TooManyPixels`].
+    pub fn new(width: u32, height: u32) -> Result<Self, DocumentError> {
+        let (width, height, len) = canvas(width, height)?;
+        let mut document = Self {
+            width,
+            height,
+            next_id: 1,
+            layers: Vec::new(),
+        };
+        document.push_layer(vec![Rgba::TRANSPARENT; len]);
+        Ok(document)
+    }
+
+    /// Builds a document whose only layer holds `pixels` in row-major order.
+    ///
+    /// The layer is visible, fully opaque, and named `Layer 1`.
+    /// `pixels.len()` must equal the canvas area. A side of 0 returns
+    /// [`DocumentError::ZeroDimension`]. More than 64_000_000 pixels returns
+    /// [`DocumentError::TooManyPixels`] before the layer is stored.
+    pub(crate) fn from_rgba(
+        width: u32,
+        height: u32,
+        pixels: Vec<Rgba>,
+    ) -> Result<Self, DocumentError> {
+        let (width, height, len) = canvas(width, height)?;
+        debug_assert_eq!(pixels.len(), len);
+        let mut document = Self {
+            width,
+            height,
+            next_id: 1,
+            layers: Vec::new(),
+        };
+        document.push_layer(pixels);
+        Ok(document)
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width.get()
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height.get()
+    }
+
+    pub fn layer_ids(&self) -> impl Iterator<Item = LayerId> + '_ {
+        self.layers.iter().map(|layer| layer.id)
+    }
+
+    /// Appends a visible, fully opaque, transparent layer and returns its id.
+    ///
+    /// Existing ids stay the same. The new name is `Layer N` for the layer's place in the stack.
+    pub fn add_layer(&mut self) -> LayerId {
+        let len = self.layers[0].pixels.len();
+        self.push_layer(vec![Rgba::TRANSPARENT; len])
+    }
+
+    /// Returns the layer name, or [`DocumentError::MissingLayer`].
+    pub fn layer_name(&self, id: LayerId) -> Result<&str, DocumentError> {
+        let index = self.layer_index(id)?;
+        Ok(self.layers[index].name.as_str())
+    }
+
+    /// Returns whether the layer is visible, or [`DocumentError::MissingLayer`].
+    pub fn is_visible(&self, id: LayerId) -> Result<bool, DocumentError> {
+        let index = self.layer_index(id)?;
+        Ok(self.layers[index].visible)
+    }
+
+    /// Returns the layer opacity, or [`DocumentError::MissingLayer`].
+    pub fn opacity(&self, id: LayerId) -> Result<Opacity, DocumentError> {
+        let index = self.layer_index(id)?;
+        Ok(self.layers[index].opacity)
+    }
+
+    /// Sets the layer opacity, or returns [`DocumentError::MissingLayer`].
+    pub fn set_opacity(&mut self, id: LayerId, opacity: Opacity) -> Result<(), DocumentError> {
+        let index = self.layer_index(id)?;
+        self.layers[index].opacity = opacity;
+        Ok(())
+    }
+
+    /// Sets whether the layer is visible, or returns [`DocumentError::MissingLayer`].
+    pub fn set_visible(&mut self, id: LayerId, visible: bool) -> Result<(), DocumentError> {
+        let index = self.layer_index(id)?;
+        self.layers[index].visible = visible;
+        Ok(())
+    }
+
+    /// Reads one pixel.
+    ///
+    /// [`DocumentError::MissingLayer`] means the id is not in this document.
+    /// `Ok(None)` means the coordinate is outside the canvas.
+    pub fn pixel(&self, id: LayerId, x: u32, y: u32) -> Result<Option<Rgba>, DocumentError> {
+        let layer = self.layer_index(id)?;
+        let Some(index) = self.pixel_index(x, y) else {
+            return Ok(None);
+        };
+        Ok(Some(self.layers[layer].pixels[index]))
+    }
+
+    /// Writes one pixel.
+    ///
+    /// [`DocumentError::MissingLayer`] means the id is not in this document.
+    /// [`DocumentError::OutsideCanvas`] means the coordinate is outside the canvas, and the stored pixel stays as it was.
+    pub fn set_pixel(
+        &mut self,
+        id: LayerId,
+        x: u32,
+        y: u32,
+        pixel: Rgba,
+    ) -> Result<(), DocumentError> {
+        let layer = self.layer_index(id)?;
+        let Some(index) = self.pixel_index(x, y) else {
+            return Err(DocumentError::OutsideCanvas);
+        };
+        self.layers[layer].pixels[index] = pixel;
+        Ok(())
+    }
+
+    fn push_layer(&mut self, pixels: Vec<Rgba>) -> LayerId {
+        let id = LayerId(self.next_id);
+        self.next_id += 1;
+        let ordinal = self.layers.len() + 1;
+        self.layers.push(Layer {
+            id,
+            name: format!("Layer {ordinal}"),
+            visible: true,
+            opacity: Opacity::OPAQUE,
+            pixels,
+        });
+        id
+    }
+
+    /// Flattens visible layers from bottom to top into 8-bit RGBA bytes.
+    ///
+    /// A hidden layer is skipped. A visible layer uses source-over with its opacity
+    /// and each pixel's alpha. One visible, fully opaque layer copies its pixels.
+    pub fn composite_rgba8(&self) -> Vec<u8> {
+        let len = self.layers[0].pixels.len();
+        let mut pixels = vec![Rgba::TRANSPARENT; len];
+        for layer in &self.layers {
+            if !layer.visible {
+                continue;
+            }
+            let opacity = layer.opacity.value();
+            for (dst, src) in pixels.iter_mut().zip(&layer.pixels) {
+                *dst = source_over(*dst, *src, opacity);
+            }
+        }
+        let mut bytes = Vec::with_capacity(len * 4);
+        for pixel in pixels {
+            bytes.extend_from_slice(&[pixel.r, pixel.g, pixel.b, pixel.a]);
+        }
+        bytes
+    }
+
+    fn layer_index(&self, id: LayerId) -> Result<usize, DocumentError> {
+        self.layers
+            .iter()
+            .position(|layer| layer.id == id)
+            .ok_or(DocumentError::MissingLayer)
+    }
+
+    fn pixel_index(&self, x: u32, y: u32) -> Option<usize> {
+        if x >= self.width.get() || y >= self.height.get() {
+            return None;
+        }
+        let width = usize::try_from(self.width.get()).ok()?;
+        let x = usize::try_from(x).ok()?;
+        let y = usize::try_from(y).ok()?;
+        y.checked_mul(width)?.checked_add(x)
+    }
+}
+
+pub(crate) fn canvas(
+    width: u32,
+    height: u32,
+) -> Result<(NonZeroU32, NonZeroU32, usize), DocumentError> {
+    let Some(width) = NonZeroU32::new(width) else {
+        return Err(DocumentError::ZeroDimension);
+    };
+    let Some(height) = NonZeroU32::new(height) else {
+        return Err(DocumentError::ZeroDimension);
+    };
+    let pixels = u128::from(width.get()) * u128::from(height.get());
+    if pixels > u128::from(MAX_PIXELS) {
+        return Err(DocumentError::TooManyPixels);
+    }
+    let len = usize::try_from(pixels).map_err(|_| DocumentError::TooManyPixels)?;
+    Ok((width, height, len))
+}
+
+/// Returns a new document scaled to `width` by `height` with nearest-neighbor sampling.
+///
+/// Output pixel `(x, y)` reads the source pixel at
+/// `(x * src_width / dst_width, y * src_height / dst_height)`,
+/// with each product computed in `u64`.
+/// Layer ids, names, visibility, opacity, and stack order stay the same.
+/// The input document is unchanged.
+/// A side of 0 returns [`DocumentError::ZeroDimension`].
+/// More than 64_000_000 pixels returns [`DocumentError::TooManyPixels`]
+/// before a pixel buffer is allocated.
+pub fn resize(document: &Document, width: u32, height: u32) -> Result<Document, DocumentError> {
+    let (width, height, len) = canvas(width, height)?;
+    let src_width = document.width.get();
+    let src_height = document.height.get();
+    Ok(map_layers(document, width, height, |pixels| {
+        resize_pixels(
+            pixels,
+            src_width,
+            src_height,
+            width.get(),
+            height.get(),
+            len,
+        )
+    }))
+}
+
+/// Returns a new document rotated clockwise by `quarter_turns` quarter turns.
+///
+/// The count is taken modulo 4. Zero turns keep the pixels.
+/// One turn swaps width with height and writes source `(x, y)` to `(old_height - 1 - y, x)`.
+/// Layer ids, names, visibility, opacity, and stack order stay the same.
+/// The input document is unchanged.
+pub fn rotate_clockwise(document: &Document, quarter_turns: u32) -> Document {
+    let turns = quarter_turns % 4;
+    if turns == 0 {
+        return document.clone();
+    }
+    let src_width = document.width.get();
+    let src_height = document.height.get();
+    let (width, height) = if turns.is_multiple_of(2) {
+        (document.width, document.height)
+    } else {
+        (document.height, document.width)
+    };
+    map_layers(document, width, height, |pixels| {
+        rotate_pixels(pixels, src_width, src_height, turns)
+    })
+}
+
+/// Returns a new document with every layer blurred by a Gaussian of `radius` pixels.
+///
+/// `NaN`, infinities, and negative values return [`DocumentError::InvalidRadius`].
+/// Radius 0 keeps the pixels. A positive radius uses `sigma = radius / 3`
+/// and a normalized kernel. Samples past the edge repeat the edge pixel.
+/// Each channel is rounded to the nearest `u8` and clamped to 0 through 255.
+/// Layer ids, names, visibility, opacity, and stack order stay the same.
+/// The input document is unchanged.
+pub fn gaussian_blur(document: &Document, radius: f32) -> Result<Document, DocumentError> {
+    if !(radius.is_finite() && radius >= 0.0) {
+        return Err(DocumentError::InvalidRadius);
+    }
+    if radius == 0.0 {
+        return Ok(document.clone());
+    }
+    let weights = gaussian_weights(radius);
+    let width = document.width.get();
+    let height = document.height.get();
+    Ok(map_layers(
+        document,
+        document.width,
+        document.height,
+        |pixels| {
+            let horizontal = blur_horizontal(pixels, width, height, &weights);
+            blur_vertical(&horizontal, width, height, &weights)
+        },
+    ))
+}
+
+fn map_layers(
+    document: &Document,
+    width: NonZeroU32,
+    height: NonZeroU32,
+    mut render: impl FnMut(&[Rgba]) -> Vec<Rgba>,
+) -> Document {
+    Document {
+        width,
+        height,
+        next_id: document.next_id,
+        layers: document
+            .layers
+            .iter()
+            .map(|layer| Layer {
+                id: layer.id,
+                name: layer.name.clone(),
+                visible: layer.visible,
+                opacity: layer.opacity,
+                pixels: render(&layer.pixels),
+            })
+            .collect(),
+    }
+}
+
+fn nearest_source(dst_coord: u32, src_extent: u32, dst_extent: u32) -> u32 {
+    (u64::from(dst_coord) * u64::from(src_extent) / u64::from(dst_extent)) as u32
+}
+
+fn resize_pixels(
+    src: &[Rgba],
+    src_width: u32,
+    src_height: u32,
+    dst_width: u32,
+    dst_height: u32,
+    len: usize,
+) -> Vec<Rgba> {
+    let mut dst = Vec::with_capacity(len);
+    for y in 0..dst_height {
+        let src_y = nearest_source(y, src_height, dst_height);
+        for x in 0..dst_width {
+            let src_x = nearest_source(x, src_width, dst_width);
+            dst.push(src[pixel_offset(src_width, src_x, src_y)]);
+        }
+    }
+    debug_assert_eq!(dst.len(), len);
+    dst
+}
+
+fn rotate_pixels(src: &[Rgba], src_width: u32, src_height: u32, turns: u32) -> Vec<Rgba> {
+    debug_assert!(turns < 4);
+    let (dst_width, dst_height) = if turns.is_multiple_of(2) {
+        (src_width, src_height)
+    } else {
+        (src_height, src_width)
+    };
+    let mut dst = Vec::with_capacity(src.len());
+    for y in 0..dst_height {
+        for x in 0..dst_width {
+            let (sx, sy) = match turns {
+                1 => (y, src_height - 1 - x),
+                2 => (src_width - 1 - x, src_height - 1 - y),
+                3 => (src_width - 1 - y, x),
+                _ => (x, y),
+            };
+            dst.push(src[pixel_offset(src_width, sx, sy)]);
+        }
+    }
+    dst
+}
+
+fn gaussian_weights(radius: f32) -> Vec<f32> {
+    // Cap the support so a huge finite radius cannot allocate an unbounded kernel.
+    const MAX_HALF: f32 = 65_536.0;
+    let half = radius.ceil().min(MAX_HALF) as usize;
+    let sigma = radius / 3.0;
+    let two_sigma_sq = 2.0 * sigma * sigma;
+    let mut weights = Vec::with_capacity(half * 2 + 1);
+    for k in -(half as i64)..=half as i64 {
+        let weight = if two_sigma_sq > 0.0 {
+            let distance = k as f32;
+            (-distance * distance / two_sigma_sq).exp()
+        } else if k == 0 {
+            1.0
+        } else {
+            0.0
+        };
+        weights.push(weight);
+    }
+    let sum: f32 = weights.iter().sum();
+    for weight in &mut weights {
+        *weight /= sum;
+    }
+    weights
+}
+
+fn blur_horizontal(src: &[Rgba], width: u32, height: u32, weights: &[f32]) -> Vec<[f32; 4]> {
+    let half = (weights.len() / 2) as i64;
+    let mut dst = vec![[0.0; 4]; src.len()];
+    for y in 0..height {
+        for x in 0..width {
+            let mut acc = [0.0; 4];
+            for (step, weight) in weights.iter().enumerate() {
+                let k = step as i64 - half;
+                let sx = clamp_to_extent(i64::from(x) + k, width);
+                let sample = channels(src[pixel_offset(width, sx, y)]);
+                for (channel, sample) in acc.iter_mut().zip(sample) {
+                    *channel += sample * *weight;
+                }
+            }
+            dst[pixel_offset(width, x, y)] = acc;
+        }
+    }
+    dst
+}
+
+fn blur_vertical(src: &[[f32; 4]], width: u32, height: u32, weights: &[f32]) -> Vec<Rgba> {
+    let half = (weights.len() / 2) as i64;
+    let mut dst = vec![Rgba::TRANSPARENT; src.len()];
+    for y in 0..height {
+        for x in 0..width {
+            let mut acc = [0.0; 4];
+            for (step, weight) in weights.iter().enumerate() {
+                let k = step as i64 - half;
+                let sy = clamp_to_extent(i64::from(y) + k, height);
+                let sample = src[pixel_offset(width, x, sy)];
+                for (channel, sample) in acc.iter_mut().zip(sample) {
+                    *channel += sample * *weight;
+                }
+            }
+            dst[pixel_offset(width, x, y)] = from_channels(acc);
+        }
+    }
+    dst
+}
+
+fn channels(pixel: Rgba) -> [f32; 4] {
+    [
+        f32::from(pixel.r),
+        f32::from(pixel.g),
+        f32::from(pixel.b),
+        f32::from(pixel.a),
+    ]
+}
+
+fn from_channels(channels: [f32; 4]) -> Rgba {
+    Rgba {
+        r: round_channel(channels[0]),
+        g: round_channel(channels[1]),
+        b: round_channel(channels[2]),
+        a: round_channel(channels[3]),
+    }
+}
+
+fn round_channel(value: f32) -> u8 {
+    let rounded = value.round();
+    if rounded <= 0.0 {
+        0
+    } else if rounded >= 255.0 {
+        255
+    } else {
+        rounded as u8
+    }
+}
+
+fn clamp_to_extent(coord: i64, extent: u32) -> u32 {
+    if coord <= 0 {
+        0
+    } else if coord >= i64::from(extent) {
+        extent.saturating_sub(1)
+    } else {
+        coord as u32
+    }
+}
+
+fn pixel_offset(width: u32, x: u32, y: u32) -> usize {
+    (y as usize) * (width as usize) + (x as usize)
+}
+
+/// Straight-alpha source-over. `opacity` scales the source coverage.
+///
+/// `out_a = src_a + dst_a * (1 - src_a)`
+/// `out_c = (src_c * src_a + dst_c * dst_a * (1 - src_a)) / out_a`
+fn source_over(dst: Rgba, src: Rgba, opacity: f32) -> Rgba {
+    if opacity == 0.0 || src.a == 0 {
+        return dst;
+    }
+    if opacity == 1.0 && (dst.a == 0 || src.a == 255) {
+        return src;
+    }
+
+    let src_a = f32::from(src.a) / 255.0 * opacity;
+    let dst_a = f32::from(dst.a) / 255.0;
+    let out_a = src_a + dst_a * (1.0 - src_a);
+    if out_a == 0.0 {
+        return Rgba::TRANSPARENT;
+    }
+    let keep = dst_a * (1.0 - src_a);
+    let channel = |src_channel: u8, dst_channel: u8| {
+        let mixed = (f32::from(src_channel) * src_a + f32::from(dst_channel) * keep) / out_a;
+        round_channel(mixed)
+    };
+    Rgba {
+        r: channel(src.r, dst.r),
+        g: channel(src.g, dst.g),
+        b: channel(src.b, dst.b),
+        a: round_channel(out_a * 255.0),
+    }
+}
