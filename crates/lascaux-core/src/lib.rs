@@ -1,7 +1,9 @@
-//! Document model and image operations.
+//! Document model, image operations, and PNG bytes.
 
 mod document;
+mod png;
 
 pub use document::{
     Document, DocumentError, LayerId, Opacity, Rgba, gaussian_blur, resize, rotate_clockwise,
 };
+pub use png::{PngError, document_from_png, png_bytes};

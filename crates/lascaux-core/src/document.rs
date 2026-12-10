@@ -91,7 +91,30 @@ impl Document {
             next_id: 1,
             layers: Vec::new(),
         };
-        document.push_layer(len);
+        document.push_layer(vec![Rgba::TRANSPARENT; len]);
+        Ok(document)
+    }
+
+    /// Builds a document whose only layer holds `pixels` in row-major order.
+    ///
+    /// The layer is visible, fully opaque, and named `Layer 1`.
+    /// `pixels.len()` must equal the canvas area. A side of 0 returns
+    /// [`DocumentError::ZeroDimension`]. More than 64_000_000 pixels returns
+    /// [`DocumentError::TooManyPixels`] before the layer is stored.
+    pub(crate) fn from_rgba(
+        width: u32,
+        height: u32,
+        pixels: Vec<Rgba>,
+    ) -> Result<Self, DocumentError> {
+        let (width, height, len) = canvas(width, height)?;
+        debug_assert_eq!(pixels.len(), len);
+        let mut document = Self {
+            width,
+            height,
+            next_id: 1,
+            layers: Vec::new(),
+        };
+        document.push_layer(pixels);
         Ok(document)
     }
 
@@ -112,7 +135,7 @@ impl Document {
     /// Existing ids stay the same. The new name is `Layer N` for the layer's place in the stack.
     pub fn add_layer(&mut self) -> LayerId {
         let len = self.layers[0].pixels.len();
-        self.push_layer(len)
+        self.push_layer(vec![Rgba::TRANSPARENT; len])
     }
 
     /// Returns the layer name, or [`DocumentError::MissingLayer`].
@@ -137,6 +160,13 @@ impl Document {
     pub fn set_opacity(&mut self, id: LayerId, opacity: Opacity) -> Result<(), DocumentError> {
         let index = self.layer_index(id)?;
         self.layers[index].opacity = opacity;
+        Ok(())
+    }
+
+    /// Sets whether the layer is visible, or returns [`DocumentError::MissingLayer`].
+    pub fn set_visible(&mut self, id: LayerId, visible: bool) -> Result<(), DocumentError> {
+        let index = self.layer_index(id)?;
+        self.layers[index].visible = visible;
         Ok(())
     }
 
@@ -171,7 +201,7 @@ impl Document {
         Ok(())
     }
 
-    fn push_layer(&mut self, len: usize) -> LayerId {
+    fn push_layer(&mut self, pixels: Vec<Rgba>) -> LayerId {
         let id = LayerId(self.next_id);
         self.next_id += 1;
         let ordinal = self.layers.len() + 1;
@@ -180,9 +210,32 @@ impl Document {
             name: format!("Layer {ordinal}"),
             visible: true,
             opacity: Opacity::OPAQUE,
-            pixels: vec![Rgba::TRANSPARENT; len],
+            pixels,
         });
         id
+    }
+
+    /// Flattens visible layers from bottom to top into 8-bit RGBA bytes.
+    ///
+    /// A hidden layer is skipped. A visible layer uses source-over with its opacity
+    /// and each pixel's alpha. One visible, fully opaque layer copies its pixels.
+    pub(crate) fn composite_rgba8(&self) -> Vec<u8> {
+        let len = self.layers[0].pixels.len();
+        let mut pixels = vec![Rgba::TRANSPARENT; len];
+        for layer in &self.layers {
+            if !layer.visible {
+                continue;
+            }
+            let opacity = layer.opacity.value();
+            for (dst, src) in pixels.iter_mut().zip(&layer.pixels) {
+                *dst = source_over(*dst, *src, opacity);
+            }
+        }
+        let mut bytes = Vec::with_capacity(len * 4);
+        for pixel in pixels {
+            bytes.extend_from_slice(&[pixel.r, pixel.g, pixel.b, pixel.a]);
+        }
+        bytes
     }
 
     fn layer_index(&self, id: LayerId) -> Result<usize, DocumentError> {
@@ -203,7 +256,10 @@ impl Document {
     }
 }
 
-fn canvas(width: u32, height: u32) -> Result<(NonZeroU32, NonZeroU32, usize), DocumentError> {
+pub(crate) fn canvas(
+    width: u32,
+    height: u32,
+) -> Result<(NonZeroU32, NonZeroU32, usize), DocumentError> {
     let Some(width) = NonZeroU32::new(width) else {
         return Err(DocumentError::ZeroDimension);
     };
@@ -472,4 +528,35 @@ fn clamp_to_extent(coord: i64, extent: u32) -> u32 {
 
 fn pixel_offset(width: u32, x: u32, y: u32) -> usize {
     (y as usize) * (width as usize) + (x as usize)
+}
+
+/// Straight-alpha source-over. `opacity` scales the source coverage.
+///
+/// `out_a = src_a + dst_a * (1 - src_a)`
+/// `out_c = (src_c * src_a + dst_c * dst_a * (1 - src_a)) / out_a`
+fn source_over(dst: Rgba, src: Rgba, opacity: f32) -> Rgba {
+    if opacity == 0.0 || src.a == 0 {
+        return dst;
+    }
+    if opacity == 1.0 && (dst.a == 0 || src.a == 255) {
+        return src;
+    }
+
+    let src_a = f32::from(src.a) / 255.0 * opacity;
+    let dst_a = f32::from(dst.a) / 255.0;
+    let out_a = src_a + dst_a * (1.0 - src_a);
+    if out_a == 0.0 {
+        return Rgba::TRANSPARENT;
+    }
+    let keep = dst_a * (1.0 - src_a);
+    let channel = |src_channel: u8, dst_channel: u8| {
+        let mixed = (f32::from(src_channel) * src_a + f32::from(dst_channel) * keep) / out_a;
+        round_channel(mixed)
+    };
+    Rgba {
+        r: channel(src.r, dst.r),
+        g: channel(src.g, dst.g),
+        b: channel(src.b, dst.b),
+        a: round_channel(out_a * 255.0),
+    }
 }

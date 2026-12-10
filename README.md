@@ -2,7 +2,7 @@
 
 Lascaux is a raster image editor. The editing engine is a library. The desktop, the browser, and the CLI are clients of the editing engine.
 
-`lascaux-core` resizes, rotates, and blurs a document. `lascaux-engine` runs those operations as commands and can undo and redo them. PNG open and export are not implemented yet.
+`lascaux-core` resizes, rotates, and blurs a document. It opens a document from PNG bytes and exports a document to PNG bytes. `lascaux-engine` runs resize, rotate, and blur as commands and can undo and redo them. The CLI and the window are still not implemented.
 
 ## Crates
 

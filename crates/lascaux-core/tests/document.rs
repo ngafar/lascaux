@@ -16,6 +16,10 @@ fn new_document_has_one_transparent_layer_and_keeps_ids() {
     let id = only_layer(&doc);
     assert_eq!(doc.layer_name(id).unwrap(), "Layer 1");
     assert!(doc.is_visible(id).unwrap());
+    doc.set_visible(id, false).unwrap();
+    assert!(!doc.is_visible(id).unwrap());
+    doc.set_visible(id, true).unwrap();
+    assert!(doc.is_visible(id).unwrap());
     assert_eq!(doc.opacity(id).unwrap().value(), 1.0);
 
     for y in 0..3 {
@@ -204,6 +208,11 @@ fn missing_layer_is_an_error_and_leaves_pixels_in_place() {
         doc.is_visible(missing).unwrap_err(),
         DocumentError::MissingLayer
     );
+    assert_eq!(
+        doc.set_visible(missing, false).unwrap_err(),
+        DocumentError::MissingLayer
+    );
+    assert!(doc.is_visible(id).unwrap());
 
     assert_eq!(doc.pixel(id, 0, 0).unwrap(), Some(written));
     assert_eq!(doc.opacity(id).unwrap().value(), 1.0);
