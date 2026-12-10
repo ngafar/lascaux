@@ -4,6 +4,7 @@
 //! call [`Session::execute`]. New and Open replace the document and its history.
 //! Open and Export reach files through the shell's [`Platform`].
 
+mod canvas;
 mod platform;
 
 use std::mem::replace;
@@ -11,6 +12,7 @@ use std::sync::mpsc;
 
 use lascaux_engine::{Command, Document, Revision, Rgba, Session, document_from_png, png_bytes};
 
+use canvas::Canvas;
 pub use platform::{FileEvent, Platform, Reply};
 
 const UNTITLED: &str = "untitled.png";
@@ -26,19 +28,13 @@ struct LascauxApp {
     height_text: String,
     radius_text: String,
     status: String,
-    texture: Option<CanvasTexture>,
+    canvas: Canvas,
     file_task: Option<FileTask>,
     modal: Modal,
     ctx: egui::Context,
     sender: mpsc::Sender<FileEvent>,
     events: mpsc::Receiver<FileEvent>,
     close_confirmed: bool,
-}
-
-/// The uploaded image of the document at `revision`.
-struct CanvasTexture {
-    revision: Revision,
-    handle: egui::TextureHandle,
 }
 
 /// The platform request whose [`Reply`] has not arrived. At most one at a time.
@@ -81,7 +77,7 @@ impl LascauxApp {
             height_text,
             radius_text: "1".to_string(),
             status: String::new(),
-            texture: None,
+            canvas: Canvas::new(),
             file_task: None,
             modal: Modal::None,
             ctx,
@@ -366,37 +362,6 @@ impl LascauxApp {
         });
     }
 
-    fn paint_document(&mut self, ui: &mut egui::Ui) {
-        let document = self.session.document();
-        let (width, height) = (document.width(), document.height());
-        let max_side = ui.ctx().input(|input| input.max_texture_side);
-        if width as usize > max_side || height as usize > max_side {
-            self.texture = None;
-            ui.label("The document is too large to draw.");
-            return;
-        }
-
-        let revision = self.session.revision();
-        let options = egui::TextureOptions::NEAREST;
-        let texture = match &mut self.texture {
-            Some(texture) if texture.revision == revision => texture,
-            Some(texture) => {
-                texture.handle.set(document_image(document), options);
-                texture.revision = revision;
-                texture
-            }
-            None => self.texture.insert(CanvasTexture {
-                revision,
-                handle: ui
-                    .ctx()
-                    .load_texture("document", document_image(document), options),
-            }),
-        };
-
-        let scale = canvas_scale(width, height, ui.available_size());
-        ui.add(egui::Image::from_texture(&texture.handle).fit_to_original_size(scale));
-    }
-
     fn modal(&mut self, ctx: &egui::Context) {
         match &mut self.modal {
             Modal::None => {}
@@ -458,7 +423,10 @@ impl LascauxApp {
             .resizable(true)
             .default_size(220.0)
             .show(ui, |ui| self.controls(ui));
-        egui::CentralPanel::default().show(ui, |ui| self.paint_document(ui));
+        egui::CentralPanel::default().show(ui, |ui| {
+            self.canvas
+                .show(ui, self.session.document(), self.session.revision());
+        });
         self.modal(ui.ctx());
         self.platform.set_unsaved(self.unsaved());
     }
@@ -468,11 +436,6 @@ impl eframe::App for LascauxApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.show(ui);
     }
-}
-
-fn document_image(document: &Document) -> egui::ColorImage {
-    let size = [document.width() as usize, document.height() as usize];
-    egui::ColorImage::from_rgba_unmultiplied(size, &document.composite_rgba8())
 }
 
 /// Parses two size fields, or returns the message to show.
@@ -562,18 +525,6 @@ fn startup_document() -> Document {
             .expect("pixel inside canvas");
     }
     document
-}
-
-fn canvas_scale(width: u32, height: u32, available: egui::Vec2) -> f32 {
-    if !available.x.is_finite()
-        || !available.y.is_finite()
-        || available.x < 1.0
-        || available.y < 1.0
-    {
-        return 32.0;
-    }
-    let fit = (available.x / width as f32).min(available.y / height as f32);
-    if fit >= 1.0 { fit.floor() } else { fit }
 }
 
 #[cfg(test)]
