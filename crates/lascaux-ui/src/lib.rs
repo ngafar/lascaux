@@ -2,8 +2,7 @@
 //!
 //! The window shows the current document. Resize, rotate, blur, undo, and redo
 //! call [`Session::execute`]. New and Open replace the document and its history.
-//! Open and Export reach files through the shell's [`Platform`]. The canvas zooms
-//! and pans its view of the document and never edits the document.
+//! Open and Export reach files through the shell's [`Platform`].
 
 mod canvas;
 mod platform;
@@ -684,7 +683,6 @@ mod tests {
     }
 
     struct Frame {
-        /// Images uploaded for the document texture.
         uploads: Vec<egui::ColorImage>,
         commands: Vec<egui::ViewportCommand>,
     }
@@ -738,7 +736,6 @@ mod tests {
         egui::ColorImage::from_rgba_unmultiplied(size, &document.composite_rgba8())
     }
 
-    /// An app showing a blank 300 by 200 document, after the frame that placed it.
     fn placed_app() -> (LascauxApp, FakePlatform) {
         let (mut app, platform) = app();
         app.install(Document::new(300, 200).unwrap(), "wide.png".to_string());
@@ -751,7 +748,6 @@ mod tests {
         (view, app.canvas.screen().unwrap())
     }
 
-    /// The document point under `pos` on screen.
     fn document_point(app: &LascauxApp, pos: egui::Pos2) -> egui::Pos2 {
         let (view, screen) = placement(app);
         view.screen_to_document(screen).mul_pos(pos)
@@ -768,7 +764,6 @@ mod tests {
         );
     }
 
-    /// Runs one frame with `events` and returns its uploads.
     fn send(app: &mut LascauxApp, events: Vec<egui::Event>) -> Vec<egui::ColorImage> {
         let input = egui::RawInput {
             events,
@@ -806,8 +801,6 @@ mod tests {
         }
     }
 
-    /// Presses at `from`, moves to `to` in steps shorter than a click's slop, and releases,
-    /// holding Space when `hold_space`.
     fn drag(
         app: &mut LascauxApp,
         from: egui::Pos2,
@@ -831,7 +824,6 @@ mod tests {
         uploads
     }
 
-    /// Clicks at `pos` while holding `modifiers`.
     fn click(
         app: &mut LascauxApp,
         pos: egui::Pos2,

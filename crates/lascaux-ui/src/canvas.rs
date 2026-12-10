@@ -2,12 +2,10 @@ use egui::emath::TSTransform;
 use egui::{Pos2, Rect, Vec2};
 use lascaux_engine::{Document, Revision};
 
-/// Zoom limits in device pixels per document pixel.
-const MIN_ZOOM: f32 = 0.01;
-const MAX_ZOOM: f32 = 128.0;
-/// Levels the Zoom tool steps through, ascending, `MIN_ZOOM` first and `MAX_ZOOM` last.
+const MIN_DEVICE_PIXELS_PER_DOCUMENT_PIXEL: f32 = 0.01;
+const MAX_DEVICE_PIXELS_PER_DOCUMENT_PIXEL: f32 = 128.0;
 const ZOOM_STOPS: &[f32] = &[
-    0.01,
+    MIN_DEVICE_PIXELS_PER_DOCUMENT_PIXEL,
     0.02,
     0.03,
     0.04,
@@ -35,63 +33,58 @@ const ZOOM_STOPS: &[f32] = &[
     48.0,
     64.0,
     96.0,
-    128.0,
+    MAX_DEVICE_PIXELS_PER_DOCUMENT_PIXEL,
 ];
-/// Side of one checkerboard cell in points.
-const CHECKER_CELL: f32 = 8.0;
+const CHECKER_CELL_POINTS: f32 = 8.0;
+const CHECKER_TEXELS: usize = 2;
+const STOP_RELATIVE_SLACK: f32 = 1e-4;
 
-/// The canvas area for one frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Screen {
     pub rect: Rect,
     pub pixels_per_point: f32,
 }
 
-/// `zoom` device pixels per document pixel, with document point `center` at the middle of the canvas.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct View {
     zoom: f32,
-    center: Pos2,
+    document_center: Pos2,
 }
 
 impl View {
-    fn fit(document: Vec2, screen: Screen) -> Self {
-        let fit = (screen.rect.size() * screen.pixels_per_point / document).min_elem();
+    fn fit(size_px: Vec2, screen: Screen) -> Self {
+        let fit = (screen.rect.size() * screen.pixels_per_point / size_px).min_elem();
         let zoom = if fit >= 1.0 { fit.floor() } else { fit };
         Self {
             zoom: clamp_zoom(zoom),
-            center: (document / 2.0).to_pos2(),
+            document_center: (size_px / 2.0).to_pos2(),
         }
     }
 
-    /// Document pixels → screen points.
     pub fn document_to_screen(self, screen: Screen) -> TSTransform {
         let scale = self.zoom / screen.pixels_per_point;
-        let translation = screen.rect.center().to_vec2() - self.center.to_vec2() * scale;
+        let translation = screen.rect.center().to_vec2() - self.document_center.to_vec2() * scale;
         TSTransform::new(translation, scale)
     }
 
-    /// Screen points → document pixels.
     pub fn screen_to_document(self, screen: Screen) -> TSTransform {
         self.document_to_screen(screen).inverse()
     }
 
-    /// Zooms to `zoom` (clamped to the limits) keeping the document point under `anchor` at `anchor`.
     fn zoom_around(self, screen: Screen, anchor: Pos2, zoom: f32) -> Self {
         let point = self.screen_to_document(screen).mul_pos(anchor);
         let zoom = clamp_zoom(zoom);
         let scale = zoom / screen.pixels_per_point;
         Self {
             zoom,
-            center: point - (anchor - screen.rect.center()) / scale,
+            document_center: point - (anchor - screen.rect.center()) / scale,
         }
     }
 
-    /// Moves the document by `delta` screen points.
     fn pan(self, screen: Screen, delta: Vec2) -> Self {
         let scale = self.zoom / screen.pixels_per_point;
         Self {
-            center: self.center - delta / scale,
+            document_center: self.document_center - delta / scale,
             ..self
         }
     }
@@ -99,45 +92,43 @@ impl View {
 
 fn clamp_zoom(zoom: f32) -> f32 {
     if zoom.is_nan() {
-        MIN_ZOOM
+        MIN_DEVICE_PIXELS_PER_DOCUMENT_PIXEL
     } else {
-        zoom.clamp(MIN_ZOOM, MAX_ZOOM)
+        zoom.clamp(
+            MIN_DEVICE_PIXELS_PER_DOCUMENT_PIXEL,
+            MAX_DEVICE_PIXELS_PER_DOCUMENT_PIXEL,
+        )
     }
 }
 
-/// A zoom within 0.01% of a stop counts as that stop.
 fn stop_above(zoom: f32) -> f32 {
     ZOOM_STOPS
         .iter()
         .copied()
-        .find(|&stop| stop > zoom * (1.0 + 1e-4))
-        .unwrap_or(MAX_ZOOM)
+        .find(|&stop| stop > zoom * (1.0 + STOP_RELATIVE_SLACK))
+        .unwrap_or(MAX_DEVICE_PIXELS_PER_DOCUMENT_PIXEL)
 }
 
-/// A zoom within 0.01% of a stop counts as that stop.
 fn stop_below(zoom: f32) -> f32 {
     ZOOM_STOPS
         .iter()
         .copied()
         .rev()
-        .find(|&stop| stop < zoom * (1.0 - 1e-4))
-        .unwrap_or(MIN_ZOOM)
+        .find(|&stop| stop < zoom * (1.0 - STOP_RELATIVE_SLACK))
+        .unwrap_or(MIN_DEVICE_PIXELS_PER_DOCUMENT_PIXEL)
 }
 
-/// How the canvas places the document. Never part of the document or its history.
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub(crate) enum Viewport {
-    /// The whole document, centered, at the largest zoom that fits. A whole number when that is at least 100%.
     #[default]
     Fit,
     Fixed(View),
 }
 
 impl Viewport {
-    /// `document` is the document size in pixels.
-    pub fn view(self, document: Vec2, screen: Screen) -> View {
+    pub fn view(self, size_px: Vec2, screen: Screen) -> View {
         match self {
-            Self::Fit => View::fit(document, screen),
+            Self::Fit => View::fit(size_px, screen),
             Self::Fixed(view) => view,
         }
     }
@@ -150,17 +141,14 @@ pub(crate) enum Tool {
     Zoom,
 }
 
-/// Navigation state and the cached textures for the canvas area.
 pub(crate) struct Canvas {
     viewport: Viewport,
     tool: Tool,
-    /// Canvas area from the latest frame. None before the first frame.
     screen: Option<Screen>,
     texture: Option<DocumentTexture>,
     checkerboard: Option<egui::TextureHandle>,
 }
 
-/// The uploaded image of the document at `revision`.
 struct DocumentTexture {
     revision: Revision,
     handle: egui::TextureHandle,
@@ -182,11 +170,14 @@ impl Canvas {
     }
 
     pub fn actual_size(&mut self, document: &Document) {
-        let center = match self.viewport {
+        let document_center = match self.viewport {
             Viewport::Fit => (document_size(document) / 2.0).to_pos2(),
-            Viewport::Fixed(view) => view.center,
+            Viewport::Fixed(view) => view.document_center,
         };
-        self.viewport = Viewport::Fixed(View { zoom: 1.0, center });
+        self.viewport = Viewport::Fixed(View {
+            zoom: 1.0,
+            document_center,
+        });
     }
 
     pub fn tool_picker(&mut self, ui: &mut egui::Ui) {
@@ -270,10 +261,8 @@ impl Canvas {
             let checkerboard = self
                 .checkerboard
                 .get_or_insert_with(|| checkerboard(ui.ctx()));
-            let cells = Rect::from_min_max(
-                (from / (2.0 * CHECKER_CELL)).to_pos2(),
-                (to / (2.0 * CHECKER_CELL)).to_pos2(),
-            );
+            let tile = CHECKER_CELL_POINTS * CHECKER_TEXELS as f32;
+            let cells = Rect::from_min_max((from / tile).to_pos2(), (to / tile).to_pos2());
             painter.image(checkerboard.id(), visible, cells, egui::Color32::WHITE);
             let uv = Rect::from_min_max(
                 (from / document_rect.size()).to_pos2(),
@@ -287,7 +276,6 @@ impl Canvas {
         });
     }
 
-    /// Applies this frame's drag, click, wheel, and pinch, and returns the view to paint.
     fn navigate(
         &mut self,
         response: &egui::Response,
@@ -359,7 +347,6 @@ impl Canvas {
     }
 }
 
-/// `zoom` as a percent with at most two decimals and no trailing zeros.
 fn percent(zoom: f32) -> String {
     let text = format!("{:.2}", zoom * 100.0);
     format!("{}%", text.trim_end_matches('0').trim_end_matches('.'))
@@ -374,11 +361,13 @@ fn document_image(document: &Document) -> egui::ColorImage {
     egui::ColorImage::from_rgba_unmultiplied(size, &document.composite_rgba8())
 }
 
-/// Two by two cells. The texture repeats, so one texel covers one cell.
 fn checkerboard(ctx: &egui::Context) -> egui::TextureHandle {
     let light = egui::Color32::WHITE;
     let dark = egui::Color32::from_gray(204);
-    let image = egui::ColorImage::new([2, 2], vec![light, dark, dark, light]);
+    let image = egui::ColorImage::new(
+        [CHECKER_TEXELS, CHECKER_TEXELS],
+        vec![light, dark, dark, light],
+    );
     ctx.load_texture("checkerboard", image, egui::TextureOptions::NEAREST_REPEAT)
 }
 
@@ -386,7 +375,10 @@ fn checkerboard(ctx: &egui::Context) -> egui::TextureHandle {
 mod tests {
     use egui::{Pos2, Rect, pos2, vec2};
 
-    use super::{MAX_ZOOM, MIN_ZOOM, Screen, View, percent, stop_above, stop_below};
+    use super::{
+        MAX_DEVICE_PIXELS_PER_DOCUMENT_PIXEL, MIN_DEVICE_PIXELS_PER_DOCUMENT_PIXEL, Screen, View,
+        percent, stop_above, stop_below,
+    };
 
     fn assert_within(actual: Pos2, expected: Pos2, tolerance: f32) {
         assert!(
@@ -406,10 +398,19 @@ mod tests {
     fn views() -> Vec<(View, Screen)> {
         let mut views = Vec::new();
         for pixels_per_point in [1.0, 2.0] {
-            for zoom in [MIN_ZOOM, 0.25, 1.0, 3.0, MAX_ZOOM] {
+            for zoom in [
+                MIN_DEVICE_PIXELS_PER_DOCUMENT_PIXEL,
+                0.25,
+                1.0,
+                3.0,
+                MAX_DEVICE_PIXELS_PER_DOCUMENT_PIXEL,
+            ] {
                 for center in [pos2(0.0, 0.0), pos2(150.5, 80.25), pos2(-40.0, 900.0)] {
                     views.push((
-                        View { zoom, center },
+                        View {
+                            zoom,
+                            document_center: center,
+                        },
                         screen((30.0, 20.0), (830.0, 620.0), pixels_per_point),
                     ));
                 }
@@ -429,7 +430,7 @@ mod tests {
     fn document_to_screen_scales_by_device_pixels_around_the_center() {
         let view = View {
             zoom: 2.0,
-            center: pos2(10.0, 5.0),
+            document_center: pos2(10.0, 5.0),
         };
         let one = view.document_to_screen(screen((100.0, 50.0), (300.0, 250.0), 1.0));
         assert_eq!(one.mul_pos(pos2(10.0, 5.0)), pos2(200.0, 150.0));
@@ -445,7 +446,6 @@ mod tests {
         for (view, screen) in views() {
             let to_screen = view.document_to_screen(screen);
             let to_document = view.screen_to_document(screen);
-            // A thousandth of a screen point or of a document pixel, whichever is larger.
             let tolerance = 1e-3 * to_document.scaling.max(1.0);
             for point in [pos2(0.0, 0.0), pos2(3.5, 7.25), pos2(1200.0, 800.0)] {
                 assert_within(
@@ -465,9 +465,9 @@ mod tests {
             for (requested, expected) in [
                 (0.5, 0.5),
                 (7.0, 7.0),
-                (0.001, MIN_ZOOM),
-                (1000.0, MAX_ZOOM),
-                (f32::NAN, MIN_ZOOM),
+                (0.001, MIN_DEVICE_PIXELS_PER_DOCUMENT_PIXEL),
+                (1000.0, MAX_DEVICE_PIXELS_PER_DOCUMENT_PIXEL),
+                (f32::NAN, MIN_DEVICE_PIXELS_PER_DOCUMENT_PIXEL),
             ] {
                 let zoomed = view.zoom_around(screen, anchor, requested);
                 assert_eq!(zoomed.zoom(), expected);
@@ -530,10 +530,16 @@ mod tests {
     #[test]
     fn fit_stays_within_the_zoom_limits() {
         let huge = screen((0.0, 0.0), (10_000.0, 10_000.0), 1.0);
-        assert_eq!(View::fit(vec2(1.0, 1.0), huge).zoom, MAX_ZOOM);
+        assert_eq!(
+            View::fit(vec2(1.0, 1.0), huge).zoom,
+            MAX_DEVICE_PIXELS_PER_DOCUMENT_PIXEL
+        );
 
         let empty = screen((5.0, 5.0), (5.0, 5.0), 1.0);
-        assert_eq!(View::fit(vec2(300.0, 200.0), empty).zoom, MIN_ZOOM);
+        assert_eq!(
+            View::fit(vec2(300.0, 200.0), empty).zoom,
+            MIN_DEVICE_PIXELS_PER_DOCUMENT_PIXEL
+        );
     }
 
     #[test]
@@ -552,12 +558,18 @@ mod tests {
 
     #[test]
     fn zoom_stops_saturate_at_the_limits() {
-        assert_eq!(stop_above(MAX_ZOOM), MAX_ZOOM);
-        assert_eq!(stop_above(100.0), MAX_ZOOM);
-        assert_eq!(stop_below(MIN_ZOOM), MIN_ZOOM);
-        assert_eq!(stop_below(0.015), MIN_ZOOM);
-        assert_eq!(stop_below(MAX_ZOOM), 96.0);
-        assert_eq!(stop_above(MIN_ZOOM), 0.02);
+        assert_eq!(
+            stop_above(MAX_DEVICE_PIXELS_PER_DOCUMENT_PIXEL),
+            MAX_DEVICE_PIXELS_PER_DOCUMENT_PIXEL
+        );
+        assert_eq!(stop_above(100.0), MAX_DEVICE_PIXELS_PER_DOCUMENT_PIXEL);
+        assert_eq!(
+            stop_below(MIN_DEVICE_PIXELS_PER_DOCUMENT_PIXEL),
+            MIN_DEVICE_PIXELS_PER_DOCUMENT_PIXEL
+        );
+        assert_eq!(stop_below(0.015), MIN_DEVICE_PIXELS_PER_DOCUMENT_PIXEL);
+        assert_eq!(stop_below(MAX_DEVICE_PIXELS_PER_DOCUMENT_PIXEL), 96.0);
+        assert_eq!(stop_above(MIN_DEVICE_PIXELS_PER_DOCUMENT_PIXEL), 0.02);
     }
 
     #[test]
@@ -566,6 +578,6 @@ mod tests {
         assert_eq!(percent(1.0 / 3.0), "33.33%");
         assert_eq!(percent(12.5), "1250%");
         assert_eq!(percent(1.0 / 16.0), "6.25%");
-        assert_eq!(percent(MIN_ZOOM), "1%");
+        assert_eq!(percent(MIN_DEVICE_PIXELS_PER_DOCUMENT_PIXEL), "1%");
     }
 }
