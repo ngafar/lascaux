@@ -2,4 +2,6 @@
 
 mod document;
 
-pub use document::{Document, DocumentError, LayerId, Opacity, Rgba};
+pub use document::{
+    Document, DocumentError, LayerId, Opacity, Rgba, gaussian_blur, resize, rotate_clockwise,
+};
