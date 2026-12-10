@@ -10,6 +10,8 @@ Lascaux is a raster image editor. The editing engine is a library. The desktop, 
 
 The File menu has New, Open, and Export. New asks for a width and a height and starts a blank document. Open reads a PNG file. Export saves the current document as a PNG file. New and Open clear undo and redo. The side panel shows the file name. A `*` after the name means the document has edits that were not exported. New and Open ask before they discard those edits. Closing the desktop window asks too. Closing the browser tab shows the browser's leave-page warning.
 
+The canvas fits the whole document in the window. The mouse wheel and a pinch zoom around the pointer. The Hand tool and Space+drag pan the document. The Zoom tool zooms in one step at the click, and Alt+click zooms out one step. Zoom runs from 1% to 12800%. The View menu has Fit on Screen and Actual Size. Actual Size shows one document pixel per screen pixel. The line under the canvas shows the zoom and the document size. A checkerboard shows through transparent pixels. Exports never include it. New and Open fit the new document. Zoom and pan never change the document, its history, or its unsaved state.
+
 `lascaux-ui` defines the `Platform` trait for file access. The window asks the platform for PNG bytes to open and hands it PNG bytes to save. The desktop shell implements `Platform` with native file dialogs and the filesystem. The browser shell implements it with a file input and a download. Each request gets one `Reply`. A reply dropped without an answer counts as a cancel.
 
 `cargo run -p lascaux` opens the window.
