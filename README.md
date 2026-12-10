@@ -4,9 +4,9 @@ Lascaux is a raster image editor. The editing engine is a library. The desktop, 
 
 `lascaux-core` resizes, rotates, and blurs a document. It opens a document from PNG bytes and exports a document to PNG bytes. `lascaux-engine` runs resize, rotate, and blur as commands and can undo and redo them. `lascaux-cli` runs those three edits, a JSON command, and a workflow file.
 
-## Desktop
+## Desktop and browser
 
-`lascaux` opens a window on the current document. The window sends resize, rotate, blur, undo, and redo to the session. The browser package is still not served.
+`lascaux` opens a window on the current document. The window sends resize, rotate, blur, undo, and redo to the session. From `apps/lascaux`, `trunk serve` opens that same window in a browser.
 
 `cargo run -p lascaux` opens the window.
 
@@ -50,3 +50,5 @@ Run each command from the repository root.
 2. `cargo clippy --workspace --all-targets -- -D warnings`
 3. `cargo test --workspace`
 4. `cargo check -p lascaux --target wasm32-unknown-unknown`
+
+From `apps/lascaux`, run `trunk build`.

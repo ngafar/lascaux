@@ -1,5 +1,5 @@
 #[cfg(target_arch = "wasm32")]
-use lascaux_ui as _;
+mod web;
 
 fn main() {
     #[cfg(not(target_arch = "wasm32"))]
@@ -7,4 +7,7 @@ fn main() {
         eprintln!("{error}");
         std::process::exit(1);
     }
+
+    #[cfg(target_arch = "wasm32")]
+    web::start();
 }

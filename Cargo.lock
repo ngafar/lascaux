@@ -1808,6 +1808,9 @@ name = "lascaux"
 version = "0.1.0"
 dependencies = [
  "lascaux-ui",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
 ]
 
 [[package]]

@@ -1,10 +1,7 @@
-//! Desktop window for the Lascaux editor.
+//! Editor window for Lascaux.
 //!
 //! The window shows the current document. Resize, rotate, blur, undo, and redo
 //! call [`Session::execute`].
-
-// `run` is native-only, so this crate has no caller on wasm. The wasm build still typechecks it.
-#![cfg_attr(target_arch = "wasm32", allow(dead_code))]
 
 use lascaux_engine::{Command, Document, Rgba, Session};
 
@@ -190,11 +187,27 @@ pub fn run() -> eframe::Result {
         centered: true,
         ..Default::default()
     };
-    eframe::run_native(
-        "lascaux",
-        native_options,
-        Box::new(|_creation| Ok(Box::new(LascauxApp::new()))),
-    )
+    eframe::run_native("lascaux", native_options, app_creator())
+}
+
+#[cfg(target_arch = "wasm32")]
+pub use eframe::WebRunner;
+
+/// Runs the editor on a browser canvas.
+///
+/// The caller keeps `runner` alive while the editor runs.
+#[cfg(target_arch = "wasm32")]
+pub async fn run_web(
+    runner: &WebRunner,
+    canvas: eframe::web_sys::HtmlCanvasElement,
+) -> Result<(), eframe::wasm_bindgen::JsValue> {
+    runner
+        .start(canvas, eframe::WebOptions::default(), app_creator())
+        .await
+}
+
+fn app_creator() -> eframe::AppCreator<'static> {
+    Box::new(|_creation| Ok(Box::new(LascauxApp::new())))
 }
 
 fn startup_document() -> Document {
