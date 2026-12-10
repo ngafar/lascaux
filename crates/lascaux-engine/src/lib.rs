@@ -6,7 +6,7 @@ use lascaux_core::{gaussian_blur, resize, rotate_clockwise};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-pub use lascaux_core::{Document, DocumentError, Rgba};
+pub use lascaux_core::{Document, DocumentError, PngError, Rgba, document_from_png, png_bytes};
 
 /// Failure from running or parsing a command.
 #[derive(Debug, Error, PartialEq, Eq)]
