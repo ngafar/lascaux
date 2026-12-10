@@ -1,0 +1,16 @@
+[package]
+name = "lascaux-cli"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "lascaux-cli"
+path = "src/main.rs"
+
+[dependencies]
+lascaux-engine = { path = "../../crates/lascaux-engine" }
+
+[lints]
+workspace = true
