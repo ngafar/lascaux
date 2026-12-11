@@ -1031,3 +1031,66 @@ fn hiding_a_layer_exports_the_visible_stack_and_keeps_hidden_pixels() {
     assert_eq!(session.document().pixel(top, 0, 0).unwrap(), Some(blue));
     assert_eq!(composite_pixel(session.document()), [255, 0, 0, 255]);
 }
+
+#[test]
+fn undo_branch_does_not_reuse_layer_ids() {
+    let mut session = Session::new(Document::new(1, 1).unwrap());
+    let original = only_id(session.document());
+
+    session.execute(Command::AddLayer).unwrap();
+    let first = other_id(session.document(), original);
+    session.execute(Command::Undo).unwrap();
+    session.execute(Command::AddLayer).unwrap();
+    let second = other_id(session.document(), original);
+    assert_ne!(first, second);
+    session.execute(Command::Undo).unwrap();
+    session.execute(Command::Redo).unwrap();
+    assert_eq!(other_id(session.document(), original), second);
+    assert!(!layer_ids(session.document()).contains(&first));
+
+    session.execute(Command::Undo).unwrap();
+    session
+        .execute(Command::DuplicateLayer { id: original })
+        .unwrap();
+    let copy = other_id(session.document(), original);
+    session.execute(Command::Undo).unwrap();
+    session
+        .execute(Command::DuplicateLayer { id: original })
+        .unwrap();
+    let again = other_id(session.document(), original);
+    assert_ne!(copy, again);
+    assert_ne!(again, first);
+    assert_ne!(again, second);
+    session.execute(Command::Undo).unwrap();
+    session.execute(Command::Redo).unwrap();
+    assert_eq!(other_id(session.document(), original), again);
+    assert_eq!(
+        session.document().layer_name(again).unwrap(),
+        "Layer 1 copy"
+    );
+}
+
+#[test]
+fn replace_document_starts_a_new_layer_id_sequence() {
+    let mut session = Session::new(Document::new(1, 1).unwrap());
+    let original = only_id(session.document());
+    session.execute(Command::AddLayer).unwrap();
+    session.execute(Command::Undo).unwrap();
+    session.execute(Command::AddLayer).unwrap();
+    let branched = other_id(session.document(), original);
+    assert!(branched.raw() > 2);
+
+    session.replace_document(Document::new(1, 1).unwrap());
+    let original = only_id(session.document());
+    session.execute(Command::AddLayer).unwrap();
+    let added = other_id(session.document(), original);
+    assert_eq!(added.raw(), original.raw() + 1);
+    assert_ne!(added, branched);
+}
+
+fn other_id(document: &Document, known: LayerId) -> LayerId {
+    layer_ids(document)
+        .into_iter()
+        .find(|id| *id != known)
+        .unwrap()
+}
