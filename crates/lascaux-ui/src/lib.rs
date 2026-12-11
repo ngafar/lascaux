@@ -4,6 +4,7 @@
 //! call [`Session::execute`]. New and Open replace the document and its history.
 //! Open and Export reach files through the shell's [`Platform`].
 
+mod canvas;
 mod platform;
 
 use std::mem::replace;
@@ -11,6 +12,7 @@ use std::sync::mpsc;
 
 use lascaux_engine::{Command, Document, Revision, Rgba, Session, document_from_png, png_bytes};
 
+use canvas::Canvas;
 pub use platform::{FileEvent, Platform, Reply};
 
 const UNTITLED: &str = "untitled.png";
@@ -26,19 +28,13 @@ struct LascauxApp {
     height_text: String,
     radius_text: String,
     status: String,
-    texture: Option<CanvasTexture>,
+    canvas: Canvas,
     file_task: Option<FileTask>,
     modal: Modal,
     ctx: egui::Context,
     sender: mpsc::Sender<FileEvent>,
     events: mpsc::Receiver<FileEvent>,
     close_confirmed: bool,
-}
-
-/// The uploaded image of the document at `revision`.
-struct CanvasTexture {
-    revision: Revision,
-    handle: egui::TextureHandle,
 }
 
 /// The platform request whose [`Reply`] has not arrived. At most one at a time.
@@ -81,7 +77,7 @@ impl LascauxApp {
             height_text,
             radius_text: "1".to_string(),
             status: String::new(),
-            texture: None,
+            canvas: Canvas::new(),
             file_task: None,
             modal: Modal::None,
             ctx,
@@ -247,6 +243,7 @@ impl LascauxApp {
         self.file_name = file_name;
         self.reset_size_fields();
         self.status.clear();
+        self.canvas.fit();
     }
 
     fn confirm_discard(&mut self) {
@@ -323,11 +320,26 @@ impl LascauxApp {
                     ui.close();
                 }
             });
+            ui.menu_button("View", |ui| {
+                if ui.button("Fit on Screen").clicked() {
+                    self.canvas.fit();
+                    ui.close();
+                }
+                if ui
+                    .add(egui::Button::new("Actual Size").shortcut_text("100%"))
+                    .clicked()
+                {
+                    self.canvas.actual_size(self.session.document());
+                    ui.close();
+                }
+            });
         });
     }
 
     fn controls(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().show(ui, |ui| {
+            self.canvas.tool_picker(ui);
+            ui.separator();
             let (width, height) = {
                 let document = self.session.document();
                 (document.width(), document.height())
@@ -364,37 +376,6 @@ impl LascauxApp {
                 ui.colored_label(color, &self.status);
             }
         });
-    }
-
-    fn paint_document(&mut self, ui: &mut egui::Ui) {
-        let document = self.session.document();
-        let (width, height) = (document.width(), document.height());
-        let max_side = ui.ctx().input(|input| input.max_texture_side);
-        if width as usize > max_side || height as usize > max_side {
-            self.texture = None;
-            ui.label("The document is too large to draw.");
-            return;
-        }
-
-        let revision = self.session.revision();
-        let options = egui::TextureOptions::NEAREST;
-        let texture = match &mut self.texture {
-            Some(texture) if texture.revision == revision => texture,
-            Some(texture) => {
-                texture.handle.set(document_image(document), options);
-                texture.revision = revision;
-                texture
-            }
-            None => self.texture.insert(CanvasTexture {
-                revision,
-                handle: ui
-                    .ctx()
-                    .load_texture("document", document_image(document), options),
-            }),
-        };
-
-        let scale = canvas_scale(width, height, ui.available_size());
-        ui.add(egui::Image::from_texture(&texture.handle).fit_to_original_size(scale));
     }
 
     fn modal(&mut self, ctx: &egui::Context) {
@@ -458,7 +439,10 @@ impl LascauxApp {
             .resizable(true)
             .default_size(220.0)
             .show(ui, |ui| self.controls(ui));
-        egui::CentralPanel::default().show(ui, |ui| self.paint_document(ui));
+        egui::CentralPanel::default().show(ui, |ui| {
+            self.canvas
+                .show(ui, self.session.document(), self.session.revision());
+        });
         self.modal(ui.ctx());
         self.platform.set_unsaved(self.unsaved());
     }
@@ -468,11 +452,6 @@ impl eframe::App for LascauxApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.show(ui);
     }
-}
-
-fn document_image(document: &Document) -> egui::ColorImage {
-    let size = [document.width() as usize, document.height() as usize];
-    egui::ColorImage::from_rgba_unmultiplied(size, &document.composite_rgba8())
 }
 
 /// Parses two size fields, or returns the message to show.
@@ -564,18 +543,6 @@ fn startup_document() -> Document {
     document
 }
 
-fn canvas_scale(width: u32, height: u32, available: egui::Vec2) -> f32 {
-    if !available.x.is_finite()
-        || !available.y.is_finite()
-        || available.x < 1.0
-        || available.y < 1.0
-    {
-        return 32.0;
-    }
-    let fit = (available.x / width as f32).min(available.y / height as f32);
-    if fit >= 1.0 { fit.floor() } else { fit }
-}
-
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};
@@ -585,6 +552,7 @@ mod tests {
         Command, Document, EngineError, PngError, Rgba, Session, document_from_png, png_bytes,
     };
 
+    use super::canvas::{Screen, Tool, View, Viewport};
     use super::{Discard, FileEvent, LascauxApp, Modal, Platform, Reply};
 
     enum Request {
@@ -715,7 +683,6 @@ mod tests {
     }
 
     struct Frame {
-        /// Images uploaded for textures other than the font atlas.
         uploads: Vec<egui::ColorImage>,
         commands: Vec<egui::ViewportCommand>,
     }
@@ -727,11 +694,12 @@ mod tests {
         ));
         let ctx = app.ctx.clone();
         let mut output = ctx.run_ui(input, |ui| app.show(ui));
+        let document_texture = app.canvas.document_texture();
         let uploads = output
             .textures_delta
             .set
             .drain()
-            .filter(|(id, _)| *id != egui::TextureId::default())
+            .filter(|(id, _)| Some(*id) == document_texture)
             .flat_map(|(_, deltas)| deltas)
             .map(|delta| {
                 let egui::ImageData::Color(image) = delta.image;
@@ -766,6 +734,122 @@ mod tests {
     fn document_pixels(document: &Document) -> egui::ColorImage {
         let size = [document.width() as usize, document.height() as usize];
         egui::ColorImage::from_rgba_unmultiplied(size, &document.composite_rgba8())
+    }
+
+    fn placed_app() -> (LascauxApp, FakePlatform) {
+        let (mut app, platform) = app();
+        app.install(Document::new(300, 200).unwrap(), "wide.png".to_string());
+        frame_uploads(&mut app);
+        (app, platform)
+    }
+
+    fn placement(app: &LascauxApp) -> (View, Screen) {
+        let view = app.canvas.view(app.session.document()).unwrap();
+        (view, app.canvas.screen().unwrap())
+    }
+
+    fn document_point(app: &LascauxApp, pos: egui::Pos2) -> egui::Pos2 {
+        let (view, screen) = placement(app);
+        view.screen_to_document(screen).mul_pos(pos)
+    }
+
+    fn assert_near(actual: egui::Pos2, expected: egui::Pos2) {
+        assert!(
+            (actual - expected).length() < 1e-3,
+            "({}, {}) != ({}, {})",
+            actual.x,
+            actual.y,
+            expected.x,
+            expected.y
+        );
+    }
+
+    fn send(app: &mut LascauxApp, events: Vec<egui::Event>) -> Vec<egui::ColorImage> {
+        let input = egui::RawInput {
+            events,
+            ..Default::default()
+        };
+        frame_with(app, input).uploads
+    }
+
+    fn wheel(delta: egui::Vec2) -> egui::Event {
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn button(pos: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn space(pressed: bool) -> egui::Event {
+        egui::Event::Key {
+            key: egui::Key::Space,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn drag(
+        app: &mut LascauxApp,
+        from: egui::Pos2,
+        to: egui::Pos2,
+        hold_space: bool,
+    ) -> Vec<egui::ColorImage> {
+        let mut start = vec![egui::Event::PointerMoved(from)];
+        if hold_space {
+            start.push(space(true));
+        }
+        let mut uploads = send(app, start);
+        uploads.extend(send(app, vec![button(from, true)]));
+        for step in 1..=20 {
+            let pos = from + (to - from) * (step as f32 / 20.0);
+            uploads.extend(send(app, vec![egui::Event::PointerMoved(pos)]));
+        }
+        uploads.extend(send(app, vec![button(to, false)]));
+        if hold_space {
+            uploads.extend(send(app, vec![space(false)]));
+        }
+        uploads
+    }
+
+    fn click(
+        app: &mut LascauxApp,
+        pos: egui::Pos2,
+        modifiers: egui::Modifiers,
+    ) -> Vec<egui::ColorImage> {
+        let mut uploads = send(
+            app,
+            vec![
+                egui::Event::ModifiersChanged(modifiers),
+                egui::Event::PointerMoved(pos),
+            ],
+        );
+        uploads.extend(send(app, vec![button(pos, true)]));
+        uploads.extend(send(app, vec![button(pos, false)]));
+        uploads.extend(send(
+            app,
+            vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)],
+        ));
+        uploads
+    }
+
+    fn pinch(app: &mut LascauxApp, pos: egui::Pos2, factor: f32) -> Vec<egui::ColorImage> {
+        send(
+            app,
+            vec![egui::Event::PointerMoved(pos), egui::Event::Zoom(factor)],
+        )
     }
 
     #[test]
@@ -1093,5 +1177,186 @@ mod tests {
         app.width_text = "many".to_string();
         app.resize();
         assert_eq!(canvas_size(&app), (8, 2));
+    }
+
+    #[test]
+    fn wheel_and_pinch_zoom_around_the_pointer() {
+        let (mut app, _platform) = placed_app();
+        let (fitted, screen) = placement(&app);
+        let pointer = screen.rect.center() + egui::vec2(60.0, -45.0);
+        let under = document_point(&app, pointer);
+
+        send(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(pointer),
+                wheel(egui::vec2(0.0, 5.0)),
+            ],
+        );
+        let (wheeled_in, _) = placement(&app);
+        assert!(wheeled_in.zoom() > fitted.zoom());
+        assert_near(document_point(&app, pointer), under);
+
+        send(&mut app, vec![wheel(egui::vec2(0.0, -5.0))]);
+        let (wheeled_out, _) = placement(&app);
+        assert!(wheeled_out.zoom() < wheeled_in.zoom());
+        assert_near(document_point(&app, pointer), under);
+
+        pinch(&mut app, pointer, 1.5);
+        let (spread, _) = placement(&app);
+        assert!(spread.zoom() > wheeled_out.zoom());
+        assert_near(document_point(&app, pointer), under);
+
+        pinch(&mut app, pointer, 0.25);
+        assert!(placement(&app).0.zoom() < spread.zoom());
+        assert_near(document_point(&app, pointer), under);
+    }
+
+    #[test]
+    fn space_drag_pans_and_a_zoom_tool_drag_does_not() {
+        let (mut app, _platform) = placed_app();
+        app.canvas.set_tool(Tool::Zoom);
+        let (fitted, screen) = placement(&app);
+        let from = screen.rect.center() + egui::vec2(-20.0, 10.0);
+        let to = from + egui::vec2(70.0, -30.0);
+        let under = document_point(&app, from);
+
+        drag(&mut app, from, to, true);
+        let (panned, _) = placement(&app);
+        assert_eq!(panned.zoom(), fitted.zoom());
+        assert_near(document_point(&app, to), under);
+
+        drag(&mut app, to, from, false);
+        assert_eq!(placement(&app).0, panned);
+    }
+
+    #[test]
+    fn zoom_tool_click_steps_in_and_alt_click_steps_out() {
+        let (mut app, _platform) = placed_app();
+        app.canvas.set_tool(Tool::Zoom);
+        let (fitted, screen) = placement(&app);
+        assert_eq!(fitted.zoom(), 2.0, "the test document fits at 200%");
+        let target = screen.rect.center() + egui::vec2(-80.0, 35.0);
+        let under = document_point(&app, target);
+
+        click(&mut app, target, egui::Modifiers::NONE);
+        assert_eq!(placement(&app).0.zoom(), 3.0);
+        assert_near(document_point(&app, target), under);
+
+        click(&mut app, target, egui::Modifiers::ALT);
+        assert_eq!(placement(&app).0.zoom(), 2.0);
+        click(&mut app, target, egui::Modifiers::ALT);
+        assert_eq!(placement(&app).0.zoom(), 1.0);
+        assert_near(document_point(&app, target), under);
+    }
+
+    #[test]
+    fn navigation_leaves_the_document_and_history_alone() {
+        let (mut app, _platform) = placed_app();
+        let blank = current(&app);
+        app.rotate();
+        frame_uploads(&mut app);
+        let revision = app.session.revision();
+        let edited = current(&app);
+        assert!(app.unsaved());
+        let (_, screen) = placement(&app);
+        let point = screen.rect.center() + egui::vec2(30.0, 20.0);
+
+        let mut uploads = send(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(point),
+                wheel(egui::vec2(0.0, 5.0)),
+            ],
+        );
+        uploads.extend(pinch(&mut app, point, 0.5));
+        uploads.extend(drag(&mut app, point, point + egui::vec2(40.0, 25.0), true));
+        app.canvas.set_tool(Tool::Zoom);
+        uploads.extend(click(&mut app, point, egui::Modifiers::NONE));
+        app.canvas.fit();
+        uploads.extend(frame_uploads(&mut app));
+        app.canvas.actual_size(app.session.document());
+        uploads.extend(frame_uploads(&mut app));
+
+        assert_eq!(uploads, []);
+        assert_eq!(app.session.revision(), revision);
+        assert!(app.unsaved());
+        assert_eq!(current(&app), edited);
+
+        app.undo();
+        assert_eq!(current(&app), blank);
+        app.undo();
+        assert_eq!(app.status, EngineError::EmptyHistory.to_string());
+        app.redo();
+        assert_eq!(current(&app), edited);
+    }
+
+    #[test]
+    fn export_after_navigating_keeps_transparent_pixels_transparent() {
+        let (mut app, platform) = app();
+        frame_uploads(&mut app);
+        let transparent = |pixels: &[u8]| pixels.chunks(4).filter(|pixel| pixel[3] == 0).count();
+        assert!(transparent(&app.session.document().composite_rgba8()) > 0);
+        let (_, screen) = placement(&app);
+        let point = screen.rect.center() + egui::vec2(10.0, -10.0);
+
+        pinch(&mut app, point, 0.5);
+        drag(&mut app, point, point + egui::vec2(30.0, 10.0), true);
+        app.canvas.set_tool(Tool::Zoom);
+        click(&mut app, point, egui::Modifiers::ALT);
+        app.export();
+
+        let (_, bytes, _reply) = platform.take_export();
+        let exported = document_from_png(&bytes).unwrap();
+        assert_eq!(snapshot(&exported), current(&app));
+        assert_eq!(
+            transparent(&exported.composite_rgba8()),
+            transparent(&app.session.document().composite_rgba8())
+        );
+    }
+
+    #[test]
+    fn open_and_new_reset_the_view_to_fit() {
+        let (mut app, platform) = placed_app();
+        let (fitted, screen) = placement(&app);
+        pinch(&mut app, screen.rect.center(), 0.5);
+        assert_ne!(placement(&app).0, fitted);
+
+        open_with(&mut app, &platform, opened("photo.png", photo_png()));
+        frame_uploads(&mut app);
+        let (view, screen) = placement(&app);
+        assert_eq!(view, Viewport::Fit.view(egui::vec2(3.0, 2.0), screen));
+
+        pinch(&mut app, screen.rect.center(), 0.5);
+        assert_ne!(placement(&app).0, view);
+        app.new_document();
+        set_new_size(&mut app, "5", "2");
+        app.create_document();
+        frame_uploads(&mut app);
+        let (view, screen) = placement(&app);
+        assert_eq!(view, Viewport::Fit.view(egui::vec2(5.0, 2.0), screen));
+    }
+
+    #[test]
+    fn fit_on_screen_and_actual_size_place_the_document() {
+        let (mut app, _platform) = placed_app();
+        let (fitted, screen) = placement(&app);
+        let middle = screen.rect.center();
+
+        app.canvas.actual_size(app.session.document());
+        frame_uploads(&mut app);
+        assert_eq!(placement(&app).0.zoom(), 1.0);
+        assert_near(document_point(&app, middle), egui::pos2(150.0, 100.0));
+
+        pinch(&mut app, middle + egui::vec2(90.0, 40.0), 3.0);
+        let centered = document_point(&app, middle);
+        app.canvas.actual_size(app.session.document());
+        frame_uploads(&mut app);
+        assert_eq!(placement(&app).0.zoom(), 1.0);
+        assert_near(document_point(&app, middle), centered);
+
+        app.canvas.fit();
+        frame_uploads(&mut app);
+        assert_eq!(placement(&app).0, fitted);
     }
 }
