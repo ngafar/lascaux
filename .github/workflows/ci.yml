@@ -25,7 +25,33 @@ jobs:
       - name: WebAssembly
         run: cargo check -p lascaux --target wasm32-unknown-unknown
       - name: Install trunk
-        run: cargo install --locked trunk --version 0.22.2
+        run: |
+          set -euo pipefail
+          version=0.22.2
+          case "${RUNNER_OS}-${RUNNER_ARCH}" in
+            Linux-X64) target=x86_64-unknown-linux-gnu ;;
+            Linux-ARM64) target=aarch64-unknown-linux-gnu ;;
+            *)
+              echo "unsupported runner ${RUNNER_OS}-${RUNNER_ARCH}" >&2
+              exit 1
+              ;;
+          esac
+          asset="trunk-${target}.tar.gz"
+          base="https://github.com/trunk-rs/trunk/releases/download/v${version}"
+          curl -fsSL -o "$asset" "${base}/${asset}"
+          curl -fsSL -o "${asset}.sha256" "${base}/${asset}.sha256"
+          expected="$(tr -d '[:space:]' < "${asset}.sha256")"
+          actual="$(sha256sum "$asset" | awk '{print $1}')"
+          if [ "$actual" != "$expected" ]; then
+            echo "checksum mismatch for ${asset}" >&2
+            exit 1
+          fi
+          tar -xzf "$asset" trunk
+          bindir="${CARGO_HOME:-$HOME/.cargo}/bin"
+          mkdir -p "$bindir"
+          install -m 755 trunk "$bindir/trunk"
+          echo "$bindir" >> "$GITHUB_PATH"
+          trunk --version | grep -q "trunk ${version}"
       - name: Browser package
         working-directory: apps/lascaux
         run: |
