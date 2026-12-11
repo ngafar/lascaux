@@ -1,14 +1,12 @@
-//! Opens a PNG, runs session commands, and writes a PNG.
-
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use lascaux_engine::{
-    Command, Document, EngineError, PngError, Session, command_from_json, document_from_png,
-    png_bytes,
+    Command, Document, EngineError, PngError, ProjectError, Session, command_from_json,
+    document_from_png, document_from_project, png_bytes, project_bytes,
 };
 use serde_json::{Map, Value, json};
 use thiserror::Error;
@@ -30,9 +28,19 @@ enum CliError {
     #[error(transparent)]
     Png(#[from] PngError),
     #[error(transparent)]
+    Project(#[from] ProjectError),
+    #[error(transparent)]
     Engine(#[from] EngineError),
     #[error("invalid workflow json: {0}")]
     Workflow(String),
+    #[error("{0}")]
+    Format(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum ImageFormat {
+    Png,
+    Lascaux,
 }
 
 #[derive(Parser)]
@@ -50,6 +58,8 @@ enum CliCommand {
         width: u32,
         #[arg(long)]
         height: u32,
+        #[arg(long, value_enum)]
+        format: Option<ImageFormat>,
         #[arg(short, long)]
         output: PathBuf,
     },
@@ -57,6 +67,8 @@ enum CliCommand {
         input: PathBuf,
         #[arg(long)]
         degrees: f32,
+        #[arg(long, value_enum)]
+        format: Option<ImageFormat>,
         #[arg(short, long)]
         output: PathBuf,
     },
@@ -64,6 +76,8 @@ enum CliCommand {
         input: PathBuf,
         #[arg(long)]
         radius: f32,
+        #[arg(long, value_enum)]
+        format: Option<ImageFormat>,
         #[arg(short, long)]
         output: PathBuf,
     },
@@ -71,6 +85,8 @@ enum CliCommand {
         input: PathBuf,
         #[arg(long)]
         command: String,
+        #[arg(long, value_enum)]
+        format: Option<ImageFormat>,
         #[arg(short, long)]
         output: PathBuf,
     },
@@ -106,25 +122,39 @@ fn run() -> Result<(), CliError> {
             input,
             width,
             height,
+            format,
             output,
-        } => edit_png(&input, vec![Command::Resize { width, height }], &output),
+        } => edit(
+            &input,
+            vec![Command::Resize { width, height }],
+            &output,
+            format,
+        ),
         CliCommand::Rotate {
             input,
             degrees,
+            format,
             output,
-        } => edit_png(&input, vec![Command::Rotate { degrees }], &output),
+        } => edit(&input, vec![Command::Rotate { degrees }], &output, format),
         CliCommand::Blur {
             input,
             radius,
+            format,
             output,
-        } => edit_png(&input, vec![Command::GaussianBlur { radius }], &output),
+        } => edit(
+            &input,
+            vec![Command::GaussianBlur { radius }],
+            &output,
+            format,
+        ),
         CliCommand::Execute {
             input,
             command,
+            format,
             output,
         } => {
             let command = command_from_json(&command)?;
-            edit_png(&input, vec![command], &output)
+            edit(&input, vec![command], &output, format)
         }
         CliCommand::Run { workflow } => run_workflow(&workflow),
         CliCommand::Layers { input, command } => list_layers(&input, command),
@@ -137,7 +167,7 @@ fn run_workflow(path: &Path) -> Result<(), CliError> {
         source,
     })?;
     let workflow = parse_workflow(&text)?;
-    edit_png(&workflow.input, workflow.commands, &workflow.output)
+    edit(&workflow.input, workflow.commands, &workflow.output, None)
 }
 
 fn parse_workflow(text: &str) -> Result<Workflow, CliError> {
@@ -182,11 +212,7 @@ fn list_layers(input: &Path, commands: Vec<String>) -> Result<(), CliError> {
     for command in commands {
         parsed.push(command_from_json(&command)?);
     }
-    let bytes = fs::read(input).map_err(|source| CliError::Read {
-        path: input.to_path_buf(),
-        source,
-    })?;
-    let mut session = Session::new(document_from_png(&bytes)?);
+    let mut session = Session::new(open_document(input)?);
     for command in parsed {
         session.execute(command)?;
     }
@@ -208,18 +234,67 @@ fn layer_listing(document: &Document) -> Result<String, CliError> {
     Ok(serde_json::to_string(&json!({ "layers": layers })).expect("layer listing is json"))
 }
 
-fn edit_png(input: &Path, commands: Vec<Command>, output: &Path) -> Result<(), CliError> {
-    let bytes = fs::read(input).map_err(|source| CliError::Read {
-        path: input.to_path_buf(),
-        source,
-    })?;
-    let mut session = Session::new(document_from_png(&bytes)?);
+fn edit(
+    input: &Path,
+    commands: Vec<Command>,
+    output: &Path,
+    format: Option<ImageFormat>,
+) -> Result<(), CliError> {
+    let format = output_format(output, format)?;
+    let mut session = Session::new(open_document(input)?);
     for command in commands {
         session.execute(command)?;
     }
-    let encoded = png_bytes(session.document())?;
-    fs::write(output, encoded).map_err(|source| CliError::Write {
-        path: output.to_path_buf(),
+    write_document(output, format, session.document())
+}
+
+fn extension_format(path: &Path) -> Option<ImageFormat> {
+    let ext = path.extension()?.to_str()?;
+    if ext.eq_ignore_ascii_case("png") {
+        Some(ImageFormat::Png)
+    } else if ext.eq_ignore_ascii_case("lascaux") {
+        Some(ImageFormat::Lascaux)
+    } else {
+        None
+    }
+}
+
+fn output_format(path: &Path, explicit: Option<ImageFormat>) -> Result<ImageFormat, CliError> {
+    let from_path = extension_format(path);
+    match (explicit, from_path) {
+        (Some(flag), Some(ext)) if flag != ext => Err(CliError::Format(
+            "output extension does not match --format".to_string(),
+        )),
+        (Some(flag), _) => Ok(flag),
+        (None, Some(ext)) => Ok(ext),
+        (None, None) => Err(CliError::Format(
+            "output needs a .png or .lascaux extension, or --format".to_string(),
+        )),
+    }
+}
+
+fn open_document(path: &Path) -> Result<Document, CliError> {
+    let bytes = fs::read(path).map_err(|source| CliError::Read {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    match extension_format(path) {
+        Some(ImageFormat::Png) => Ok(document_from_png(&bytes)?),
+        Some(ImageFormat::Lascaux) => Ok(document_from_project(&bytes)?),
+        None => Err(CliError::Format(format!(
+            "{} needs a .png or .lascaux extension",
+            path.display()
+        ))),
+    }
+}
+
+fn write_document(path: &Path, format: ImageFormat, document: &Document) -> Result<(), CliError> {
+    let encoded = match format {
+        ImageFormat::Png => png_bytes(document)?,
+        ImageFormat::Lascaux => project_bytes(document)?,
+    };
+    fs::write(path, encoded).map_err(|source| CliError::Write {
+        path: path.to_path_buf(),
         source,
     })
 }

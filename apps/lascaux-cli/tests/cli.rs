@@ -2,7 +2,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use lascaux_engine::{Command as Edit, Document, Rgba, Session, document_from_png, png_bytes};
+use lascaux_engine::{
+    Command as Edit, Document, Rgba, Session, document_from_png, document_from_project, png_bytes,
+};
 
 fn sample_png() -> Vec<u8> {
     let mut document = Document::new(2, 2).unwrap();
@@ -413,4 +415,306 @@ fn failed_second_command_does_not_create_output() {
     assert!(output.stdout.is_empty());
     assert_eq!(String::from_utf8_lossy(&output.stderr).trim_end(), reason);
     assert!(!scratch.path().join("out.png").exists());
+}
+
+fn assert_ok(output: &std::process::Output) {
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn open_saved(path: &Path) -> Document {
+    let bytes = fs::read(path).unwrap();
+    let ext = path.extension().and_then(|ext| ext.to_str()).unwrap();
+    if ext.eq_ignore_ascii_case("png") {
+        document_from_png(&bytes).unwrap()
+    } else {
+        document_from_project(&bytes).unwrap()
+    }
+}
+
+fn assert_same_document(left: &Document, right: &Document) {
+    assert_eq!(left.width(), right.width());
+    assert_eq!(left.height(), right.height());
+    assert_eq!(left.next_layer_id(), right.next_layer_id());
+    let ids: Vec<_> = left.layer_ids().collect();
+    assert_eq!(ids, right.layer_ids().collect::<Vec<_>>());
+    for id in ids {
+        assert_eq!(left.layer_name(id).unwrap(), right.layer_name(id).unwrap());
+        assert_eq!(left.is_visible(id).unwrap(), right.is_visible(id).unwrap());
+        assert_eq!(left.opacity(id).unwrap(), right.opacity(id).unwrap());
+        for y in 0..left.height() {
+            for x in 0..left.width() {
+                assert_eq!(
+                    left.pixel(id, x, y).unwrap(),
+                    right.pixel(id, x, y).unwrap()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn saved_project_keeps_hidden_layer_pixels_across_invocations() {
+    let scratch = Scratch::new("project-invocations");
+    let source = write_sample(scratch.path());
+    let opened = document_from_png(&source).unwrap();
+    let base_id = opened.layer_ids().next().unwrap();
+
+    let created = lascaux(
+        scratch.path(),
+        &[
+            "execute",
+            "in.png",
+            "--command",
+            r#"{"type":"add_layer"}"#,
+            "-o",
+            "art.lascaux",
+        ],
+    );
+    assert_ok(&created);
+    assert!(created.stdout.is_empty());
+    let mut first = Session::new(document_from_png(&source).unwrap());
+    first.execute(Edit::AddLayer).unwrap();
+    let saved = open_saved(&scratch.path().join("art.lascaux"));
+    assert_same_document(first.document(), &saved);
+    let top = saved.layer_ids().last().unwrap();
+
+    let workflow = serde_json::json!({
+        "input": "art.lascaux",
+        "commands": [
+            { "type": "set_layer_visibility", "id": base_id.raw(), "visible": false },
+            { "type": "set_layer_opacity", "id": top.raw(), "opacity": 0.25 },
+            { "type": "rename_layer", "id": top.raw(), "name": "Paint" }
+        ],
+        "output": "edited.lascaux"
+    });
+    fs::write(
+        scratch.path().join("workflow.json"),
+        serde_json::to_string(&workflow).unwrap(),
+    )
+    .unwrap();
+    let edited_run = lascaux(scratch.path(), &["run", "workflow.json"]);
+    assert_ok(&edited_run);
+    assert!(edited_run.stdout.is_empty());
+
+    let mut second = Session::new(open_saved(&scratch.path().join("art.lascaux")));
+    second
+        .execute(Edit::SetLayerVisibility {
+            id: base_id,
+            visible: false,
+        })
+        .unwrap();
+    second
+        .execute(Edit::SetLayerOpacity {
+            id: top,
+            opacity: 0.25,
+        })
+        .unwrap();
+    second
+        .execute(Edit::RenameLayer {
+            id: top,
+            name: "Paint".to_string(),
+        })
+        .unwrap();
+    let edited = open_saved(&scratch.path().join("edited.lascaux"));
+    assert_same_document(second.document(), &edited);
+    for y in 0..opened.height() {
+        for x in 0..opened.width() {
+            assert_eq!(
+                edited.pixel(base_id, x, y).unwrap(),
+                opened.pixel(base_id, x, y).unwrap()
+            );
+        }
+    }
+    assert!(!edited.is_visible(base_id).unwrap());
+    assert_eq!(edited.layer_name(top).unwrap(), "Paint");
+    assert_eq!(edited.opacity(top).unwrap().value(), 0.25);
+    assert_eq!(edited.pixel(top, 0, 0).unwrap(), Some(Rgba::TRANSPARENT));
+
+    let listed = lascaux(scratch.path(), &["layers", "edited.lascaux"]);
+    assert_ok(&listed);
+    assert!(listed.stderr.is_empty());
+    let json: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+    let layers = json["layers"].as_array().unwrap();
+    assert_eq!(layers.len(), 2);
+    assert_eq!(layers[0]["id"].as_u64().unwrap(), base_id.raw());
+    assert!(!layers[0]["visible"].as_bool().unwrap());
+    assert_eq!(layers[0]["index"].as_u64().unwrap(), 0);
+    assert_eq!(layers[1]["name"].as_str().unwrap(), "Paint");
+    assert_eq!(layers[1]["opacity"].as_f64().unwrap(), 0.25);
+
+    let exported = lascaux(
+        scratch.path(),
+        &[
+            "resize",
+            "edited.lascaux",
+            "--width",
+            "2",
+            "--height",
+            "2",
+            "-o",
+            "flat.png",
+        ],
+    );
+    assert_ok(&exported);
+    let mut flat = Session::new(open_saved(&scratch.path().join("edited.lascaux")));
+    flat.execute(Edit::Resize {
+        width: 2,
+        height: 2,
+    })
+    .unwrap();
+    assert_eq!(
+        fs::read(scratch.path().join("flat.png")).unwrap(),
+        png_bytes(flat.document()).unwrap()
+    );
+    let reimported =
+        document_from_png(&fs::read(scratch.path().join("flat.png")).unwrap()).unwrap();
+    assert_eq!(reimported.layer_ids().count(), 1);
+    assert_eq!(
+        open_saved(&scratch.path().join("edited.lascaux"))
+            .layer_ids()
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn output_format_follows_the_flag_or_the_extension() {
+    let scratch = Scratch::new("format");
+    let source = write_sample(scratch.path());
+    let by_flag = lascaux(
+        scratch.path(),
+        &[
+            "blur", "in.png", "--radius", "1", "--format", "lascaux", "-o", "work.bin",
+        ],
+    );
+    assert_ok(&by_flag);
+    let mut session = Session::new(document_from_png(&source).unwrap());
+    session.execute(Edit::GaussianBlur { radius: 1.0 }).unwrap();
+    assert_same_document(
+        session.document(),
+        &document_from_project(&fs::read(scratch.path().join("work.bin")).unwrap()).unwrap(),
+    );
+
+    fs::rename(
+        scratch.path().join("work.bin"),
+        scratch.path().join("work.lascaux"),
+    )
+    .unwrap();
+    let by_extension = lascaux(
+        scratch.path(),
+        &[
+            "rotate",
+            "work.lascaux",
+            "--degrees",
+            "90",
+            "-o",
+            "turned.lascaux",
+        ],
+    );
+    assert_ok(&by_extension);
+    session.execute(Edit::Rotate { degrees: 90.0 }).unwrap();
+    assert_same_document(
+        session.document(),
+        &open_saved(&scratch.path().join("turned.lascaux")),
+    );
+
+    let png_flag = lascaux(
+        scratch.path(),
+        &[
+            "rotate",
+            "turned.lascaux",
+            "--degrees",
+            "90",
+            "--format",
+            "png",
+            "-o",
+            "flat.bin",
+        ],
+    );
+    assert_ok(&png_flag);
+    session.execute(Edit::Rotate { degrees: 90.0 }).unwrap();
+    assert_eq!(
+        fs::read(scratch.path().join("flat.bin")).unwrap(),
+        png_bytes(session.document()).unwrap()
+    );
+
+    let clash = lascaux(
+        scratch.path(),
+        &[
+            "resize",
+            "in.png",
+            "--width",
+            "1",
+            "--height",
+            "1",
+            "--format",
+            "png",
+            "-o",
+            "clash.lascaux",
+        ],
+    );
+    assert!(!clash.status.success());
+    assert!(clash.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&clash.stderr).trim_end(),
+        "output extension does not match --format"
+    );
+    assert!(!scratch.path().join("clash.lascaux").exists());
+
+    let missing = lascaux(
+        scratch.path(),
+        &[
+            "resize", "in.png", "--width", "1", "--height", "1", "-o", "bare",
+        ],
+    );
+    assert!(!missing.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&missing.stderr).trim_end(),
+        "output needs a .png or .lascaux extension, or --format"
+    );
+    assert!(!scratch.path().join("bare").exists());
+}
+
+#[test]
+fn malformed_project_leaves_the_output_unwritten() {
+    let scratch = Scratch::new("bad-project");
+    fs::write(scratch.path().join("bad.lascaux"), b"not a project").unwrap();
+    let listed = lascaux(scratch.path(), &["layers", "bad.lascaux"]);
+    assert!(!listed.status.success());
+    assert!(listed.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&listed.stderr).trim_end(),
+        "malformed project"
+    );
+    let resize = lascaux(
+        scratch.path(),
+        &[
+            "resize",
+            "bad.lascaux",
+            "--width",
+            "1",
+            "--height",
+            "1",
+            "-o",
+            "out.png",
+        ],
+    );
+    assert!(!resize.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&resize.stderr).trim_end(),
+        "malformed project"
+    );
+    assert!(!scratch.path().join("out.png").exists());
+
+    fs::write(scratch.path().join("notes.txt"), b"hello").unwrap();
+    let unknown = lascaux(scratch.path(), &["layers", "notes.txt"]);
+    assert!(!unknown.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&unknown.stderr).trim_end(),
+        "notes.txt needs a .png or .lascaux extension"
+    );
 }

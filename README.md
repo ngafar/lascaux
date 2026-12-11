@@ -2,7 +2,7 @@
 
 Lascaux is a raster image editor. The editing engine is a library. The desktop, the browser, and the CLI are clients of the editing engine. Undo and redo keep earlier documents until those states hold more than 512 MiB of pixel bytes. Buffers the current document still shares do not count. A new edit drops the oldest undo states until the rest fit. `Session::with_history_budget` sets that limit.
 
-`lascaux-core` resizes, rotates, and blurs a document. It opens and writes PNG bytes, and it opens and writes `.lascaux` project bytes. `lascaux-engine` runs resize, rotate, blur, and layer edits as commands and can undo and redo them. `lascaux-cli` runs those edits, a JSON command, a workflow file, and a layer listing. The CLI still reads and writes PNG.
+`lascaux-core` resizes, rotates, and blurs a document. It opens and writes PNG bytes, and it opens and writes `.lascaux` project bytes. `lascaux-engine` runs resize, rotate, blur, and layer edits as commands and can undo and redo them. `lascaux-cli` runs those edits, a JSON command, a workflow file, and a layer listing. The CLI reads and writes PNG and `.lascaux`.
 
 ## Desktop and browser
 
@@ -30,12 +30,14 @@ The project bytes are described in [docs/project-format.md](docs/project-format.
 
 `lascaux-cli` accepts these commands.
 
-- `lascaux-cli resize INPUT --width W --height H -o OUTPUT`
-- `lascaux-cli rotate INPUT --degrees D -o OUTPUT`
-- `lascaux-cli blur INPUT --radius R -o OUTPUT`
-- `lascaux-cli execute INPUT --command JSON -o OUTPUT`
+- `lascaux-cli resize INPUT --width W --height H [--format png|lascaux] -o OUTPUT`
+- `lascaux-cli rotate INPUT --degrees D [--format png|lascaux] -o OUTPUT`
+- `lascaux-cli blur INPUT --radius R [--format png|lascaux] -o OUTPUT`
+- `lascaux-cli execute INPUT --command JSON [--format png|lascaux] -o OUTPUT`
 - `lascaux-cli run WORKFLOW`
 - `lascaux-cli layers INPUT [--command JSON]...`
+
+`INPUT` is a `.png` or a `.lascaux` file. A `.png` output is a flattened export. A `.lascaux` output keeps every layer. `--format png` or `--format lascaux` selects the output when the path has neither extension. When the path extension is `.png` or `.lascaux`, it has to match `--format`. `run` takes the format from the workflow `output` path.
 
 `run` reads a workflow file like this.
 
@@ -49,7 +51,7 @@ The project bytes are described in [docs/project-format.md](docs/project-format.
 
 Paths in the file are opened as given. A relative path uses the working directory. The commands run in order on one session. A later command sees the earlier edit. The CLI writes the output only after every command succeeds. Success exits 0. A failure leaves that path absent, exits non-zero, and prints the reason on stderr.
 
-`layers` prints the stack as JSON and writes no file. Each object has `id`, `name`, `visible`, `opacity`, and `index`. Index 0 is the bottom layer. The same layer commands work in `execute` and in a workflow. PNG export still flattens visible layers.
+`layers` prints the stack as JSON and writes no file. It reads a `.png` or a saved `.lascaux` project. Each object has `id`, `name`, `visible`, `opacity`, and `index`. Index 0 is the bottom layer. The same layer commands work in `execute` and in a workflow. PNG export still flattens visible layers. A later invocation can open the `.lascaux` file and keep editing those layers.
 
 ## Crates
 
