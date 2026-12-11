@@ -75,42 +75,14 @@ pub fn paint_stroke(
     stroke: &Stroke,
     coverage: Option<&CoverageMask>,
 ) -> Result<Option<Document>, PaintError> {
-    if !(stroke.diameter.is_finite() && stroke.diameter > 0.0) {
-        return Err(PaintError::InvalidSize);
-    }
-    if stroke.diameter > MAX_DIAMETER {
-        return Err(PaintError::ExcessiveStroke);
-    }
-    if stroke.points.is_empty() {
-        return Err(PaintError::EmptyStroke);
-    }
-    if stroke.points.len() > MAX_POINTS {
-        return Err(PaintError::ExcessiveStroke);
-    }
-    if stroke
-        .points
-        .iter()
-        .any(|point| !point[0].is_finite() || !point[1].is_finite())
-    {
-        return Err(PaintError::InvalidPoint);
-    }
-    let opacity = Opacity::new(stroke.opacity)?;
-    if document.pixel(stroke.layer, 0, 0).is_err() {
-        return Err(PaintError::Document(DocumentError::MissingLayer));
-    }
-    if let Some(mask) = coverage
-        && (mask.width() != document.width() || mask.height() != document.height())
-    {
-        return Err(PaintError::CoverageSize);
-    }
-    if opacity.value() == 0.0 {
+    let Some(opacity) = stroke_opacity(document, stroke, coverage)? else {
         return Ok(None);
-    }
+    };
 
     let width = document.width();
     let height = document.height();
     let radius = stroke.diameter * 0.5;
-    let centers = stamp_centers(&stroke.points, width, height, radius)?;
+    let centers = plan_stroke(&stroke.points, width, height, radius)?.centers;
     let Some((origin_x, origin_y, span_x, span_y)) = dirty_rect(width, height, radius, &centers)
     else {
         return Ok(None);
@@ -131,7 +103,6 @@ pub fn paint_stroke(
 
     let tool = stroke.tool;
     let color = stroke.color;
-    let opacity = opacity.value();
     let mut changed = false;
     let next = document.edit_layer_pixels(stroke.layer, |pixels| {
         for (index, is_covered) in mask.covered.iter().copied().enumerate() {
@@ -185,6 +156,46 @@ pub fn paint_stroke(
     if changed { Ok(Some(next)) } else { Ok(None) }
 }
 
+fn stroke_opacity(
+    document: &Document,
+    stroke: &Stroke,
+    coverage: Option<&CoverageMask>,
+) -> Result<Option<f32>, PaintError> {
+    if !(stroke.diameter.is_finite() && stroke.diameter > 0.0) {
+        return Err(PaintError::InvalidSize);
+    }
+    if stroke.diameter > MAX_DIAMETER {
+        return Err(PaintError::ExcessiveStroke);
+    }
+    if stroke.points.is_empty() {
+        return Err(PaintError::EmptyStroke);
+    }
+    if stroke.points.len() > MAX_POINTS {
+        return Err(PaintError::ExcessiveStroke);
+    }
+    if stroke
+        .points
+        .iter()
+        .any(|point| !point[0].is_finite() || !point[1].is_finite())
+    {
+        return Err(PaintError::InvalidPoint);
+    }
+    let opacity = Opacity::new(stroke.opacity)?;
+    if document.pixel(stroke.layer, 0, 0).is_err() {
+        return Err(PaintError::Document(DocumentError::MissingLayer));
+    }
+    if let Some(mask) = coverage
+        && (mask.width() != document.width() || mask.height() != document.height())
+    {
+        return Err(PaintError::CoverageSize);
+    }
+    if opacity.value() == 0.0 {
+        Ok(None)
+    } else {
+        Ok(Some(opacity.value()))
+    }
+}
+
 fn erase(pixel: Rgba, opacity: f32) -> Rgba {
     if opacity == 0.0 || pixel.a == 0 {
         return pixel;
@@ -205,12 +216,12 @@ struct PlannedStamps {
     visits: u64,
 }
 
-fn stamp_centers(
+fn plan_stroke(
     points: &[[f32; 2]],
     width: u32,
     height: u32,
     radius: f32,
-) -> Result<Vec<[f32; 2]>, PaintError> {
+) -> Result<PlannedStamps, PaintError> {
     let step = stamp_step(radius);
     let margin = clip_margin(radius);
     let mut planned = PlannedStamps {
@@ -219,7 +230,7 @@ fn stamp_centers(
     };
     if points.len() == 1 {
         push_center(&mut planned, width, height, radius, points[0])?;
-        return Ok(planned.centers);
+        return Ok(planned);
     }
     for pair in points.windows(2) {
         let Clipped::Segment { start, end } =
@@ -229,7 +240,35 @@ fn stamp_centers(
         };
         push_segment(&mut planned, width, height, radius, start, end, step)?;
     }
-    Ok(planned.centers)
+    Ok(planned)
+}
+
+fn plan_extension(
+    previous: [f32; 2],
+    points: &[[f32; 2]],
+    width: u32,
+    height: u32,
+    radius: f32,
+    visits: u64,
+) -> Result<PlannedStamps, PaintError> {
+    let step = stamp_step(radius);
+    let margin = clip_margin(radius);
+    let mut planned = PlannedStamps {
+        centers: Vec::new(),
+        visits,
+    };
+    let mut prev = previous;
+    for point in points {
+        let Clipped::Segment { start, end } =
+            clip_segment(prev, *point, width as f32, height as f32, margin)?
+        else {
+            prev = *point;
+            continue;
+        };
+        push_segment(&mut planned, width, height, radius, start, end, step)?;
+        prev = *point;
+    }
+    Ok(planned)
 }
 
 fn push_center(
@@ -501,4 +540,287 @@ fn pixel_index(width: u32, x: u32, y: u32) -> Option<usize> {
         .ok()?
         .checked_mul(usize::try_from(width).ok()?)?
         .checked_add(usize::try_from(x).ok()?)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StrokeStyle {
+    pub layer: LayerId,
+    pub tool: StrokeTool,
+    pub color: [u8; 3],
+    pub diameter: f32,
+    pub opacity: f32,
+}
+
+/// Tight RGBA rectangle written by the latest [`StrokePreview`] update.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreviewPatch {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// In-progress stroke kept for preview.
+///
+/// [`StrokePreview::start`] paints the samples it is given. [`StrokePreview::append`]
+/// paints only samples added after that. Each covered pixel is blended once, the
+/// same rule as [`paint_stroke`]. The document passed to `start` is left unchanged.
+pub struct StrokePreview {
+    layer: LayerId,
+    tool: StrokeTool,
+    color: [u8; 3],
+    diameter: f32,
+    opacity: f32,
+    coverage_addr: Option<usize>,
+    base_addr: usize,
+    applied: usize,
+    last_point: [f32; 2],
+    visits: u64,
+    covered: Vec<u8>,
+    document: Document,
+    patch: Option<PreviewPatch>,
+}
+
+impl StrokePreview {
+    /// Paints `stroke` onto a copy of `document`.
+    ///
+    /// `Ok(None)` means the stroke is valid and no pixel changed.
+    pub fn start(
+        document: &Document,
+        stroke: &Stroke,
+        coverage: Option<&CoverageMask>,
+    ) -> Result<Option<Self>, PaintError> {
+        let Some(opacity) = stroke_opacity(document, stroke, coverage)? else {
+            return Ok(None);
+        };
+        let width = document.width();
+        let height = document.height();
+        let cells = (width as usize)
+            .checked_mul(height as usize)
+            .ok_or(PaintError::ExcessiveStroke)?;
+        let mut preview = Self {
+            layer: stroke.layer,
+            tool: stroke.tool,
+            color: stroke.color,
+            diameter: stroke.diameter,
+            opacity,
+            coverage_addr: coverage_addr(coverage),
+            base_addr: document
+                .layer_pixels_addr(stroke.layer)
+                .map_err(PaintError::Document)?,
+            applied: 0,
+            last_point: [0.0, 0.0],
+            visits: 0,
+            covered: vec![0; cells],
+            document: document.clone(),
+            patch: None,
+        };
+        preview.paint_samples(&stroke.points, coverage)?;
+        if preview.patch.is_none() {
+            Ok(None)
+        } else {
+            Ok(Some(preview))
+        }
+    }
+
+    pub fn matches(
+        &self,
+        document: &Document,
+        style: StrokeStyle,
+        coverage: Option<&CoverageMask>,
+    ) -> bool {
+        let Ok(addr) = document.layer_pixels_addr(style.layer) else {
+            return false;
+        };
+        self.layer == style.layer
+            && self.tool == style.tool
+            && self.color == style.color
+            && self.diameter == style.diameter
+            && self.opacity == style.opacity
+            && self.base_addr == addr
+            && self.coverage_addr == coverage_addr(coverage)
+    }
+
+    pub fn applied(&self) -> usize {
+        self.applied
+    }
+
+    pub fn document(&self) -> &Document {
+        &self.document
+    }
+
+    /// Rectangle changed by the latest [`StrokePreview::start`] or [`StrokePreview::append`].
+    ///
+    /// A second call returns [`None`] until the next update.
+    pub fn take_patch(&mut self) -> Option<PreviewPatch> {
+        self.patch.take()
+    }
+
+    /// Paints `points` as samples after the ones already applied.
+    pub fn append(
+        &mut self,
+        points: &[[f32; 2]],
+        coverage: Option<&CoverageMask>,
+    ) -> Result<(), PaintError> {
+        if points.is_empty() {
+            return Ok(());
+        }
+        if coverage_addr(coverage) != self.coverage_addr {
+            return Err(PaintError::CoverageSize);
+        }
+        let total = self
+            .applied
+            .checked_add(points.len())
+            .ok_or(PaintError::ExcessiveStroke)?;
+        if total > MAX_POINTS {
+            return Err(PaintError::ExcessiveStroke);
+        }
+        if points
+            .iter()
+            .any(|point| !point[0].is_finite() || !point[1].is_finite())
+        {
+            return Err(PaintError::InvalidPoint);
+        }
+        self.paint_samples(points, coverage)
+    }
+
+    fn paint_samples(
+        &mut self,
+        points: &[[f32; 2]],
+        coverage: Option<&CoverageMask>,
+    ) -> Result<(), PaintError> {
+        if points.is_empty() {
+            return Ok(());
+        }
+        let width = self.document.width();
+        let height = self.document.height();
+        let radius = self.diameter * 0.5;
+        let planned = if self.applied == 0 {
+            plan_stroke(points, width, height, radius)?
+        } else if self.applied == 1 {
+            let mut all = Vec::with_capacity(1 + points.len());
+            all.push(self.last_point);
+            all.extend_from_slice(points);
+            plan_stroke(&all, width, height, radius)?
+        } else {
+            plan_extension(self.last_point, points, width, height, radius, self.visits)?
+        };
+        self.visits = planned.visits;
+        let mut newly = Vec::new();
+        let limit = radius * radius;
+        for center in planned.centers {
+            stamp_uncovered(
+                width,
+                height,
+                radius,
+                limit,
+                center,
+                &mut self.covered,
+                &mut newly,
+            );
+        }
+        self.patch = None;
+        let mut min_x = width;
+        let mut min_y = height;
+        let mut max_x = 0u32;
+        let mut max_y = 0u32;
+        let mut changed = false;
+        let tool = self.tool;
+        let color = self.color;
+        let opacity = self.opacity;
+        self.document.edit_layer_pixels_mut(self.layer, |pixels| {
+            for (x, y) in newly {
+                let pixel_opacity = match coverage {
+                    None => opacity,
+                    Some(coverage) => {
+                        let sample = coverage.coverage(x, y);
+                        if sample == 0 {
+                            continue;
+                        }
+                        if sample == 255 {
+                            opacity
+                        } else {
+                            let scaled = opacity * (f32::from(sample) / 255.0);
+                            if scaled == 0.0 {
+                                continue;
+                            }
+                            scaled
+                        }
+                    }
+                };
+                let Some(index) = pixel_index(width, x, y) else {
+                    continue;
+                };
+                let updated = match tool {
+                    StrokeTool::Brush => document::source_over(
+                        pixels[index],
+                        Rgba {
+                            r: color[0],
+                            g: color[1],
+                            b: color[2],
+                            a: 255,
+                        },
+                        pixel_opacity,
+                    ),
+                    StrokeTool::Eraser => erase(pixels[index], pixel_opacity),
+                };
+                if updated != pixels[index] {
+                    pixels[index] = updated;
+                    changed = true;
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x + 1);
+                    max_y = max_y.max(y + 1);
+                }
+            }
+        })?;
+        self.applied += points.len();
+        self.last_point = points[points.len() - 1];
+        if changed {
+            let rect_width = max_x - min_x;
+            let rect_height = max_y - min_y;
+            self.patch = Some(PreviewPatch {
+                x: min_x,
+                y: min_y,
+                width: rect_width,
+                height: rect_height,
+                rgba: self
+                    .document
+                    .composite_rect_rgba8(min_x, min_y, rect_width, rect_height),
+            });
+        }
+        Ok(())
+    }
+}
+
+fn coverage_addr(coverage: Option<&CoverageMask>) -> Option<usize> {
+    coverage.map(|mask| mask.samples().as_ptr() as usize)
+}
+
+fn stamp_uncovered(
+    width: u32,
+    height: u32,
+    radius: f32,
+    limit: f32,
+    center: [f32; 2],
+    covered: &mut [u8],
+    newly: &mut Vec<(u32, u32)>,
+) {
+    let Some(bounds) = stamp_bounds(width, height, radius, center) else {
+        return;
+    };
+    let row = width as usize;
+    for y in bounds.y0..bounds.y1 {
+        for x in bounds.x0..bounds.x1 {
+            if !covers(center, limit, x, y) {
+                continue;
+            }
+            let index = y as usize * row + x as usize;
+            if covered[index] == 0 {
+                covered[index] = 1;
+                newly.push((x, y));
+            }
+        }
+    }
 }

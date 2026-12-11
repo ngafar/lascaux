@@ -1045,6 +1045,54 @@ mod tests {
         frame_with(app, egui::RawInput::default()).uploads
     }
 
+    fn frame_deltas(
+        app: &mut LascauxApp,
+        events: Vec<egui::Event>,
+    ) -> Vec<(Option<[usize; 2]>, egui::ColorImage)> {
+        let input = egui::RawInput {
+            events,
+            ..Default::default()
+        };
+        let ctx = app.ctx.clone();
+        let mut output = ctx.run_ui(input, |ui| app.show(ui));
+        let document_texture = app.canvas.document_texture();
+        let deltas = output
+            .textures_delta
+            .set
+            .drain()
+            .filter(|(id, _)| Some(*id) == document_texture)
+            .flat_map(|(_, deltas)| deltas)
+            .map(|delta| {
+                let egui::ImageData::Color(image) = delta.image;
+                (delta.pos, (*image).clone())
+            })
+            .collect();
+        output.drop_without_applying_deltas();
+        deltas
+    }
+
+    fn fold_delta(
+        image: &mut [u8],
+        canvas_width: usize,
+        pos: Option<[usize; 2]>,
+        upload: &egui::ColorImage,
+    ) {
+        let [x, y] = pos.unwrap_or([0, 0]);
+        if pos.is_none() {
+            for (dst, pixel) in image.as_chunks_mut::<4>().0.iter_mut().zip(upload.pixels()) {
+                *dst = pixel.to_array();
+            }
+            return;
+        }
+        for row in 0..upload.height() {
+            for col in 0..upload.width() {
+                let dst = ((y + row) * canvas_width + x + col) * 4;
+                image[dst..dst + 4]
+                    .copy_from_slice(&upload.pixels()[row * upload.width() + col].to_array());
+            }
+        }
+    }
+
     fn close_requested_frame(app: &mut LascauxApp) -> Frame {
         let info = egui::ViewportInfo {
             events: vec![egui::ViewportEvent::Close],
@@ -2545,6 +2593,55 @@ mod tests {
         app.redo();
         assert_eq!(current(&app), snapshot(expected.document()));
         app.undo();
+        app.undo();
+        assert_eq!(app.status, EngineError::EmptyHistory.to_string());
+    }
+
+    #[test]
+    fn a_still_pointer_skips_upload_and_undo_restores_the_previewed_stroke() {
+        let (mut app, _platform) = placed_app();
+        press(&mut app, egui::Key::B, egui::Modifiers::NONE);
+        let (_, screen) = placement(&app);
+        let from = screen.rect.center();
+        let mid = from + egui::vec2(36.0, -12.0);
+        let to = from + egui::vec2(80.0, 18.0);
+        let before = app.session.document().composite_rgba8();
+        let width = app.session.document().width() as usize;
+
+        send(&mut app, vec![egui::Event::PointerMoved(from)]);
+        let mut folded = before.clone();
+        let mut partial = false;
+        for events in [
+            vec![button(from, true)],
+            vec![egui::Event::PointerMoved(mid)],
+            vec![],
+            vec![egui::Event::PointerMoved(to)],
+            vec![button(to, false)],
+            vec![],
+        ] {
+            let idle = events.is_empty();
+            let deltas = frame_deltas(&mut app, events);
+            if idle {
+                assert_eq!(deltas, []);
+            }
+            for (pos, image) in &deltas {
+                if pos.is_some() {
+                    partial = true;
+                    assert!(
+                        image.width() * image.height()
+                            < width * app.session.document().height() as usize,
+                        "a preview upload is a region of the canvas"
+                    );
+                }
+                fold_delta(&mut folded, width, *pos, image);
+            }
+        }
+        assert!(partial, "the stroke updates a region of the texture");
+        assert_eq!(folded, app.session.document().composite_rgba8());
+        assert!(!app.painting.is_drawing());
+
+        app.undo();
+        assert_eq!(app.session.document().composite_rgba8(), before);
         app.undo();
         assert_eq!(app.status, EngineError::EmptyHistory.to_string());
     }

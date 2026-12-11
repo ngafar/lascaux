@@ -1,4 +1,7 @@
-use lascaux_engine::{Command, CoverageMask, Document, LayerId, Stroke, StrokeTool, paint_stroke};
+use lascaux_engine::{
+    Command, CoverageMask, Document, LayerId, PreviewPatch, Stroke, StrokePreview, StrokeStyle,
+    StrokeTool,
+};
 
 use crate::canvas::Tool;
 
@@ -30,11 +33,15 @@ struct Draft {
 
 pub(crate) struct Painting {
     draft: Option<Draft>,
+    preview: Option<StrokePreview>,
 }
 
 impl Painting {
     pub fn new() -> Self {
-        Self { draft: None }
+        Self {
+            draft: None,
+            preview: None,
+        }
     }
 
     pub fn is_drawing(&self) -> bool {
@@ -43,6 +50,7 @@ impl Painting {
 
     pub fn cancel(&mut self) {
         self.draft = None;
+        self.preview = None;
     }
 
     pub fn diameter(&self, settings: BrushSettings) -> f32 {
@@ -56,6 +64,7 @@ impl Painting {
         let Some(tool) = stroke_tool(tool) else {
             return;
         };
+        self.preview = None;
         self.draft = Some(Draft {
             layer,
             tool,
@@ -80,48 +89,61 @@ impl Painting {
         self.draft.take().map(command_from_draft)
     }
 
-    pub fn preview(
-        &self,
-        document: &Document,
-        coverage: Option<&CoverageMask>,
-    ) -> Option<Document> {
-        let draft = self.draft.as_ref()?;
-        paint_stroke(document, &stroke_from_draft(draft), coverage)
+    pub fn sync(&mut self, document: &Document, coverage: Option<&CoverageMask>) {
+        let Some(draft) = self.draft.as_ref() else {
+            return;
+        };
+        let layer = draft.layer;
+        let tool = draft.tool;
+        let color = draft.color;
+        let size = draft.size;
+        let opacity = draft.opacity;
+        let point_len = draft.points.len();
+        let same = self.preview.as_ref().is_some_and(|preview| {
+            preview.matches(
+                document,
+                StrokeStyle {
+                    layer,
+                    tool,
+                    color,
+                    diameter: size,
+                    opacity,
+                },
+                coverage,
+            )
+        });
+        if same {
+            let applied = self.preview.as_ref().unwrap().applied();
+            if applied == point_len {
+                return;
+            }
+            if applied < point_len {
+                let suffix = self.draft.as_ref().unwrap().points[applied..].to_vec();
+                if self
+                    .preview
+                    .as_mut()
+                    .unwrap()
+                    .append(&suffix, coverage)
+                    .is_err()
+                {
+                    self.preview = None;
+                }
+                return;
+            }
+        }
+        let stroke = stroke_from_draft(self.draft.as_ref().unwrap());
+        self.preview = StrokePreview::start(document, &stroke, coverage)
             .ok()
-            .flatten()
+            .flatten();
     }
-}
 
-pub(crate) fn preview_command(
-    document: &Document,
-    command: &Command,
-    coverage: Option<&CoverageMask>,
-) -> Option<Document> {
-    let Command::PaintStroke {
-        id,
-        tool,
-        color,
-        size,
-        opacity,
-        points,
-    } = command
-    else {
-        return None;
-    };
-    paint_stroke(
-        document,
-        &Stroke {
-            layer: *id,
-            tool: *tool,
-            color: color.unwrap_or([0, 0, 0]),
-            diameter: *size,
-            opacity: *opacity,
-            points: points.clone(),
-        },
-        coverage,
-    )
-    .ok()
-    .flatten()
+    pub fn preview_document(&self) -> Option<&Document> {
+        self.preview.as_ref().map(StrokePreview::document)
+    }
+
+    pub fn take_patch(&mut self) -> Option<PreviewPatch> {
+        self.preview.as_mut().and_then(StrokePreview::take_patch)
+    }
 }
 
 fn stroke_tool(tool: Tool) -> Option<StrokeTool> {

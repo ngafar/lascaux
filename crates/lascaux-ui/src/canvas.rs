@@ -1,8 +1,10 @@
 use egui::emath::TSTransform;
 use egui::{Pos2, Rect, Vec2};
-use lascaux_engine::{CoverageMask, Document, LayerId, Revision, Selection, SelectionMode};
+use lascaux_engine::{
+    CoverageMask, Document, LayerId, PreviewPatch, Revision, Selection, SelectionMode,
+};
 
-use crate::painting::{BrushSettings, Painting, preview_command};
+use crate::painting::{BrushSettings, Painting};
 use crate::selection::{self, Selecting};
 
 pub(crate) struct PaintInput<'a> {
@@ -188,6 +190,7 @@ struct DocumentTexture {
     revision: Revision,
     /// `handle` shows a stroke preview, not the pixels of `revision`.
     preview: bool,
+    keep: bool,
     handle: egui::TextureHandle,
 }
 
@@ -279,43 +282,31 @@ impl Canvas {
         } else {
             self.track_selection(&response, tool, &view, screen, &mut selection);
         }
-        let stroke = self.track_stroke(&response, tool, &view, screen, &mut paint);
+        self.track_stroke(&response, tool, &view, screen, &mut paint);
         let coverage = match selection.selection {
             Selection::Inactive => None,
             Selection::Active(mask) => Some(mask),
         };
-
-        let preview = stroke
-            .as_ref()
-            .and_then(|command| preview_command(document, command, coverage))
-            .or_else(|| paint.painting.preview(document, coverage));
-        let shown = preview.as_ref().unwrap_or(document);
+        paint.painting.sync(document, coverage);
+        let stroke = self.finish_stroke(&response, &mut paint);
+        let patch = paint.painting.take_patch();
+        let preview = paint.painting.preview_document();
         let options = egui::TextureOptions {
             magnification: egui::TextureFilter::Nearest,
             minification: egui::TextureFilter::Linear,
             ..egui::TextureOptions::NEAREST
         };
-        let texture = match &mut self.texture {
-            Some(texture)
-                if preview.is_none() && !texture.preview && texture.revision == revision =>
-            {
-                texture
-            }
-            Some(texture) => {
-                texture.handle.set(document_image(shown), options);
-                texture.preview = preview.is_some();
-                if preview.is_none() {
-                    texture.revision = revision;
-                }
-                texture
-            }
-            None => self.texture.insert(DocumentTexture {
+        let texture = if let Some(preview) = preview {
+            self.show_preview(
+                ui.ctx(),
+                preview,
                 revision,
-                preview: preview.is_some(),
-                handle: ui
-                    .ctx()
-                    .load_texture("document", document_image(shown), options),
-            }),
+                stroke.is_some(),
+                patch,
+                options,
+            )
+        } else {
+            self.show_document(ui.ctx(), document, revision, options)
         };
         let texture = texture.handle.id();
 
@@ -446,10 +437,10 @@ impl Canvas {
         view: &View,
         screen: Screen,
         paint: &mut PaintInput<'_>,
-    ) -> Option<lascaux_engine::Command> {
+    ) {
         if !paint.enabled {
             paint.painting.cancel();
-            return None;
+            return;
         }
         let to_document = view.screen_to_document(screen);
         let point_at = |pos: Pos2| {
@@ -471,6 +462,105 @@ impl Canvas {
         {
             paint.painting.extend(point_at(pos));
         }
+    }
+
+    fn show_document(
+        &mut self,
+        ctx: &egui::Context,
+        document: &Document,
+        revision: Revision,
+        options: egui::TextureOptions,
+    ) -> &DocumentTexture {
+        if self
+            .texture
+            .as_ref()
+            .is_some_and(|texture| texture.keep && texture.revision != revision)
+        {
+            let texture = self.texture.as_mut().unwrap();
+            texture.revision = revision;
+            texture.preview = false;
+            texture.keep = false;
+            return self.texture.as_ref().unwrap();
+        }
+        if self
+            .texture
+            .as_ref()
+            .is_some_and(|texture| !texture.preview && texture.revision == revision)
+        {
+            return self.texture.as_ref().unwrap();
+        }
+        self.replace_texture(ctx, document, revision, false, false, options)
+    }
+
+    fn show_preview(
+        &mut self,
+        ctx: &egui::Context,
+        preview: &Document,
+        revision: Revision,
+        keep_stroke: bool,
+        patch: Option<PreviewPatch>,
+        options: egui::TextureOptions,
+    ) -> &DocumentTexture {
+        let compatible = self.texture.as_ref().is_some_and(|texture| {
+            let [width, height] = texture.handle.resolution();
+            width == preview.width() as usize
+                && height == preview.height() as usize
+                && texture.revision == revision
+                && !texture.keep
+        });
+        if compatible {
+            match patch {
+                Some(patch) => {
+                    let texture = self.texture.as_mut().unwrap();
+                    texture.handle.set_partial(
+                        [patch.x as usize, patch.y as usize],
+                        patch_image(&patch),
+                        options,
+                    );
+                    texture.preview = true;
+                    texture.keep = keep_stroke;
+                    return self.texture.as_ref().unwrap();
+                }
+                None if self.texture.as_ref().unwrap().preview => {
+                    self.texture.as_mut().unwrap().keep = keep_stroke;
+                    return self.texture.as_ref().unwrap();
+                }
+                None => {}
+            }
+        }
+        self.replace_texture(ctx, preview, revision, true, keep_stroke, options)
+    }
+
+    fn replace_texture(
+        &mut self,
+        ctx: &egui::Context,
+        document: &Document,
+        revision: Revision,
+        preview: bool,
+        keep: bool,
+        options: egui::TextureOptions,
+    ) -> &DocumentTexture {
+        let image = document_image(document);
+        if let Some(texture) = &mut self.texture {
+            texture.handle.set(image, options);
+            texture.revision = revision;
+            texture.preview = preview;
+            texture.keep = keep;
+            return self.texture.as_ref().unwrap();
+        }
+        self.texture.insert(DocumentTexture {
+            revision,
+            preview,
+            keep,
+            handle: ctx.load_texture("document", image, options),
+        })
+    }
+
+    fn finish_stroke(
+        &self,
+        response: &egui::Response,
+        paint: &mut PaintInput<'_>,
+    ) -> Option<lascaux_engine::Command> {
         if response.drag_stopped_by(egui::PointerButton::Primary) {
             paint.painting.end()
         } else {
@@ -550,6 +640,13 @@ fn document_size(document: &Document) -> Vec2 {
 fn document_image(document: &Document) -> egui::ColorImage {
     let size = [document.width() as usize, document.height() as usize];
     egui::ColorImage::from_rgba_unmultiplied(size, &document.composite_rgba8())
+}
+
+fn patch_image(patch: &PreviewPatch) -> egui::ColorImage {
+    egui::ColorImage::from_rgba_unmultiplied(
+        [patch.width as usize, patch.height as usize],
+        &patch.rgba,
+    )
 }
 
 fn checkerboard(ctx: &egui::Context) -> egui::TextureHandle {

@@ -10,10 +10,10 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use lascaux_core::{
-    CoverageMask, Document, DocumentError, LayerId, PaintError, PngError, ProjectError, Rgba,
-    Selection, SelectionError, SelectionMode, Stroke, StrokeTool, document_from_png,
-    document_from_project, paint_stroke, png_bytes, png_preserves_layers, project_bytes,
-    raster_from_png,
+    CoverageMask, Document, DocumentError, LayerId, PaintError, PngError, PreviewPatch,
+    ProjectError, Rgba, Selection, SelectionError, SelectionMode, Stroke, StrokePreview,
+    StrokeStyle, StrokeTool, document_from_png, document_from_project, paint_stroke, png_bytes,
+    png_preserves_layers, project_bytes, raster_from_png,
 };
 
 /// Failure from running or parsing a command.
