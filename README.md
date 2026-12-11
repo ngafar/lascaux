@@ -1,6 +1,6 @@
 # Lascaux
 
-Lascaux is a raster image editor. The editing engine is a library. The desktop, the browser, and the CLI are clients of the editing engine.
+Lascaux is a raster image editor. The editing engine is a library. The desktop, the browser, and the CLI are clients of the editing engine. Undo and redo keep earlier documents until those states hold more than 512 MiB of pixel bytes. Buffers the current document still shares do not count. A new edit drops the oldest undo states until the rest fit. `Session::with_history_budget` sets that limit.
 
 `lascaux-core` resizes, rotates, and blurs a document. It opens a document from PNG bytes and exports a document to PNG bytes. `lascaux-engine` runs resize, rotate, and blur as commands and can undo and redo them. `lascaux-cli` runs those three edits, a JSON command, and a workflow file.
 

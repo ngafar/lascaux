@@ -2,7 +2,7 @@
 
 use std::mem::replace;
 
-use lascaux_core::{gaussian_blur, resize, rotate_clockwise};
+use lascaux_core::{gaussian_blur, resize, retained_pixel_bytes, rotate_clockwise};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -76,18 +76,35 @@ struct State {
     revision: Revision,
 }
 
+/// Default history budget for [`Session::new`].
+pub const DEFAULT_HISTORY_BUDGET: u64 = 512 * 1024 * 1024;
+
 /// A document plus the undo stack and the redo stack.
+///
+/// The history budget limits pixel bytes those stacks hold.
+/// Buffers the current document still shares do not count.
 #[derive(Debug)]
 pub struct Session {
     current: State,
     undo: Vec<State>,
     redo: Vec<State>,
     next_revision: u64,
+    history_budget: u64,
 }
 
 impl Session {
     /// Starts a session whose undo and redo stacks are empty.
+    ///
+    /// The history budget is [`DEFAULT_HISTORY_BUDGET`].
     pub fn new(document: Document) -> Self {
+        Self::with_history_budget(document, DEFAULT_HISTORY_BUDGET)
+    }
+
+    /// Starts a session whose undo and redo stacks are empty.
+    ///
+    /// A new edit drops the oldest undo states once retained pixel bytes pass
+    /// `history_budget`.
+    pub fn with_history_budget(document: Document, history_budget: u64) -> Self {
         Self {
             current: State {
                 document,
@@ -96,7 +113,13 @@ impl Session {
             undo: Vec::new(),
             redo: Vec::new(),
             next_revision: 1,
+            history_budget,
         }
+    }
+
+    /// Returns the history budget in pixel bytes.
+    pub fn history_budget(&self) -> u64 {
+        self.history_budget
     }
 
     /// Returns the current document.
@@ -123,9 +146,12 @@ impl Session {
 
     /// Applies `command` to the current document.
     ///
-    /// Resize, rotate, and blur call `lascaux_core`. Success stores the previous
-    /// document on the undo stack and clears the redo stack. Failure leaves the
-    /// document and both stacks unchanged.
+    /// Success stores the previous document on the undo stack and clears the
+    /// redo stack. Failure leaves the document and both stacks unchanged.
+    ///
+    /// Success then drops the oldest undo states until the rest fit the history
+    /// budget. A byte total that overflows `u64` does not fit. The edit stays
+    /// applied when the newest undo state is dropped.
     ///
     /// Rotate accepts a finite multiple of 90 degrees, including negatives and 360.
     /// Positive degrees turn clockwise. Any other number, including NaN, returns
@@ -133,6 +159,7 @@ impl Session {
     ///
     /// Undo and redo exchange the current document with the previous or next one.
     /// An empty stack returns [`EngineError::EmptyHistory`].
+    /// Undo and redo do not drop states to meet the budget.
     pub fn execute(&mut self, command: Command) -> Result<(), EngineError> {
         let document = self.document();
         let next = match command {
@@ -156,6 +183,22 @@ impl Session {
         let next = self.fresh(next);
         self.undo.push(replace(&mut self.current, next));
         self.redo.clear();
+        while !self.undo.is_empty() && !self.retained_fits_budget() {
+            self.undo.remove(0);
+        }
+    }
+
+    fn retained_fits_budget(&self) -> bool {
+        let retained: Vec<_> = self
+            .undo
+            .iter()
+            .chain(self.redo.iter())
+            .map(|state| &state.document)
+            .collect();
+        match retained_pixel_bytes(&self.current.document, &retained) {
+            Some(bytes) => bytes <= self.history_budget,
+            None => false,
+        }
     }
 
     fn undo(&mut self) -> Result<(), EngineError> {

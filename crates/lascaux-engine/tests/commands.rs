@@ -1,5 +1,6 @@
 use lascaux_engine::{
-    Command, Document, DocumentError, EngineError, Revision, Rgba, Session, command_from_json,
+    Command, DEFAULT_HISTORY_BUDGET, Document, DocumentError, EngineError, Revision, Rgba, Session,
+    command_from_json,
 };
 
 fn rgba(r: u8, g: u8, b: u8, a: u8) -> Rgba {
@@ -41,6 +42,39 @@ fn assert_canvas(document: &Document, rows: &[&[Rgba]]) {
                     .unwrap(),
                 Some(*color),
                 "pixel {x},{y}"
+            );
+        }
+    }
+}
+
+fn with_top_layer(mut document: Document, rows: &[&[Rgba]]) -> Document {
+    let id = document.add_layer();
+    for (y, row) in rows.iter().enumerate() {
+        for (x, color) in row.iter().enumerate() {
+            document
+                .set_pixel(
+                    id,
+                    u32::try_from(x).unwrap(),
+                    u32::try_from(y).unwrap(),
+                    *color,
+                )
+                .unwrap();
+        }
+    }
+    document
+}
+
+fn assert_layer_pixels(document: &Document, layer: usize, rows: &[&[Rgba]]) {
+    let id = document.layer_ids().nth(layer).unwrap();
+    for (y, row) in rows.iter().enumerate() {
+        assert_eq!(row.len(), rows[0].len(), "layer {layer} row {y}");
+        for (x, color) in row.iter().enumerate() {
+            assert_eq!(
+                document
+                    .pixel(id, u32::try_from(x).unwrap(), u32::try_from(y).unwrap())
+                    .unwrap(),
+                Some(*color),
+                "layer {layer} pixel {x},{y}"
             );
         }
     }
@@ -433,4 +467,240 @@ fn command_from_json_rejects_unknown_fields_and_types() {
             "{json}"
         );
     }
+}
+
+#[test]
+fn history_budget_drops_oldest_undo_states() {
+    let a = rgba(10, 20, 30, 40);
+    let b = rgba(50, 60, 70, 80);
+    let c = rgba(90, 100, 110, 120);
+    let d = rgba(130, 140, 150, 160);
+    let mut session = Session::with_history_budget(document_with(&[&[a, b], &[c, d]]), 16);
+
+    session
+        .execute(Command::Resize {
+            width: 3,
+            height: 1,
+        })
+        .unwrap();
+    assert_canvas(session.document(), &[&[a, a, b]]);
+
+    session
+        .execute(Command::Resize {
+            width: 1,
+            height: 1,
+        })
+        .unwrap();
+    assert_canvas(session.document(), &[&[a]]);
+
+    session
+        .execute(Command::Resize {
+            width: 4,
+            height: 1,
+        })
+        .unwrap();
+    assert_canvas(session.document(), &[&[a, a, a, a]]);
+
+    session.execute(Command::Undo).unwrap();
+    assert_canvas(session.document(), &[&[a]]);
+
+    session.execute(Command::Undo).unwrap();
+    assert_canvas(session.document(), &[&[a, a, b]]);
+
+    assert_eq!(
+        session.execute(Command::Undo).unwrap_err(),
+        EngineError::EmptyHistory
+    );
+    assert_canvas(session.document(), &[&[a, a, b]]);
+}
+
+#[test]
+fn snapshot_larger_than_the_budget_is_not_kept() {
+    let a = rgba(10, 20, 30, 40);
+    let b = rgba(50, 60, 70, 80);
+    let c = rgba(90, 100, 110, 120);
+    let d = rgba(130, 140, 150, 160);
+    let mut session = Session::with_history_budget(document_with(&[&[a, b], &[c, d]]), 15);
+
+    session
+        .execute(Command::Resize {
+            width: 1,
+            height: 1,
+        })
+        .unwrap();
+    assert_canvas(session.document(), &[&[a]]);
+
+    assert_eq!(
+        session.execute(Command::Undo).unwrap_err(),
+        EngineError::EmptyHistory
+    );
+    assert_canvas(session.document(), &[&[a]]);
+}
+
+#[test]
+fn failed_command_does_not_evict_history() {
+    let a = rgba(10, 20, 30, 40);
+    let b = rgba(50, 60, 70, 80);
+    let c = rgba(90, 100, 110, 120);
+    let d = rgba(130, 140, 150, 160);
+    let mut session = Session::with_history_budget(document_with(&[&[a, b], &[c, d]]), 20);
+
+    session
+        .execute(Command::Resize {
+            width: 1,
+            height: 1,
+        })
+        .unwrap();
+    session
+        .execute(Command::Resize {
+            width: 3,
+            height: 1,
+        })
+        .unwrap();
+    assert_canvas(session.document(), &[&[a, a, a]]);
+    let pixels = colors(session.document());
+
+    assert_eq!(
+        session
+            .execute(Command::Rotate { degrees: 1.0 })
+            .unwrap_err(),
+        EngineError::InvalidDegrees
+    );
+    assert_eq!(colors(session.document()), pixels);
+    assert_canvas(session.document(), &[&[a, a, a]]);
+
+    session.execute(Command::Undo).unwrap();
+    assert_canvas(session.document(), &[&[a]]);
+
+    session.execute(Command::Undo).unwrap();
+    assert_canvas(session.document(), &[&[a, b], &[c, d]]);
+
+    assert_eq!(
+        session.execute(Command::Undo).unwrap_err(),
+        EngineError::EmptyHistory
+    );
+    assert_canvas(session.document(), &[&[a, b], &[c, d]]);
+}
+
+#[test]
+fn edit_clears_redo_before_the_history_budget() {
+    let a = rgba(10, 20, 30, 40);
+    let b = rgba(50, 60, 70, 80);
+    let c = rgba(90, 100, 110, 120);
+    let d = rgba(130, 140, 150, 160);
+    let mut session = Session::with_history_budget(document_with(&[&[a, b], &[c, d]]), 16);
+
+    session
+        .execute(Command::Resize {
+            width: 1,
+            height: 1,
+        })
+        .unwrap();
+    assert_canvas(session.document(), &[&[a]]);
+
+    session.execute(Command::Undo).unwrap();
+    assert_canvas(session.document(), &[&[a, b], &[c, d]]);
+
+    session
+        .execute(Command::Resize {
+            width: 3,
+            height: 1,
+        })
+        .unwrap();
+    assert_canvas(session.document(), &[&[a, a, b]]);
+    assert_eq!(
+        session.execute(Command::Redo).unwrap_err(),
+        EngineError::EmptyHistory
+    );
+    assert_canvas(session.document(), &[&[a, a, b]]);
+
+    session.execute(Command::Undo).unwrap();
+    assert_canvas(session.document(), &[&[a, b], &[c, d]]);
+
+    assert_eq!(
+        session.execute(Command::Undo).unwrap_err(),
+        EngineError::EmptyHistory
+    );
+    assert_canvas(session.document(), &[&[a, b], &[c, d]]);
+}
+
+#[test]
+fn undo_does_not_drop_redo_over_the_budget() {
+    let color = rgba(9, 8, 7, 6);
+    let mut session = Session::with_history_budget(document_with(&[&[color]]), 10);
+
+    session
+        .execute(Command::Resize {
+            width: 2,
+            height: 2,
+        })
+        .unwrap();
+    assert_canvas(session.document(), &[&[color, color], &[color, color]]);
+
+    session.execute(Command::Undo).unwrap();
+    assert_canvas(session.document(), &[&[color]]);
+
+    session.execute(Command::Redo).unwrap();
+    assert_canvas(session.document(), &[&[color, color], &[color, color]]);
+}
+
+#[test]
+fn history_budget_counts_every_layer() {
+    let a = rgba(10, 20, 30, 40);
+    let b = rgba(50, 60, 70, 80);
+    let c = rgba(90, 100, 110, 120);
+    let d = rgba(130, 140, 150, 160);
+    let e = rgba(1, 2, 3, 4);
+    let f = rgba(5, 6, 7, 8);
+    let g = rgba(9, 10, 11, 12);
+    let h = rgba(13, 14, 15, 16);
+    let bottom: [&[Rgba]; 2] = [&[a, b], &[c, d]];
+    let top: [&[Rgba]; 2] = [&[e, f], &[g, h]];
+    let document = with_top_layer(document_with(&bottom), &top);
+
+    let mut session = Session::with_history_budget(document.clone(), 32);
+    for _ in 0..3 {
+        session
+            .execute(Command::Resize {
+                width: 2,
+                height: 2,
+            })
+            .unwrap();
+        assert_canvas(session.document(), &bottom);
+        assert_layer_pixels(session.document(), 1, &top);
+    }
+    session.execute(Command::Undo).unwrap();
+    assert_canvas(session.document(), &bottom);
+    assert_layer_pixels(session.document(), 1, &top);
+    assert_eq!(
+        session.execute(Command::Undo).unwrap_err(),
+        EngineError::EmptyHistory
+    );
+    assert_canvas(session.document(), &bottom);
+    assert_layer_pixels(session.document(), 1, &top);
+
+    let mut tight = Session::with_history_budget(document, 31);
+    tight
+        .execute(Command::Resize {
+            width: 2,
+            height: 2,
+        })
+        .unwrap();
+    assert_canvas(tight.document(), &bottom);
+    assert_layer_pixels(tight.document(), 1, &top);
+    assert_eq!(
+        tight.execute(Command::Undo).unwrap_err(),
+        EngineError::EmptyHistory
+    );
+    assert_canvas(tight.document(), &bottom);
+    assert_layer_pixels(tight.document(), 1, &top);
+}
+
+#[test]
+fn history_budget_returns_the_configured_limit() {
+    let session = Session::with_history_budget(square(), 32);
+    assert_eq!(session.history_budget(), 32);
+
+    let session = Session::new(square());
+    assert_eq!(session.history_budget(), DEFAULT_HISTORY_BUDGET);
 }
