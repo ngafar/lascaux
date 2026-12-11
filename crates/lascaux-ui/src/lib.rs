@@ -20,6 +20,7 @@ use std::sync::mpsc;
 
 use lascaux_engine::{
     Command, Document, LayerId, Revision, Rgba, Session, document_from_png, png_bytes,
+    png_preserves_layers,
 };
 
 use canvas::Canvas;
@@ -33,7 +34,8 @@ struct LascauxApp {
     platform: Box<dyn Platform>,
     /// Suggested name for the next export.
     file_name: String,
-    /// Revision last opened, created, or exported. Any other revision is unsaved.
+    /// Revision last opened or created, or last exported when that PNG restores the layers.
+    /// Any other revision is unsaved.
     saved: Revision,
     status: String,
     /// Layer the window is editing. Not stored in the document.
@@ -54,7 +56,11 @@ struct LascauxApp {
 /// The platform request whose [`Reply`] has not arrived. At most one at a time.
 enum FileTask {
     Opening,
-    Exporting { revision: Revision },
+    Exporting {
+        revision: Revision,
+        /// Opening the exported PNG restores the layers that were current.
+        preserves_layers: bool,
+    },
 }
 
 impl LascauxApp {
@@ -324,7 +330,11 @@ impl LascauxApp {
         match png_bytes(self.session.document()) {
             Ok(bytes) => {
                 let revision = self.session.revision();
-                self.file_task = Some(FileTask::Exporting { revision });
+                let preserves_layers = png_preserves_layers(self.session.document());
+                self.file_task = Some(FileTask::Exporting {
+                    revision,
+                    preserves_layers,
+                });
                 self.platform
                     .export_png(self.file_name.clone(), bytes, self.reply());
             }
@@ -357,8 +367,16 @@ impl LascauxApp {
                     Err(error) => self.status = format!("could not open {file_name}: {error}"),
                 }
             }
-            (FileTask::Exporting { revision }, FileEvent::Exported { file_name }) => {
-                self.saved = revision;
+            (
+                FileTask::Exporting {
+                    revision,
+                    preserves_layers,
+                },
+                FileEvent::Exported { file_name },
+            ) => {
+                if preserves_layers {
+                    self.saved = revision;
+                }
                 self.file_name = file_name;
             }
             (_, FileEvent::Failed(message)) => self.status = message,
@@ -1148,6 +1166,62 @@ mod tests {
         app.receive_file_events();
         assert!(app.unsaved());
         assert!(app.file_menu_enabled());
+    }
+
+    #[test]
+    fn export_of_unpreserved_layers_stays_unsaved_and_close_still_asks() {
+        let (mut flat, platform) = app();
+        flat.rotate();
+        confirm_export(&mut flat, &platform, "flat.png");
+        assert!(!flat.unsaved());
+        assert_eq!(flat.file_name, "flat.png");
+
+        let (mut stacked, platform) = app();
+        stacked.add_layer();
+        confirm_export(&mut stacked, &platform, "artwork.png");
+        assert!(stacked.unsaved());
+        assert_eq!(stacked.file_name, "artwork.png");
+        assert_eq!(stacked.session.document().layer_ids().count(), 2);
+        let asked = close_requested_frame(&mut stacked);
+        assert!(asked.commands.contains(&egui::ViewportCommand::CancelClose));
+        stacked.undo();
+        assert!(!stacked.unsaved());
+
+        let (mut renamed, platform) = app();
+        let id = renamed.active;
+        renamed.rename_layer(id, "Sketch".into());
+        confirm_export(&mut renamed, &platform, "sketch.png");
+        assert!(renamed.unsaved());
+        assert_eq!(renamed.session.document().layer_name(id).unwrap(), "Sketch");
+
+        let (mut hidden, platform) = app();
+        hidden.set_layer_visible(hidden.active, false);
+        confirm_export(&mut hidden, &platform, "hidden.png");
+        assert!(hidden.unsaved());
+        assert!(!hidden.session.document().is_visible(hidden.active).unwrap());
+
+        let (mut faded, platform) = app();
+        faded.set_layer_opacity(0.4);
+        confirm_export(&mut faded, &platform, "faded.png");
+        assert!(faded.unsaved());
+        assert_eq!(
+            faded
+                .session
+                .document()
+                .opacity(faded.active)
+                .unwrap()
+                .value(),
+            0.4
+        );
+    }
+
+    fn confirm_export(app: &mut LascauxApp, platform: &FakePlatform, file_name: &str) {
+        app.export();
+        let (_, _, reply) = platform.take_export();
+        reply.send(FileEvent::Exported {
+            file_name: file_name.to_string(),
+        });
+        app.receive_file_events();
     }
 
     #[test]

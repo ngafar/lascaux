@@ -8,6 +8,7 @@ use thiserror::Error;
 
 pub use lascaux_core::{
     Document, DocumentError, LayerId, PngError, Rgba, document_from_png, png_bytes,
+    png_preserves_layers,
 };
 
 /// Failure from running or parsing a command.
