@@ -378,10 +378,6 @@ impl Document {
         })
     }
 
-    /// Copies the document and runs `edit` on one layer's pixels.
-    ///
-    /// Other layers keep their pixel buffers. The input document is unchanged.
-    /// [`DocumentError::MissingLayer`] means the id is not in this document.
     pub(crate) fn edit_layer_pixels(
         &self,
         id: LayerId,

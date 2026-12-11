@@ -1,8 +1,3 @@
-//! Pointer gesture for one brush or eraser stroke.
-//!
-//! Samples stay here until the pointer comes up. The document changes only when
-//! the window executes the returned command.
-
 use lascaux_engine::{Command, Document, LayerId, Stroke, StrokeTool, paint_stroke};
 
 use crate::canvas::Tool;
@@ -50,7 +45,6 @@ impl Painting {
         self.draft = None;
     }
 
-    /// Diameter of the cursor ring. A stroke already in progress keeps the size it started with.
     pub fn diameter(&self, settings: BrushSettings) -> f32 {
         self.draft
             .as_ref()

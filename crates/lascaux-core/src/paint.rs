@@ -1,5 +1,3 @@
-//! One hard-round stroke on a single layer.
-
 use thiserror::Error;
 
 use crate::document::{self, Document, DocumentError, LayerId, Opacity, Rgba};
@@ -142,13 +140,9 @@ fn erase(pixel: Rgba, opacity: f32) -> Rgba {
     }
 }
 
-/// Stamps along each segment, clipped to the canvas plus the brush radius.
-///
-/// Spacing is half a pixel for a small brush and the radius for a larger one,
-/// which keeps neighboring disks overlapping.
 fn stamp_centers(points: &[[f32; 2]], width: u32, height: u32, radius: f32) -> Vec<[f32; 2]> {
-    let step = if radius >= 1.0 { radius } else { 0.5 };
-    let margin = radius + 1.0;
+    let step = stamp_step(radius);
+    let margin = clip_margin(radius);
     let mut centers = Vec::new();
     if points.len() == 1 {
         if stamp_bounds(width, height, radius, points[0]).is_some() {
@@ -182,7 +176,6 @@ fn push_segment(centers: &mut Vec<[f32; 2]>, start: [f32; 2], end: [f32; 2], ste
     }
 }
 
-/// Portion of the segment that meets the canvas expanded by `margin`.
 fn clip_segment(
     from: [f32; 2],
     to: [f32; 2],
@@ -243,14 +236,14 @@ fn dirty_rect(
     let mut max_y = 0u32;
     let mut any = false;
     for center in centers {
-        let Some((x0, y0, x1, y1)) = stamp_bounds(width, height, radius, *center) else {
+        let Some(bounds) = stamp_bounds(width, height, radius, *center) else {
             continue;
         };
         any = true;
-        min_x = min_x.min(x0);
-        min_y = min_y.min(y0);
-        max_x = max_x.max(x1);
-        max_y = max_y.max(y1);
+        min_x = min_x.min(bounds.x0);
+        min_y = min_y.min(bounds.y0);
+        max_x = max_x.max(bounds.x1);
+        max_y = max_y.max(bounds.y1);
     }
     if !any {
         return None;
@@ -263,13 +256,14 @@ fn dirty_rect(
     Some((min_x, min_y, span_x, span_y))
 }
 
-/// Inclusive-exclusive pixel bounds a stamp can cover, or `None` when it misses the canvas.
-fn stamp_bounds(
-    width: u32,
-    height: u32,
-    radius: f32,
-    center: [f32; 2],
-) -> Option<(u32, u32, u32, u32)> {
+struct PixelBounds {
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+}
+
+fn stamp_bounds(width: u32, height: u32, radius: f32, center: [f32; 2]) -> Option<PixelBounds> {
     let left = (center[0] - radius).min(center[0]);
     let right = (center[0] + radius).max(center[0]);
     let top = (center[1] - radius).min(center[1]);
@@ -294,7 +288,15 @@ fn stamp_bounds(
     if x1 <= x0 || y1 <= y0 {
         return None;
     }
-    Some((x0, y0, x1, y1))
+    Some(PixelBounds { x0, y0, x1, y1 })
+}
+
+fn stamp_step(radius: f32) -> f32 {
+    if radius >= 1.0 { radius } else { 0.5 }
+}
+
+fn clip_margin(radius: f32) -> f32 {
+    radius + 1.0
 }
 
 struct Mask {
@@ -305,12 +307,12 @@ struct Mask {
 }
 
 fn stamp(width: u32, height: u32, radius: f32, center: [f32; 2], mask: &mut Mask) {
-    let Some((x0, y0, x1, y1)) = stamp_bounds(width, height, radius, center) else {
+    let Some(bounds) = stamp_bounds(width, height, radius, center) else {
         return;
     };
     let limit = radius * radius;
-    for y in y0..y1 {
-        for x in x0..x1 {
+    for y in bounds.y0..bounds.y1 {
+        for x in bounds.x0..bounds.x1 {
             if !covers(center, limit, x, y) {
                 continue;
             }
@@ -329,13 +331,17 @@ fn stamp(width: u32, height: u32, radius: f32, center: [f32; 2], mask: &mut Mask
     }
 }
 
-/// Hard disk around the pixel center, plus the pixel square that contains the stamp.
 fn covers(center: [f32; 2], limit: f32, x: u32, y: u32) -> bool {
+    within_disk(center, limit, x, y) || stamp_sits_in_pixel(center, x, y)
+}
+
+fn within_disk(center: [f32; 2], limit: f32, x: u32, y: u32) -> bool {
     let dx = x as f32 + 0.5 - center[0];
     let dy = y as f32 + 0.5 - center[1];
-    if dx * dx + dy * dy <= limit {
-        return true;
-    }
+    dx * dx + dy * dy <= limit
+}
+
+fn stamp_sits_in_pixel(center: [f32; 2], x: u32, y: u32) -> bool {
     let x = x as f32;
     let y = y as f32;
     center[0] >= x && center[0] < x + 1.0 && center[1] >= y && center[1] < y + 1.0
