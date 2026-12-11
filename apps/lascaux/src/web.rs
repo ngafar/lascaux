@@ -58,13 +58,11 @@ pub fn start() {
     });
 }
 
-/// eframe already calls `preventDefault` for Ctrl/Cmd+O. N, Z, 0, and 1 would
-/// otherwise open a tab, reset page zoom, or switch tabs.
 fn prevent_browser_shortcuts(canvas: &web_sys::HtmlCanvasElement) -> Result<(), JsValue> {
     let listener =
         Closure::<dyn FnMut(web_sys::KeyboardEvent)>::new(|event: web_sys::KeyboardEvent| {
             let claim = (event.ctrl_key() || event.meta_key())
-                && matches!(event.key().as_str(), "n" | "N" | "z" | "Z" | "0" | "1");
+                && matches!(event.key().as_str(), "n" | "N" | "0" | "1");
             if claim {
                 event.prevent_default();
             }

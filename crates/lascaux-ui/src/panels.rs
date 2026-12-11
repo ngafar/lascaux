@@ -6,9 +6,7 @@ use super::canvas::{Canvas, View, zoom_percent};
 const RGBA8: &str = "8-bit RGBA";
 
 pub(crate) fn properties(ui: &mut egui::Ui, app: &LascauxApp) {
-    // The panel stores last frame's content width. Fill it, or the column
-    // shrinks from its default to the label width.
-    ui.set_min_width(ui.available_width());
+    ui.take_available_width();
     let marker = if app.unsaved() { "*" } else { "" };
     ui.label(format!("{}{marker}", app.file_name));
     let document = app.session.document();
