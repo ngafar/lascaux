@@ -242,8 +242,9 @@ fn gaussian_blur_radius_zero_keeps_each_pixel() {
 }
 
 #[test]
-fn gaussian_blur_keeps_a_uniform_image() {
+fn gaussian_blur_keeps_uniform_partial_color_and_clears_hidden_rgb() {
     let fill = px(255, 128, 1, 0);
+    let cleared = Rgba::TRANSPARENT;
     let other = px(7, 8, 9, 10);
     let mut doc = Document::new(3, 3).unwrap();
     let first = doc.layer_ids().next().unwrap();
@@ -266,7 +267,7 @@ fn gaussian_blur_keeps_a_uniform_image() {
     assert_eq!(blurred.height(), 3);
     for y in 0..3 {
         for x in 0..3 {
-            assert_eq!(blurred.pixel(first, x, y).unwrap(), Some(fill));
+            assert_eq!(blurred.pixel(first, x, y).unwrap(), Some(cleared));
             assert_eq!(blurred.pixel(second, x, y).unwrap(), Some(other));
             assert_eq!(doc.pixel(first, x, y).unwrap(), Some(fill));
         }
