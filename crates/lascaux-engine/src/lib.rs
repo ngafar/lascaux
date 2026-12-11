@@ -7,8 +7,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use lascaux_core::{
-    Document, DocumentError, LayerId, PngError, ProjectError, Rgba, document_from_png,
-    document_from_project, png_bytes, png_preserves_layers, project_bytes,
+    Document, DocumentError, LayerId, PaintError, PngError, ProjectError, Rgba, Stroke, StrokeTool,
+    document_from_png, document_from_project, paint_stroke, png_bytes, png_preserves_layers,
+    project_bytes,
 };
 
 /// Failure from running or parsing a command.
@@ -22,13 +23,15 @@ pub enum EngineError {
     EmptyHistory,
     #[error("invalid command json: {0}")]
     InvalidCommand(String),
+    #[error(transparent)]
+    Paint(#[from] PaintError),
 }
 
 /// One edit, or a request to undo or redo.
 ///
 /// JSON is one object with a `type` field of `resize`, `rotate`, `gaussian_blur`,
 /// `add_layer`, `delete_layer`, `duplicate_layer`, `rename_layer`, `move_layer`,
-/// `set_layer_visibility`, `set_layer_opacity`, `undo`, or `redo`.
+/// `set_layer_visibility`, `set_layer_opacity`, `paint_stroke`, `undo`, or `redo`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Command {
@@ -71,6 +74,19 @@ pub enum Command {
         id: LayerId,
         opacity: f32,
     },
+    /// One whole stroke. `tool` is `brush` or `eraser`. A brush requires `color`
+    /// as `[r, g, b]`. `points` are `[x, y]` document coordinates.
+    PaintStroke {
+        #[serde(with = "layer_id")]
+        id: LayerId,
+        #[serde(with = "stroke_tool")]
+        tool: StrokeTool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        color: Option<[u8; 3]>,
+        size: f32,
+        opacity: f32,
+        points: Vec<[f32; 2]>,
+    },
     Undo,
     Redo,
 }
@@ -96,6 +112,37 @@ mod layer_id {
     }
 }
 
+mod stroke_tool {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use super::StrokeTool;
+
+    pub fn serialize<S>(tool: &StrokeTool, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match tool {
+            StrokeTool::Brush => "brush",
+            StrokeTool::Eraser => "eraser",
+        }
+        .serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<StrokeTool, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        match String::deserialize(deserializer)?.as_str() {
+            "brush" => Ok(StrokeTool::Brush),
+            "eraser" => Ok(StrokeTool::Eraser),
+            other => Err(serde::de::Error::unknown_variant(
+                other,
+                &["brush", "eraser"],
+            )),
+        }
+    }
+}
+
 /// Parses one command object.
 ///
 /// Unknown fields and an unknown `type` return [`EngineError::InvalidCommand`].
@@ -117,6 +164,14 @@ pub fn command_from_json(json: &str) -> Result<Command, EngineError> {
         Command::MoveLayer { .. } => &["type", "id", "index"],
         Command::SetLayerVisibility { .. } => &["type", "id", "visible"],
         Command::SetLayerOpacity { .. } => &["type", "id", "opacity"],
+        Command::PaintStroke {
+            tool: StrokeTool::Brush,
+            ..
+        } => &["type", "id", "tool", "color", "size", "opacity", "points"],
+        Command::PaintStroke {
+            tool: StrokeTool::Eraser,
+            ..
+        } => &["type", "id", "tool", "size", "opacity", "points"],
         Command::Undo | Command::Redo => &["type"],
     };
     if fields.len() != allowed.len() || allowed.iter().any(|key| !fields.contains_key(*key)) {
@@ -230,6 +285,10 @@ impl Session {
     /// visibility, opacity, name, or index returns `Ok` and keeps the revision.
     /// [`Opacity::new`] and a move index that does not fit `usize` fail before commit.
     ///
+    /// `paint_stroke` targets one layer. A brush needs a color. A stroke that
+    /// changes no pixel returns `Ok` and keeps the revision. Invalid size,
+    /// opacity, or points fail before commit.
+    ///
     /// Undo and redo exchange the current document with the previous or next one.
     /// An empty stack returns [`EngineError::EmptyHistory`].
     /// Undo and redo do not drop states to meet the budget.
@@ -302,6 +361,31 @@ impl Session {
                 let mut next = self.document().clone();
                 next.set_opacity(id, opacity)?;
                 next
+            }
+            Command::PaintStroke {
+                id,
+                tool,
+                color,
+                size,
+                opacity,
+                points,
+            } => {
+                let color = match tool {
+                    StrokeTool::Brush => color.ok_or(PaintError::MissingColor)?,
+                    StrokeTool::Eraser => [0, 0, 0],
+                };
+                let stroke = Stroke {
+                    layer: id,
+                    tool,
+                    color,
+                    diameter: size,
+                    opacity,
+                    points,
+                };
+                match paint_stroke(self.document(), &stroke)? {
+                    Some(document) => document,
+                    None => return Ok(()),
+                }
             }
         };
         self.commit(next);

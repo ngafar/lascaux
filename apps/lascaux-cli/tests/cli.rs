@@ -227,6 +227,34 @@ fn resize_zero_width_does_not_create_output() {
 }
 
 #[test]
+fn paint_stroke_json_matches_session_png() {
+    let scratch = Scratch::new("paint-stroke");
+    let source = write_sample(scratch.path());
+    let id = Session::new(document_from_png(&source).unwrap())
+        .document()
+        .layer_ids()
+        .next()
+        .unwrap()
+        .raw();
+    let command = format!(
+        r#"{{"type":"paint_stroke","id":{id},"tool":"brush","color":[0,128,255],"size":1,"opacity":1,"points":[[0.5,0.5],[1.5,0.5]]}}"#
+    );
+    assert_matches(
+        scratch.path(),
+        &source,
+        &["execute", "in.png", "--command", &command, "-o", "out.png"],
+        &[Edit::PaintStroke {
+            id: lascaux_engine::LayerId::from_raw(id),
+            tool: lascaux_engine::StrokeTool::Brush,
+            color: Some([0, 128, 255]),
+            size: 1.0,
+            opacity: 1.0,
+            points: vec![[0.5, 0.5], [1.5, 0.5]],
+        }],
+    );
+}
+
+#[test]
 fn layer_command_png_matches_session_png() {
     let scratch = Scratch::new("layer-execute");
     let source = write_sample(scratch.path());

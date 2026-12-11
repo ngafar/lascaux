@@ -35,6 +35,8 @@ pub enum PaintError {
     EmptyStroke,
     #[error("stroke point must be finite")]
     InvalidPoint,
+    #[error("brush stroke needs a color")]
+    MissingColor,
 }
 
 /// Paints `stroke` onto its layer and returns the new document.
