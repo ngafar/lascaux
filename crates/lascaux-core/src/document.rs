@@ -532,6 +532,11 @@ const BLUR_PASSES: u64 = 2;
 /// Radius 0 keeps the pixels. A positive radius uses `sigma = radius / 3`
 /// and a normalized kernel of `ceil(radius)` pixels on each side. Samples past
 /// the edge repeat the edge pixel.
+/// Stored pixels are straight 8-bit channels. The blur filters those channel
+/// numbers as stored, with no linear-light conversion.
+/// It multiplies red, green, and blue by alpha. It blurs those products and
+/// the alpha. It divides red, green, and blue by the blurred alpha. Output
+/// alpha 0 is stored as transparent black, with every channel 0.
 /// Each channel is rounded to the nearest `u8` and clamped to 0 through 255.
 /// Layer ids, names, visibility, opacity, and stack order stay the same.
 /// The input document is unchanged.
@@ -706,7 +711,7 @@ fn blur_horizontal(src: &[Rgba], width: u32, height: u32, weights: &[f32]) -> Ve
             for (step, weight) in weights.iter().enumerate() {
                 let k = step as i64 - half;
                 let sx = clamp_to_extent(i64::from(x) + k, width);
-                let sample = channels(src[pixel_offset(width, sx, y)]);
+                let sample = premultiplied_channels(src[pixel_offset(width, sx, y)]);
                 for (channel, sample) in acc.iter_mut().zip(sample) {
                     *channel += sample * *weight;
                 }
@@ -731,27 +736,33 @@ fn blur_vertical(src: &[[f32; 4]], width: u32, height: u32, weights: &[f32]) -> 
                     *channel += sample * *weight;
                 }
             }
-            dst[pixel_offset(width, x, y)] = from_channels(acc);
+            dst[pixel_offset(width, x, y)] = straight_from_premultiplied(acc);
         }
     }
     dst
 }
 
-fn channels(pixel: Rgba) -> [f32; 4] {
+fn premultiplied_channels(pixel: Rgba) -> [f32; 4] {
+    let coverage = f32::from(pixel.a) / 255.0;
     [
-        f32::from(pixel.r),
-        f32::from(pixel.g),
-        f32::from(pixel.b),
+        f32::from(pixel.r) * coverage,
+        f32::from(pixel.g) * coverage,
+        f32::from(pixel.b) * coverage,
         f32::from(pixel.a),
     ]
 }
 
-fn from_channels(channels: [f32; 4]) -> Rgba {
+fn straight_from_premultiplied(channels: [f32; 4]) -> Rgba {
+    let alpha = round_channel(channels[3]);
+    if alpha == 0 {
+        return Rgba::TRANSPARENT;
+    }
+    let scale = 255.0 / channels[3];
     Rgba {
-        r: round_channel(channels[0]),
-        g: round_channel(channels[1]),
-        b: round_channel(channels[2]),
-        a: round_channel(channels[3]),
+        r: round_channel(channels[0] * scale),
+        g: round_channel(channels[1] * scale),
+        b: round_channel(channels[2] * scale),
+        a: alpha,
     }
 }
 
