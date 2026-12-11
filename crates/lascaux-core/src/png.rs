@@ -5,7 +5,7 @@ use std::io::Cursor;
 use image::codecs::png::{PngDecoder, PngEncoder};
 use image::{DynamicImage, ExtendedColorType, ImageDecoder, ImageEncoder};
 
-use crate::document::{Document, DocumentError, Rgba, canvas};
+use crate::document::{Document, DocumentError, Opacity, Rgba, canvas};
 
 const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
 
@@ -61,6 +61,24 @@ pub fn document_from_png(bytes: &[u8]) -> Result<Document, PngError> {
     Document::from_rgba(width, height, pixels).map_err(size_error)
 }
 
+/// Whether opening a PNG of this document restores every layer.
+///
+/// [`document_from_png`] builds one visible, fully opaque layer named `Layer 1`
+/// from the flattened pixels. A second layer, a hidden layer, another opacity,
+/// or another name is not in that file.
+pub fn png_preserves_layers(document: &Document) -> bool {
+    let mut ids = document.layer_ids();
+    let Some(id) = ids.next() else {
+        return false;
+    };
+    if ids.next().is_some() {
+        return false;
+    }
+    document.layer_name(id) == Ok("Layer 1")
+        && document.is_visible(id) == Ok(true)
+        && document.opacity(id) == Ok(Opacity::OPAQUE)
+}
+
 /// Exports the document canvas as 8-bit RGBA PNG bytes.
 ///
 /// Layers composite from bottom to top.
@@ -111,6 +129,9 @@ fn size_error(error: DocumentError) -> PngError {
         DocumentError::InvalidOpacity
         | DocumentError::InvalidRadius
         | DocumentError::MissingLayer
-        | DocumentError::OutsideCanvas => PngError::MalformedBytes,
+        | DocumentError::OutsideCanvas
+        | DocumentError::LastLayer
+        | DocumentError::EmptyName
+        | DocumentError::LayerIndex => PngError::MalformedBytes,
     }
 }

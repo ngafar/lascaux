@@ -1,16 +1,16 @@
 # Lascaux
 
-Lascaux is a raster image editor. The editing engine is a library. The desktop, the browser, and the CLI are clients of the editing engine.
+Lascaux is a raster image editor. The editing engine is a library. The desktop, the browser, and the CLI are clients of the editing engine. Undo and redo keep earlier documents until those states hold more than 512 MiB of pixel bytes. Buffers the current document still shares do not count. A new edit drops the oldest undo states until the rest fit. `Session::with_history_budget` sets that limit.
 
-`lascaux-core` resizes, rotates, and blurs a document. It opens a document from PNG bytes and exports a document to PNG bytes. `lascaux-engine` runs resize, rotate, and blur as commands and can undo and redo them. `lascaux-cli` runs those three edits, a JSON command, and a workflow file.
+`lascaux-core` resizes, rotates, and blurs a document. It opens a document from PNG bytes and exports a document to PNG bytes. `lascaux-engine` runs resize, rotate, blur, and layer edits as commands and can undo and redo them. `lascaux-cli` runs those edits, a JSON command, a workflow file, and a layer listing.
 
 ## Desktop and browser
 
-`lascaux` opens a window on the current document. The window sends resize, rotate, blur, undo, and redo to the session. From `apps/lascaux`, `trunk serve` opens that same window in a browser.
+`lascaux` opens a window on the current document. The window sends resize, rotate, blur, layer edits, undo, and redo to the session. From `apps/lascaux`, `trunk serve` opens that same window in a browser.
 
 The menu bar has File, Edit, Image, and View. File has New, Open, and Export. New asks for a width and a height and starts a blank document. Open reads a PNG file. Export saves the current document as a PNG file. New and Open clear undo and redo. Edit has Undo and Redo. Image has Resize, Rotate 90, and Blur. Resize and Blur ask for the new size or the radius before they run. Rotate 90 runs immediately. View has Fit on Screen and Actual Size. Actual Size shows one document pixel per screen pixel.
 
-The options bar names the active tool. With the Zoom tool it also has Fit on Screen and Actual Size. The toolbar selects Hand or Zoom. The properties column shows the file name, the width and height, and `8-bit RGBA`. A `*` after the name means the document has edits that were not exported. The status line shows the zoom, the document size, and `8-bit RGBA`. A dialog error shows on the left of that line.
+The options bar names the active tool. With the Zoom tool it also has Fit on Screen and Actual Size. The toolbar selects Hand or Zoom. The properties column shows the file name, the width and height, and `8-bit RGBA`, then the layers, topmost first. A `*` after the name means closing would discard edits that a PNG of this document would not restore. Export writes a flat PNG. It clears the `*` only when the document is already one visible, fully opaque layer named `Layer 1`, which is the layer opening that PNG rebuilds. The active layer is highlighted. New layer, duplicate, delete, rename, up, down, visibility, and opacity are in that column. Choosing a layer does not change the document or its history. The status line shows the zoom, the document size, and `8-bit RGBA`. A dialog error shows on the left of that line.
 
 New and Open ask before they discard unsaved edits. Closing the desktop window asks too. Closing the browser tab shows the browser's leave-page warning.
 
@@ -31,6 +31,7 @@ H selects Hand. Z selects Zoom. With Ctrl or Cmd, N opens New, O opens a file, Z
 - `lascaux-cli blur INPUT --radius R -o OUTPUT`
 - `lascaux-cli execute INPUT --command JSON -o OUTPUT`
 - `lascaux-cli run WORKFLOW`
+- `lascaux-cli layers INPUT [--command JSON]...`
 
 `run` reads a workflow file like this.
 
@@ -43,6 +44,8 @@ H selects Hand. Z selects Zoom. With Ctrl or Cmd, N opens New, O opens a file, Z
 ```
 
 Paths in the file are opened as given. A relative path uses the working directory. The commands run in order on one session. A later command sees the earlier edit. The CLI writes the output only after every command succeeds. Success exits 0. A failure leaves that path absent, exits non-zero, and prints the reason on stderr.
+
+`layers` prints the stack as JSON and writes no file. Each object has `id`, `name`, `visible`, `opacity`, and `index`. Index 0 is the bottom layer. The same layer commands work in `execute` and in a workflow. PNG export still flattens visible layers.
 
 ## Crates
 

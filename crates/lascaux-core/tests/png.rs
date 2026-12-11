@@ -1,4 +1,6 @@
-use lascaux_core::{Document, Opacity, PngError, Rgba, document_from_png, png_bytes};
+use lascaux_core::{
+    Document, Opacity, PngError, Rgba, document_from_png, png_bytes, png_preserves_layers,
+};
 
 fn rgba(r: u8, g: u8, b: u8, a: u8) -> Rgba {
     Rgba { r, g, b, a }
@@ -122,6 +124,52 @@ fn png_export_paints_opaque_red_over_blue_and_skips_a_hidden_layer() {
     doc.set_pixel(top, 0, 0, rgba(255, 0, 0, 0)).unwrap();
     let opened = document_from_png(&png_bytes(&doc).unwrap()).unwrap();
     assert_eq!(opened.pixel(only_layer(&opened), 0, 0).unwrap(), Some(blue));
+}
+
+#[test]
+fn png_preserves_layers_matches_opening_the_export() {
+    let pixel = rgba(20, 40, 60, 80);
+    let mut doc = Document::new(1, 1).unwrap();
+    let id = only_layer(&doc);
+    doc.set_pixel(id, 0, 0, pixel).unwrap();
+    assert!(png_preserves_layers(&doc));
+    assert_preserves_matches_reopen(&doc);
+
+    doc.rename_layer(id, "Sketch").unwrap();
+    assert_preserves_matches_reopen(&doc);
+    doc.rename_layer(id, "Layer 1").unwrap();
+
+    doc.set_visible(id, false).unwrap();
+    assert_preserves_matches_reopen(&doc);
+    doc.set_visible(id, true).unwrap();
+
+    doc.set_opacity(id, Opacity::new(0.5).unwrap()).unwrap();
+    assert_preserves_matches_reopen(&doc);
+    doc.set_opacity(id, Opacity::OPAQUE).unwrap();
+
+    doc.add_layer();
+    assert_preserves_matches_reopen(&doc);
+    assert!(!png_preserves_layers(&doc));
+}
+
+fn assert_preserves_matches_reopen(document: &Document) {
+    let opened = document_from_png(&png_bytes(document).unwrap()).unwrap();
+    assert_eq!(
+        png_preserves_layers(document),
+        same_layers(document, &opened)
+    );
+}
+
+fn same_layers(document: &Document, opened: &Document) -> bool {
+    let layers: Vec<_> = document.layer_ids().collect();
+    let opened_layers: Vec<_> = opened.layer_ids().collect();
+    layers.len() == opened_layers.len()
+        && layers.iter().zip(opened_layers).all(|(id, opened_id)| {
+            document.layer_name(*id).unwrap() == opened.layer_name(opened_id).unwrap()
+                && document.is_visible(*id).unwrap() == opened.is_visible(opened_id).unwrap()
+                && document.opacity(*id).unwrap() == opened.opacity(opened_id).unwrap()
+                && document.pixel(*id, 0, 0).unwrap() == opened.pixel(opened_id, 0, 0).unwrap()
+        })
 }
 
 #[test]
