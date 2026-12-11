@@ -337,6 +337,8 @@ fn theme(ctx: &egui::Context) {
         style.spacing.item_spacing = egui::vec2(6.0, 4.0);
         style.spacing.button_padding = egui::vec2(6.0, 2.0);
     });
+    // Ctrl/Cmd+0 fits the document. egui would otherwise reset the UI scale.
+    ctx.options_mut(|options| options.zoom_with_keyboard = false);
 }
 
 impl eframe::App for LascauxApp {
@@ -1301,6 +1303,7 @@ mod tests {
         press(&mut app, egui::Key::Num0, egui::Modifiers::COMMAND);
         let (view, screen) = placement(&app);
         assert_eq!(view, Viewport::Fit.view(document, screen));
+        assert_eq!(app.ctx.zoom_factor(), 1.0);
 
         press(&mut app, egui::Key::Num1, egui::Modifiers::COMMAND);
         assert_eq!(placement(&app).0.zoom(), 1.0);
@@ -1360,6 +1363,9 @@ mod tests {
         assert_eq!(app.canvas.tool(), Tool::Zoom);
         press(&mut app, egui::Key::Z, egui::Modifiers::COMMAND);
         assert_eq!(app.session.revision(), revision);
+        assert_eq!(current(&app), edited);
+        press(&mut app, egui::Key::Num0, egui::Modifiers::COMMAND);
+        assert_eq!(app.ctx.zoom_factor(), 1.0);
         assert_eq!(current(&app), edited);
     }
 

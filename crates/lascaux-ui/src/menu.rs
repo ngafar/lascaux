@@ -38,12 +38,13 @@ pub(crate) fn show(app: &mut LascauxApp, ui: &mut egui::Ui) {
             if item(ui, true, "Fit on Screen", Action::FitOnScreen) {
                 app.canvas.fit();
             }
-            if ui
-                .add(egui::Button::new("Actual Size").shortcut_text("100%"))
-                .clicked()
-            {
+            let mut button = egui::Button::new("Actual Size");
+            if let Some(shortcut) = shortcuts::shortcut(Action::ActualSize) {
+                button =
+                    button.shortcut_text(format!("100%  {}", ui.ctx().format_shortcut(&shortcut)));
+            }
+            if clicked(ui, true, button) {
                 app.canvas.actual_size(app.session.document());
-                ui.close();
             }
         });
     });
