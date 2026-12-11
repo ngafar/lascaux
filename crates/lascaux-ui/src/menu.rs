@@ -11,6 +11,9 @@ pub(crate) fn show(app: &mut LascauxApp, ui: &mut egui::Ui) {
             if item(ui, enabled, "Open…", Action::Open) {
                 app.open();
             }
+            if plain(ui, enabled, "Import as Layer…") {
+                app.import_layer();
+            }
             if item(ui, enabled, "Save", Action::Save) {
                 app.save(false);
             }

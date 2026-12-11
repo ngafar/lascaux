@@ -3,7 +3,7 @@
 //! The window shows the current document. Resize, rotate, blur, layer edits, paint, selection,
 //! undo, and redo call [`Session::execute`]. New and Open replace the document and its history.
 //! The active layer belongs to the window. Choosing a layer leaves the session unchanged.
-//! Open, Save, Save As, and Export reach files through the shell's [`Platform`].
+//! Open, Import as Layer, Save, Save As, and Export reach files through the shell's [`Platform`].
 //! Saving a project does not add a history entry.
 
 mod canvas;
@@ -23,7 +23,7 @@ use std::sync::mpsc;
 
 use lascaux_engine::{
     Command, Document, LayerId, Revision, Rgba, SelectionMode, Session, document_from_png,
-    document_from_project, png_bytes, project_bytes,
+    document_from_project, png_bytes, project_bytes, raster_from_png,
 };
 
 use canvas::Canvas;
@@ -68,6 +68,7 @@ struct LascauxApp {
 /// The platform request whose [`Reply`] has not arrived. At most one at a time.
 enum FileTask {
     Opening,
+    Importing,
     Exporting,
     Saving { revision: Revision },
 }
@@ -367,6 +368,11 @@ impl LascauxApp {
         self.platform.open_file(self.reply());
     }
 
+    fn import_layer(&mut self) {
+        self.file_task = Some(FileTask::Importing);
+        self.platform.import_png(self.reply());
+    }
+
     fn save(&mut self, save_as: bool) {
         match project_bytes(self.session.document()) {
             Ok(bytes) => {
@@ -420,6 +426,10 @@ impl LascauxApp {
             (FileTask::Opening, FileEvent::Opened { file_name, bytes }) => {
                 self.open_bytes(file_name, &bytes);
             }
+            (FileTask::Importing, FileEvent::Opened { file_name, bytes }) => {
+                self.import_opened(&file_name, &bytes);
+            }
+            (FileTask::Importing, FileEvent::Cancelled) => self.status.clear(),
             (FileTask::Exporting, FileEvent::Exported { file_name }) => {
                 self.export_name = file_name.clone();
                 if self.project_name.is_none() {
@@ -447,6 +457,42 @@ impl LascauxApp {
             (_, FileEvent::Failed(message)) => self.status = message,
             _ => {}
         }
+    }
+
+    fn import_opened(&mut self, file_name: &str, bytes: &[u8]) {
+        let (width, height, pixels) = match raster_from_png(bytes) {
+            Ok(decoded) => decoded,
+            Err(error) => {
+                self.status = format!("could not import {file_name}: {error}");
+                return;
+            }
+        };
+        let name = imported_layer_name(file_name, self.session.document().layer_ids().count());
+        let above = self.active;
+        let before: Vec<LayerId> = self.session.document().layer_ids().collect();
+        let pixels = pixels
+            .into_iter()
+            .map(|pixel| [pixel.r, pixel.g, pixel.b, pixel.a])
+            .collect();
+        self.clear_drafts();
+        self.execute(Command::InsertRasterLayer {
+            above,
+            x: 0,
+            y: 0,
+            width,
+            height,
+            pixels,
+            name,
+        });
+        let Some(added) = self
+            .session
+            .document()
+            .layer_ids()
+            .find(|id| !before.contains(id))
+        else {
+            return;
+        };
+        self.active = added;
     }
 
     fn open_bytes(&mut self, file_name: String, bytes: &[u8]) {
@@ -730,6 +776,30 @@ fn lascaux_name_for(export_name: &str) -> String {
     }
 }
 
+fn imported_layer_name(file_name: &str, layer_count: usize) -> String {
+    let stem = std::path::Path::new(file_name)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("");
+    let stem = strip_png_suffix(stem);
+    if stem.is_empty() {
+        format!("Layer {}", layer_count + 1)
+    } else {
+        stem.to_string()
+    }
+}
+
+fn strip_png_suffix(stem: &str) -> &str {
+    let Some(bare) = stem.len().checked_sub(4) else {
+        return stem;
+    };
+    if stem.as_bytes()[bare..].eq_ignore_ascii_case(b".png") {
+        &stem[..bare]
+    } else {
+        stem
+    }
+}
+
 fn strip_extension<'a>(name: &'a str, extension: &str) -> &'a str {
     let Some((stem, ext)) = name.rsplit_once('.') else {
         return name;
@@ -761,6 +831,7 @@ mod tests {
 
     enum Request {
         Open(Reply),
+        Import(Reply),
         Export {
             file_name: String,
             bytes: Vec<u8>,
@@ -778,11 +849,16 @@ mod tests {
     struct FakePlatform {
         requests: Rc<RefCell<Vec<Request>>>,
         unsaved: Rc<Cell<bool>>,
+        bind_count: Rc<Cell<u32>>,
     }
 
     impl Platform for FakePlatform {
         fn open_file(&self, reply: Reply) {
             self.requests.borrow_mut().push(Request::Open(reply));
+        }
+
+        fn import_png(&self, reply: Reply) {
+            self.requests.borrow_mut().push(Request::Import(reply));
         }
 
         fn export_png(&self, file_name: String, bytes: Vec<u8>, reply: Reply) {
@@ -799,7 +875,9 @@ mod tests {
                 .push(Request::Save { save, bytes, reply });
         }
 
-        fn bind_opened_project(&self, _bound: bool) {}
+        fn bind_opened_project(&self, _bound: bool) {
+            self.bind_count.set(self.bind_count.get() + 1);
+        }
 
         fn set_unsaved(&self, unsaved: bool) {
             self.unsaved.set(unsaved);
@@ -812,6 +890,17 @@ mod tests {
                 Some(Request::Open(reply)) => reply,
                 _ => panic!("expected an open request"),
             }
+        }
+
+        fn take_import(&self) -> Reply {
+            match self.requests.borrow_mut().pop() {
+                Some(Request::Import(reply)) => reply,
+                _ => panic!("expected an import request"),
+            }
+        }
+
+        fn binds(&self) -> u32 {
+            self.bind_count.get()
         }
 
         fn take_export(&self) -> (String, Vec<u8>, Reply) {
@@ -2552,5 +2641,127 @@ mod tests {
         assert_eq!(app.session.revision(), revision);
         assert_eq!(current(&app), before);
         assert_eq!(frame_uploads(&mut app), []);
+    }
+
+    fn layer_png(pixel: Rgba) -> Vec<u8> {
+        let mut document = Document::new(1, 1).unwrap();
+        let id = document.layer_ids().next().unwrap();
+        document.set_pixel(id, 0, 0, pixel).unwrap();
+        png_bytes(&document).unwrap()
+    }
+
+    fn import_with(app: &mut LascauxApp, platform: &FakePlatform, event: FileEvent) {
+        app.import_layer();
+        platform.take_import().send(event);
+        app.receive_file_events();
+    }
+
+    #[test]
+    fn import_layer_inserts_above_the_active_layer_and_undo_restores_the_stack() {
+        let (mut app, platform) = app();
+        let file_name = app.file_name.clone();
+        let bottom = app.active;
+        let bottom_pixel = app.session.document().pixel(bottom, 0, 0).unwrap();
+        app.add_layer();
+        let top = app.active;
+        app.select_layer(bottom);
+        let before = app.session.revision();
+        let pixel = Rgba {
+            r: 9,
+            g: 8,
+            b: 7,
+            a: 255,
+        };
+        import_with(&mut app, &platform, opened("mark.png", layer_png(pixel)));
+        let ids: Vec<_> = app.session.document().layer_ids().collect();
+        let imported = app.active;
+        assert_eq!(ids, vec![bottom, imported, top]);
+        assert_eq!(app.session.document().layer_name(imported).unwrap(), "mark");
+        assert_eq!(
+            app.session.document().pixel(imported, 0, 0).unwrap(),
+            Some(pixel)
+        );
+        assert_eq!(
+            app.session.document().pixel(imported, 1, 0).unwrap(),
+            Some(Rgba::TRANSPARENT)
+        );
+        assert_eq!(
+            app.session.document().pixel(bottom, 0, 0).unwrap(),
+            bottom_pixel
+        );
+        assert_eq!(app.file_name, file_name);
+        assert_ne!(app.session.revision(), before);
+        assert!(app.unsaved());
+        assert_eq!(platform.binds(), 0);
+
+        app.undo();
+        assert_eq!(
+            app.session.document().layer_ids().collect::<Vec<_>>(),
+            vec![bottom, top]
+        );
+        assert_eq!(app.file_name, file_name);
+    }
+
+    #[test]
+    fn a_cancelled_import_clears_status_and_keeps_the_document() {
+        let (mut app, platform) = app();
+        app.rename_layer(app.active, String::new());
+        assert_eq!(app.status, DocumentError::EmptyName.to_string());
+        let revision = app.session.revision();
+        let ids: Vec<_> = app.session.document().layer_ids().collect();
+        let pixels = current(&app);
+        let selection = app.session.selection().clone();
+        import_with(&mut app, &platform, FileEvent::Cancelled);
+        assert!(app.status.is_empty());
+        assert_eq!(app.session.revision(), revision);
+        assert_eq!(app.session.document().layer_ids().collect::<Vec<_>>(), ids);
+        assert_eq!(current(&app), pixels);
+        assert_eq!(app.session.selection(), &selection);
+    }
+
+    #[test]
+    fn a_malformed_import_sets_status_and_leaves_the_document() {
+        let (mut app, platform) = app();
+        app.select_all();
+        let revision = app.session.revision();
+        let ids: Vec<_> = app.session.document().layer_ids().collect();
+        let selection = app.session.selection().clone();
+        import_with(
+            &mut app,
+            &platform,
+            opened("bad.png", b"not a png".to_vec()),
+        );
+        assert_eq!(
+            app.status,
+            format!("could not import bad.png: {}", PngError::MalformedBytes)
+        );
+        assert_eq!(app.session.revision(), revision);
+        assert_eq!(app.session.document().layer_ids().collect::<Vec<_>>(), ids);
+        assert_eq!(app.session.selection(), &selection);
+    }
+
+    #[test]
+    fn import_does_not_bind_a_project() {
+        let (mut app, platform) = app();
+        open_with(&mut app, &platform, opened("photo.png", photo_png()));
+        assert_eq!(platform.binds(), 1);
+        let file_name = app.file_name.clone();
+        let project_name = app.project_name.clone();
+        import_with(
+            &mut app,
+            &platform,
+            opened(
+                "mark.png",
+                layer_png(Rgba {
+                    r: 1,
+                    g: 2,
+                    b: 3,
+                    a: 255,
+                }),
+            ),
+        );
+        assert_eq!(platform.binds(), 1);
+        assert_eq!(app.file_name, file_name);
+        assert_eq!(app.project_name, project_name);
     }
 }
