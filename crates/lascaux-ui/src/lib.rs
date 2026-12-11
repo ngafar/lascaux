@@ -5,6 +5,8 @@
 //! Open and Export reach files through the shell's [`Platform`].
 
 mod canvas;
+mod dialogs;
+mod menu;
 mod platform;
 
 use std::mem::replace;
@@ -13,6 +15,7 @@ use std::sync::mpsc;
 use lascaux_engine::{Command, Document, Revision, Rgba, Session, document_from_png, png_bytes};
 
 use canvas::Canvas;
+pub(crate) use dialogs::{Discard, Modal};
 pub use platform::{FileEvent, Platform, Reply};
 
 const UNTITLED: &str = "untitled.png";
@@ -41,24 +44,6 @@ struct LascauxApp {
 enum FileTask {
     Opening,
     Exporting { revision: Revision },
-}
-
-enum Modal {
-    None,
-    NewDocument {
-        width_text: String,
-        height_text: String,
-    },
-    ConfirmDiscard(Discard),
-}
-
-/// What confirming the discard of unsaved edits does.
-enum Discard {
-    Replace {
-        document: Document,
-        file_name: String,
-    },
-    Close,
 }
 
 impl LascauxApp {
@@ -275,67 +260,6 @@ impl LascauxApp {
         }
     }
 
-    fn menu(&mut self, ui: &mut egui::Ui) {
-        egui::MenuBar::new().ui(ui, |ui| {
-            ui.menu_button("File", |ui| {
-                let enabled = self.file_menu_enabled();
-                if ui.add_enabled(enabled, egui::Button::new("New…")).clicked() {
-                    self.new_document();
-                    ui.close();
-                }
-                if ui
-                    .add_enabled(enabled, egui::Button::new("Open…"))
-                    .clicked()
-                {
-                    self.open();
-                    ui.close();
-                }
-                if ui
-                    .add_enabled(enabled, egui::Button::new("Export…"))
-                    .clicked()
-                {
-                    self.export();
-                    ui.close();
-                }
-            });
-            ui.menu_button("Image", |ui| {
-                if ui.button("Resize").clicked() {
-                    self.resize();
-                    ui.close();
-                }
-                if ui.button("Rotate 90").clicked() {
-                    self.rotate();
-                    ui.close();
-                }
-                if ui.button("Blur").clicked() {
-                    self.blur();
-                    ui.close();
-                }
-                if ui.button("Undo").clicked() {
-                    self.undo();
-                    ui.close();
-                }
-                if ui.button("Redo").clicked() {
-                    self.redo();
-                    ui.close();
-                }
-            });
-            ui.menu_button("View", |ui| {
-                if ui.button("Fit on Screen").clicked() {
-                    self.canvas.fit();
-                    ui.close();
-                }
-                if ui
-                    .add(egui::Button::new("Actual Size").shortcut_text("100%"))
-                    .clicked()
-                {
-                    self.canvas.actual_size(self.session.document());
-                    ui.close();
-                }
-            });
-        });
-    }
-
     fn controls(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().show(ui, |ui| {
             self.canvas.tool_picker(ui);
@@ -378,63 +302,10 @@ impl LascauxApp {
         });
     }
 
-    fn modal(&mut self, ctx: &egui::Context) {
-        match &mut self.modal {
-            Modal::None => {}
-            Modal::NewDocument {
-                width_text,
-                height_text,
-            } => {
-                let status = &self.status;
-                let response = egui::Modal::new(egui::Id::unique("new-document")).show(ctx, |ui| {
-                    ui.heading("New document");
-                    ui.label("Width");
-                    ui.text_edit_singleline(width_text);
-                    ui.label("Height");
-                    ui.text_edit_singleline(height_text);
-                    if !status.is_empty() {
-                        let color = ui.visuals().error_fg_color;
-                        ui.colored_label(color, status);
-                    }
-                    ui.horizontal(|ui| {
-                        (ui.button("Create").clicked(), ui.button("Cancel").clicked())
-                    })
-                    .inner
-                });
-                let (create, cancel) = response.inner;
-                if create {
-                    self.create_document();
-                } else if cancel || response.should_close() {
-                    self.close_modal();
-                }
-            }
-            Modal::ConfirmDiscard(_) => {
-                let file_name = &self.file_name;
-                let response =
-                    egui::Modal::new(egui::Id::unique("confirm-discard")).show(ctx, |ui| {
-                        ui.label(format!("Discard unsaved changes to {file_name}?"));
-                        ui.horizontal(|ui| {
-                            (
-                                ui.button("Discard").clicked(),
-                                ui.button("Cancel").clicked(),
-                            )
-                        })
-                        .inner
-                    });
-                let (discard, cancel) = response.inner;
-                if discard {
-                    self.confirm_discard();
-                } else if cancel || response.should_close() {
-                    self.close_modal();
-                }
-            }
-        }
-    }
-
     fn show(&mut self, ui: &mut egui::Ui) {
         self.receive_file_events();
         self.guard_close(ui.ctx());
-        egui::Panel::top("menu").show(ui, |ui| self.menu(ui));
+        egui::Panel::top("menu").show(ui, |ui| menu::show(self, ui));
         egui::Panel::left("controls")
             .resizable(true)
             .default_size(220.0)
@@ -443,7 +314,7 @@ impl LascauxApp {
             self.canvas
                 .show(ui, self.session.document(), self.session.revision());
         });
-        self.modal(ui.ctx());
+        dialogs::show(self, ui.ctx());
         self.platform.set_unsaved(self.unsaved());
     }
 }
