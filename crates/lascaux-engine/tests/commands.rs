@@ -1706,3 +1706,170 @@ fn selection_commands_round_trip_and_reject_unknown_fields() {
         );
     }
 }
+
+#[test]
+fn insert_raster_layer_undo_restores_pixels_and_redo_restores_the_import() {
+    let mut document = Document::new(2, 1).unwrap();
+    let bottom = only_id(&document);
+    let kept = rgba(1, 2, 3, 255);
+    document.set_pixel(bottom, 0, 0, kept).unwrap();
+    let mut session = Session::new(document);
+    let before = layer_ids(session.document());
+    let source = vec![[9, 8, 7, 0], [4, 5, 6, 255]];
+    session
+        .execute(Command::InsertRasterLayer {
+            above: bottom,
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 1,
+            pixels: source,
+            name: "Imported".into(),
+        })
+        .unwrap();
+    let imported = other_id(session.document(), bottom);
+    let source = session.document().pixel(imported, 0, 0).unwrap();
+    let right = session.document().pixel(imported, 1, 0).unwrap();
+    assert_eq!(source, Some(rgba(9, 8, 7, 0)));
+    assert_eq!(right, Some(rgba(4, 5, 6, 255)));
+
+    session.execute(Command::Undo).unwrap();
+    assert_eq!(layer_ids(session.document()), before);
+    assert_eq!(session.document().pixel(bottom, 0, 0).unwrap(), Some(kept));
+
+    session.execute(Command::Redo).unwrap();
+    let imported = other_id(session.document(), bottom);
+    assert_eq!(session.document().pixel(imported, 0, 0).unwrap(), source);
+    assert_eq!(session.document().pixel(imported, 1, 0).unwrap(), right);
+    assert_eq!(session.document().pixel(bottom, 0, 0).unwrap(), Some(kept));
+}
+
+#[test]
+fn a_failed_insert_raster_layer_leaves_the_session() {
+    let mut session = Session::new(Document::new(2, 1).unwrap());
+    let bottom = only_id(session.document());
+    let revision = session.revision();
+    let selection = session.selection().clone();
+    let pixels = png_bytes(session.document()).unwrap();
+    let missing = Command::InsertRasterLayer {
+        above: LayerId::from_raw(90),
+        x: 0,
+        y: 0,
+        width: 1,
+        height: 1,
+        pixels: vec![[1, 2, 3, 4]],
+        name: "Stamp".into(),
+    };
+    let outside = Command::InsertRasterLayer {
+        above: bottom,
+        x: 8,
+        y: 0,
+        width: 1,
+        height: 1,
+        pixels: vec![[1, 2, 3, 4]],
+        name: "Stamp".into(),
+    };
+    let count = Command::InsertRasterLayer {
+        above: bottom,
+        x: 0,
+        y: 0,
+        width: 2,
+        height: 1,
+        pixels: vec![[1, 2, 3, 4]],
+        name: "Stamp".into(),
+    };
+    assert_eq!(
+        session.execute(missing).unwrap_err(),
+        EngineError::Document(DocumentError::MissingLayer)
+    );
+    assert_eq!(
+        session.execute(outside).unwrap_err(),
+        EngineError::Document(DocumentError::RasterOutsideCanvas)
+    );
+    assert_eq!(
+        session.execute(count).unwrap_err(),
+        EngineError::Document(DocumentError::InvalidRaster)
+    );
+    assert_eq!(session.revision(), revision);
+    assert_eq!(session.selection(), &selection);
+    assert_eq!(png_bytes(session.document()).unwrap(), pixels);
+    assert_eq!(
+        session.execute(Command::Undo).unwrap_err(),
+        EngineError::EmptyHistory
+    );
+}
+
+#[test]
+fn insert_raster_layer_ignores_an_active_selection() {
+    let mut session = Session::new(Document::new(2, 1).unwrap());
+    let bottom = only_id(session.document());
+    session.execute(select_rect(0, 0, 1, 1)).unwrap();
+    let selection = session.selection().clone();
+    session
+        .execute(Command::InsertRasterLayer {
+            above: bottom,
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 1,
+            pixels: vec![[1, 2, 3, 255], [4, 5, 6, 0]],
+            name: "In".into(),
+        })
+        .unwrap();
+    let imported = other_id(session.document(), bottom);
+    assert_eq!(
+        session.document().pixel(imported, 0, 0).unwrap(),
+        Some(rgba(1, 2, 3, 255))
+    );
+    assert_eq!(
+        session.document().pixel(imported, 1, 0).unwrap(),
+        Some(rgba(4, 5, 6, 0))
+    );
+    assert_eq!(session.selection(), &selection);
+}
+
+#[test]
+fn undo_of_insert_raster_layer_does_not_reuse_that_layer_id() {
+    let mut session = Session::new(Document::new(1, 1).unwrap());
+    let original = only_id(session.document());
+    session
+        .execute(Command::InsertRasterLayer {
+            above: original,
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+            pixels: vec![[9, 8, 7, 255]],
+            name: "Once".into(),
+        })
+        .unwrap();
+    let imported = other_id(session.document(), original);
+    session.execute(Command::Undo).unwrap();
+    session.execute(Command::AddLayer).unwrap();
+    assert_ne!(other_id(session.document(), original), imported);
+}
+
+#[test]
+fn command_from_json_round_trips_insert_raster_layer() {
+    let command = Command::InsertRasterLayer {
+        above: LayerId::from_raw(3),
+        x: -2,
+        y: 4,
+        width: 1,
+        height: 1,
+        pixels: vec![[1, 2, 3, 0]],
+        name: "Dot".into(),
+    };
+    let json = serde_json::to_string(&command).unwrap();
+    assert_eq!(command_from_json(&json).unwrap(), command);
+    let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(value["type"], "insert_raster_layer");
+    assert!(value["above"].is_number());
+    assert_eq!(value["pixels"], serde_json::json!([[1, 2, 3, 0]]));
+    assert!(matches!(
+        command_from_json(
+            r#"{"type":"insert_raster_layer","above":3,"x":0,"y":0,"width":1,"height":1,"pixels":[[0,0,0,255]],"name":"Dot","extra":true}"#
+        ),
+        Err(EngineError::InvalidCommand(_))
+    ));
+}

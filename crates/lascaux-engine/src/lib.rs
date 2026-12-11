@@ -13,6 +13,7 @@ pub use lascaux_core::{
     CoverageMask, Document, DocumentError, LayerId, PaintError, PngError, ProjectError, Rgba,
     Selection, SelectionError, SelectionMode, Stroke, StrokeTool, document_from_png,
     document_from_project, paint_stroke, png_bytes, png_preserves_layers, project_bytes,
+    raster_from_png,
 };
 
 /// Failure from running or parsing a command.
@@ -36,8 +37,9 @@ pub enum EngineError {
 ///
 /// JSON is one object with a `type` field of `resize`, `rotate`, `gaussian_blur`,
 /// `add_layer`, `delete_layer`, `duplicate_layer`, `rename_layer`, `move_layer`,
-/// `set_layer_visibility`, `set_layer_opacity`, `paint_stroke`, `select_rectangle`,
-/// `select_polygon`, `select_all`, `deselect`, `invert_selection`, `undo`, or `redo`.
+/// `set_layer_visibility`, `set_layer_opacity`, `insert_raster_layer`, `paint_stroke`,
+/// `select_rectangle`, `select_polygon`, `select_all`, `deselect`, `invert_selection`,
+/// `undo`, or `redo`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Command {
@@ -79,6 +81,18 @@ pub enum Command {
         #[serde(with = "layer_id")]
         id: LayerId,
         opacity: f32,
+    },
+    /// Places one layer above `above`. `pixels` are `[r, g, b, a]` in row-major order.
+    /// `(x, y)` is the document position of source pixel `(0, 0)`.
+    InsertRasterLayer {
+        #[serde(with = "layer_id")]
+        above: LayerId,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        pixels: Vec<[u8; 4]>,
+        name: String,
     },
     /// One whole stroke. `tool` is `brush` or `eraser`. A brush requires `color`
     /// as `[r, g, b]`. `points` are `[x, y]` document coordinates.
@@ -187,6 +201,9 @@ pub fn command_from_json(json: &str) -> Result<Command, EngineError> {
         Command::MoveLayer { .. } => &["type", "id", "index"],
         Command::SetLayerVisibility { .. } => &["type", "id", "visible"],
         Command::SetLayerOpacity { .. } => &["type", "id", "opacity"],
+        Command::InsertRasterLayer { .. } => &[
+            "type", "above", "x", "y", "width", "height", "pixels", "name",
+        ],
         Command::PaintStroke {
             tool: StrokeTool::Brush,
             ..
@@ -330,9 +347,12 @@ impl Session {
     /// [`EngineError::InvalidDegrees`].
     ///
     /// A layer edit checks its arguments, then commits only when the document
-    /// changes. `add_layer` and `duplicate_layer` always change it. The new id
-    /// from a duplicate is the id that [`Document::layer_ids`] gains. The same
-    /// visibility, opacity, name, or index returns `Ok` and keeps the revision.
+    /// changes. `add_layer`, `duplicate_layer`, and `insert_raster_layer` always
+    /// change it. The new id from a duplicate or an inserted raster is the id
+    /// that [`Document::layer_ids`] gains. `insert_raster_layer` copies source
+    /// pixels that land on the canvas. The canvas size stays the same, so the
+    /// selection stays. The same visibility, opacity, name, or index returns
+    /// `Ok` and keeps the revision.
     /// [`Opacity::new`] and a move index that does not fit `usize` fail before commit.
     ///
     /// `paint_stroke` targets one layer. A brush needs a color. The active
@@ -460,6 +480,23 @@ impl Session {
                 }
                 let mut next = self.document().clone();
                 next.set_opacity(id, opacity)?;
+                next
+            }
+            Command::InsertRasterLayer {
+                above,
+                x,
+                y,
+                width,
+                height,
+                pixels,
+                name,
+            } => {
+                let pixels: Vec<Rgba> = pixels
+                    .into_iter()
+                    .map(|[r, g, b, a]| Rgba { r, g, b, a })
+                    .collect();
+                let mut next = self.document().clone();
+                next.insert_raster_layer(above, x, y, width, height, &pixels, &name)?;
                 next
             }
             Command::PaintStroke {
