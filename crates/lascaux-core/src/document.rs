@@ -1,4 +1,7 @@
+use std::collections::HashSet;
+use std::mem::size_of;
 use std::num::NonZeroU32;
+use std::sync::Arc;
 
 use thiserror::Error;
 
@@ -67,7 +70,7 @@ struct Layer {
     name: String,
     visible: bool,
     opacity: Opacity,
-    pixels: Vec<Rgba>,
+    pixels: Arc<Vec<Rgba>>,
 }
 
 #[derive(Clone, Debug)]
@@ -197,7 +200,7 @@ impl Document {
         let Some(index) = self.pixel_index(x, y) else {
             return Err(DocumentError::OutsideCanvas);
         };
-        self.layers[layer].pixels[index] = pixel;
+        Arc::make_mut(&mut self.layers[layer].pixels)[index] = pixel;
         Ok(())
     }
 
@@ -210,7 +213,7 @@ impl Document {
             name: format!("Layer {ordinal}"),
             visible: true,
             opacity: Opacity::OPAQUE,
-            pixels,
+            pixels: Arc::new(pixels),
         });
         id
     }
@@ -227,7 +230,7 @@ impl Document {
                 continue;
             }
             let opacity = layer.opacity.value();
-            for (dst, src) in pixels.iter_mut().zip(&layer.pixels) {
+            for (dst, src) in pixels.iter_mut().zip(layer.pixels.iter()) {
                 *dst = source_over(*dst, *src, opacity);
             }
         }
@@ -352,6 +355,34 @@ pub fn gaussian_blur(document: &Document, radius: f32) -> Result<Document, Docum
     ))
 }
 
+/// Pixel bytes stored by `retained` and not by `current`.
+///
+/// One shared allocation counts once. `None` means the total overflowed `u64`.
+pub fn retained_pixel_bytes(current: &Document, retained: &[&Document]) -> Option<u64> {
+    let mut seen: HashSet<*const Vec<Rgba>> = current
+        .layers
+        .iter()
+        .map(|layer| Arc::as_ptr(&layer.pixels))
+        .collect();
+    let mut total = 0u64;
+    for document in retained {
+        for layer in &document.layers {
+            if !seen.insert(Arc::as_ptr(&layer.pixels)) {
+                continue;
+            }
+            let len = u64::try_from(layer.pixels.len()).ok()?;
+            let size = u64::try_from(size_of::<Rgba>()).ok()?;
+            let bytes = len.checked_mul(size)?;
+            total = checked_add_u64(total, bytes)?;
+        }
+    }
+    Some(total)
+}
+
+fn checked_add_u64(left: u64, right: u64) -> Option<u64> {
+    left.checked_add(right)
+}
+
 fn map_layers(
     document: &Document,
     width: NonZeroU32,
@@ -370,7 +401,7 @@ fn map_layers(
                 name: layer.name.clone(),
                 visible: layer.visible,
                 opacity: layer.opacity,
-                pixels: render(&layer.pixels),
+                pixels: Arc::new(render(layer.pixels.as_slice())),
             })
             .collect(),
     }
@@ -558,5 +589,16 @@ fn source_over(dst: Rgba, src: Rgba, opacity: f32) -> Rgba {
         g: channel(src.g, dst.g),
         b: channel(src.b, dst.b),
         a: round_channel(out_a * 255.0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::checked_add_u64;
+
+    #[test]
+    fn checked_add_u64_handles_overflow() {
+        assert_eq!(checked_add_u64(u64::MAX, 1), None);
+        assert_eq!(checked_add_u64(1, 2), Some(3));
     }
 }

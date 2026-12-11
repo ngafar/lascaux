@@ -1,4 +1,10 @@
-use lascaux_core::{Document, DocumentError, LayerId, Opacity, Rgba};
+use std::mem::size_of;
+
+use lascaux_core::{Document, DocumentError, LayerId, Opacity, Rgba, retained_pixel_bytes};
+
+fn rgba_buffer_bytes(width: u32, height: u32) -> u64 {
+    u64::from(width) * u64::from(height) * size_of::<Rgba>() as u64
+}
 
 fn only_layer(doc: &Document) -> LayerId {
     let mut ids = doc.layer_ids();
@@ -246,4 +252,124 @@ fn coordinate_outside_the_canvas_is_not_a_pixel_on_read() {
     );
     assert_eq!(doc.pixel(id, 1, 1).unwrap(), Some(written));
     assert_eq!(doc.pixel(id, 1, 2).unwrap(), Some(Rgba::TRANSPARENT));
+}
+
+#[test]
+fn opacity_change_on_a_clone_keeps_the_pixel_buffer() {
+    let mut original = Document::new(2, 3).unwrap();
+    let id = only_layer(&original);
+    let written = Rgba {
+        r: 1,
+        g: 2,
+        b: 3,
+        a: 4,
+    };
+    original.set_pixel(id, 1, 2, written).unwrap();
+    let mut clone = original.clone();
+
+    clone.set_opacity(id, Opacity::new(0.5).unwrap()).unwrap();
+
+    assert_eq!(retained_pixel_bytes(&original, &[&clone]), Some(0));
+    assert_eq!(retained_pixel_bytes(&clone, &[&original]), Some(0));
+    assert_eq!(original.pixel(id, 1, 2).unwrap(), Some(written));
+    assert_eq!(original.pixel(id, 0, 0).unwrap(), Some(Rgba::TRANSPARENT));
+    assert_eq!(original.opacity(id).unwrap().value(), 1.0);
+    assert_eq!(clone.pixel(id, 1, 2).unwrap(), Some(written));
+    assert_eq!(clone.opacity(id).unwrap().value(), 0.5);
+}
+
+#[test]
+fn pixel_write_on_a_clone_retains_that_buffer() {
+    let mut original = Document::new(2, 3).unwrap();
+    let id = only_layer(&original);
+    let before = Rgba {
+        r: 1,
+        g: 2,
+        b: 3,
+        a: 4,
+    };
+    original.set_pixel(id, 0, 0, before).unwrap();
+    let mut clone = original.clone();
+    let after = Rgba {
+        r: 9,
+        g: 8,
+        b: 7,
+        a: 6,
+    };
+    clone.set_pixel(id, 0, 0, after).unwrap();
+
+    let bytes = rgba_buffer_bytes(original.width(), original.height());
+    assert_eq!(retained_pixel_bytes(&original, &[&clone]), Some(bytes));
+    assert_eq!(retained_pixel_bytes(&clone, &[&original]), Some(bytes));
+    assert_eq!(original.pixel(id, 0, 0).unwrap(), Some(before));
+    assert_eq!(clone.pixel(id, 0, 0).unwrap(), Some(after));
+}
+
+#[test]
+fn pixel_write_on_one_layer_retains_only_that_layer() {
+    let mut original = Document::new(2, 3).unwrap();
+    let first = only_layer(&original);
+    let second = original.add_layer();
+    let kept = Rgba {
+        r: 4,
+        g: 5,
+        b: 6,
+        a: 7,
+    };
+    original.set_pixel(second, 1, 0, kept).unwrap();
+    let mut clone = original.clone();
+    let edited = Rgba {
+        r: 9,
+        g: 8,
+        b: 7,
+        a: 6,
+    };
+    clone.set_pixel(first, 0, 1, edited).unwrap();
+
+    let one_layer = rgba_buffer_bytes(original.width(), original.height());
+    assert_eq!(retained_pixel_bytes(&original, &[&clone]), Some(one_layer));
+    assert_eq!(retained_pixel_bytes(&clone, &[&original]), Some(one_layer));
+    assert_eq!(
+        original.pixel(first, 0, 1).unwrap(),
+        Some(Rgba::TRANSPARENT)
+    );
+    assert_eq!(clone.pixel(first, 0, 1).unwrap(), Some(edited));
+    assert_eq!(original.pixel(second, 1, 0).unwrap(), Some(kept));
+    assert_eq!(clone.pixel(second, 1, 0).unwrap(), Some(kept));
+}
+
+#[test]
+fn separately_built_documents_count_every_retained_layer() {
+    let current = Document::new(4, 2).unwrap();
+    let mut retained = Document::new(4, 2).unwrap();
+    retained.add_layer();
+
+    let layer_bytes = rgba_buffer_bytes(4, 2);
+    assert_eq!(
+        retained_pixel_bytes(&current, &[&retained]),
+        Some(layer_bytes * 2)
+    );
+    assert_eq!(
+        retained_pixel_bytes(&retained, &[&current]),
+        Some(layer_bytes)
+    );
+}
+
+#[test]
+fn cloned_buffers_count_once_when_retained_together() {
+    let current = Document::new(2, 2).unwrap();
+    let shared = Document::new(3, 1).unwrap();
+    let clone = shared.clone();
+
+    assert_eq!(
+        retained_pixel_bytes(&current, &[&shared, &clone]),
+        Some(rgba_buffer_bytes(3, 1))
+    );
+}
+
+#[test]
+fn current_document_in_retained_counts_no_bytes() {
+    let mut doc = Document::new(3, 2).unwrap();
+    doc.add_layer();
+    assert_eq!(retained_pixel_bytes(&doc, &[&doc]), Some(0));
 }
