@@ -289,7 +289,6 @@ impl Session {
         self.current.revision
     }
 
-    /// Returns the current selection.
     pub fn selection(&self) -> &Selection {
         &self.current.selection
     }

@@ -22,7 +22,6 @@ pub struct CoverageMask {
     samples: Arc<[u8]>,
 }
 
-/// How a new mask combines with the selection already in the session.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SelectionMode {
@@ -89,7 +88,6 @@ impl CoverageMask {
         &self.samples
     }
 
-    /// Reports whether both masks share one sample allocation.
     pub fn shares_allocation(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.samples, &other.samples)
     }

@@ -71,8 +71,6 @@ impl Selecting {
     }
 }
 
-/// Half-open pixel rect from the drag, using floor of the minimum corner and
-/// ceil of the maximum corner. Zero area returns `None`.
 pub(crate) fn marquee_bounds(origin: [f32; 2], corner: [f32; 2]) -> Option<(i32, i32, u32, u32)> {
     if !origin[0].is_finite()
         || !origin[1].is_finite()
