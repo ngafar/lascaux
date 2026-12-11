@@ -547,3 +547,205 @@ fn move_layer_uses_the_index_after_the_move() {
     );
     assert_eq!(ids(&doc), vec![b, c, a]);
 }
+
+fn two_layers() -> (Document, LayerId, LayerId) {
+    let mut doc = Document::new(3, 2).unwrap();
+    let bottom = doc.layer_ids().next().unwrap();
+    doc.set_pixel(bottom, 0, 0, red()).unwrap();
+    doc.set_pixel(bottom, 2, 1, blue()).unwrap();
+    let top = doc.add_layer();
+    doc.set_pixel(top, 1, 0, green()).unwrap();
+    (doc, bottom, top)
+}
+
+fn assert_same_pixels(before: &Document, after: &Document) {
+    assert_eq!(after.width(), before.width());
+    assert_eq!(after.height(), before.height());
+    assert_eq!(after.next_layer_id(), before.next_layer_id());
+    assert_eq!(ids(after), ids(before));
+    for id in ids(before) {
+        for y in 0..before.height() {
+            for x in 0..before.width() {
+                assert_eq!(
+                    after.pixel(id, x, y).unwrap(),
+                    before.pixel(id, x, y).unwrap()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn insert_raster_layer_places_one_layer_above_the_given_layer() {
+    let (mut doc, bottom, top) = two_layers();
+    let next = doc.next_layer_id();
+    let ghost = Rgba {
+        r: 9,
+        g: 1,
+        b: 2,
+        a: 0,
+    };
+    let solid = Rgba {
+        r: 3,
+        g: 4,
+        b: 5,
+        a: 255,
+    };
+    let inserted = doc
+        .insert_raster_layer(bottom, 1, 0, 2, 1, &[ghost, solid], "Stamp")
+        .unwrap();
+
+    assert_eq!(inserted.raw(), next);
+    assert_eq!(ids(&doc), vec![bottom, inserted, top]);
+    assert_eq!((doc.width(), doc.height()), (3, 2));
+    assert_eq!(doc.layer_name(inserted).unwrap(), "Stamp");
+    assert!(doc.is_visible(inserted).unwrap());
+    assert_eq!(doc.opacity(inserted).unwrap().value(), 1.0);
+    assert_eq!(doc.pixel(inserted, 1, 0).unwrap(), Some(ghost));
+    assert_eq!(doc.pixel(inserted, 2, 0).unwrap(), Some(solid));
+    assert_eq!(doc.pixel(inserted, 0, 0).unwrap(), Some(Rgba::TRANSPARENT));
+    assert_eq!(doc.pixel(inserted, 0, 1).unwrap(), Some(Rgba::TRANSPARENT));
+    assert_eq!(doc.pixel(bottom, 0, 0).unwrap(), Some(red()));
+    assert_eq!(doc.pixel(bottom, 2, 1).unwrap(), Some(blue()));
+    assert_eq!(doc.pixel(top, 1, 0).unwrap(), Some(green()));
+    assert_eq!(doc.pixel(top, 0, 0).unwrap(), Some(Rgba::TRANSPARENT));
+}
+
+#[test]
+fn insert_raster_layer_clips_a_negative_origin() {
+    let (mut doc, bottom, _) = two_layers();
+    let kept = Rgba {
+        r: 9,
+        g: 1,
+        b: 2,
+        a: 0,
+    };
+    let pixels = [
+        Rgba {
+            r: 1,
+            g: 0,
+            b: 0,
+            a: 255,
+        },
+        Rgba {
+            r: 2,
+            g: 0,
+            b: 0,
+            a: 255,
+        },
+        Rgba {
+            r: 3,
+            g: 0,
+            b: 0,
+            a: 255,
+        },
+        kept,
+    ];
+    let inserted = doc
+        .insert_raster_layer(bottom, -1, -1, 2, 2, &pixels, "Clip")
+        .unwrap();
+    assert_eq!(doc.pixel(inserted, 0, 0).unwrap(), Some(kept));
+    assert_eq!(doc.pixel(inserted, 1, 0).unwrap(), Some(Rgba::TRANSPARENT));
+    assert_eq!(doc.pixel(inserted, 0, 1).unwrap(), Some(Rgba::TRANSPARENT));
+    assert_eq!(doc.pixel(inserted, 1, 1).unwrap(), Some(Rgba::TRANSPARENT));
+    assert_eq!((doc.width(), doc.height()), (3, 2));
+}
+
+#[test]
+fn insert_raster_layer_stores_only_the_overlap_of_a_larger_source() {
+    let mut doc = Document::new(2, 2).unwrap();
+    let bottom = only_layer(&doc);
+    let mut pixels = Vec::new();
+    for index in 0..9 {
+        let sample = u8::try_from(index).unwrap();
+        pixels.push(Rgba {
+            r: sample,
+            g: 0,
+            b: 0,
+            a: 255,
+        });
+    }
+    let inserted = doc
+        .insert_raster_layer(bottom, 0, 0, 3, 3, &pixels, "Big")
+        .unwrap();
+    assert_eq!((doc.width(), doc.height()), (2, 2));
+    assert_eq!(
+        doc.pixel(inserted, 0, 0).unwrap(),
+        Some(Rgba {
+            r: 0,
+            g: 0,
+            b: 0,
+            a: 255,
+        })
+    );
+    assert_eq!(
+        doc.pixel(inserted, 1, 1).unwrap(),
+        Some(Rgba {
+            r: 4,
+            g: 0,
+            b: 0,
+            a: 255,
+        })
+    );
+    assert_eq!(doc.pixel(inserted, 2, 2).unwrap(), None);
+}
+
+#[test]
+fn insert_raster_layer_rejects_a_bad_raster_without_changing_the_document() {
+    let (doc, bottom, _) = two_layers();
+    let pixel = [red()];
+
+    let mut failed = doc.clone();
+    assert_eq!(
+        failed
+            .insert_raster_layer(bottom, 0, 0, 1, 1, &pixel, "")
+            .unwrap_err(),
+        DocumentError::EmptyName
+    );
+    assert_same_pixels(&doc, &failed);
+
+    let mut failed = doc.clone();
+    assert_eq!(
+        failed
+            .insert_raster_layer(bottom, 8, 0, 1, 1, &pixel, "Stamp")
+            .unwrap_err(),
+        DocumentError::RasterOutsideCanvas
+    );
+    assert_same_pixels(&doc, &failed);
+
+    let mut failed = doc.clone();
+    assert_eq!(
+        failed
+            .insert_raster_layer(LayerId::from_raw(90), 0, 0, 1, 1, &pixel, "Stamp")
+            .unwrap_err(),
+        DocumentError::MissingLayer
+    );
+    assert_same_pixels(&doc, &failed);
+
+    let mut failed = doc.clone();
+    assert_eq!(
+        failed
+            .insert_raster_layer(bottom, 0, 0, 0, 1, &[], "Stamp")
+            .unwrap_err(),
+        DocumentError::InvalidRaster
+    );
+    assert_same_pixels(&doc, &failed);
+
+    let mut failed = doc.clone();
+    assert_eq!(
+        failed
+            .insert_raster_layer(bottom, 0, 0, 2, 1, &pixel, "Stamp")
+            .unwrap_err(),
+        DocumentError::InvalidRaster
+    );
+    assert_same_pixels(&doc, &failed);
+
+    let mut failed = doc.clone();
+    assert_eq!(
+        failed
+            .insert_raster_layer(bottom, 0, 0, 64_000_001, 1, &[], "Stamp")
+            .unwrap_err(),
+        DocumentError::TooManyPixels
+    );
+    assert_same_pixels(&doc, &failed);
+}

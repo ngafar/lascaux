@@ -1,5 +1,6 @@
 use lascaux_core::{
     Document, Opacity, PngError, Rgba, document_from_png, png_bytes, png_preserves_layers,
+    raster_from_png,
 };
 
 fn rgba(r: u8, g: u8, b: u8, a: u8) -> Rgba {
@@ -222,4 +223,17 @@ fn zero_side_and_over_limit_png_headers_are_distinct_errors() {
         document_from_png(&ihdr(u32::MAX, u32::MAX)).unwrap_err(),
         PngError::TooManyPixels
     );
+}
+
+#[test]
+fn raster_from_png_keeps_a_transparent_pixel() {
+    // 1x1 RGBA pixel 9, 8, 7, 0. A flattened export drops color under alpha 0.
+    let png = [
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6,
+        0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 224, 228, 96, 103, 0,
+        0, 0, 79, 0, 25, 211, 140, 179, 204, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ];
+    let (width, height, pixels) = raster_from_png(&png).unwrap();
+    assert_eq!((width, height), (1, 1));
+    assert_eq!(pixels, vec![rgba(9, 8, 7, 0)]);
 }
