@@ -373,3 +373,177 @@ fn current_document_in_retained_counts_no_bytes() {
     doc.add_layer();
     assert_eq!(retained_pixel_bytes(&doc, &[&doc]), Some(0));
 }
+
+fn ids(doc: &Document) -> Vec<LayerId> {
+    doc.layer_ids().collect()
+}
+
+fn red() -> Rgba {
+    Rgba {
+        r: 200,
+        g: 10,
+        b: 10,
+        a: 255,
+    }
+}
+
+fn blue() -> Rgba {
+    Rgba {
+        r: 10,
+        g: 20,
+        b: 200,
+        a: 255,
+    }
+}
+
+fn green() -> Rgba {
+    Rgba {
+        r: 10,
+        g: 180,
+        b: 40,
+        a: 255,
+    }
+}
+
+#[test]
+fn delete_layer_removes_that_layer_and_keeps_the_rest() {
+    let mut doc = Document::new(1, 1).unwrap();
+    let bottom = only_layer(&doc);
+    doc.set_pixel(bottom, 0, 0, red()).unwrap();
+    let middle = doc.add_layer();
+    doc.set_pixel(middle, 0, 0, green()).unwrap();
+    let top = doc.add_layer();
+    doc.set_pixel(top, 0, 0, blue()).unwrap();
+
+    doc.delete_layer(middle).unwrap();
+    assert_eq!(ids(&doc), vec![bottom, top]);
+    assert_eq!(doc.pixel(bottom, 0, 0).unwrap(), Some(red()));
+    assert_eq!(doc.pixel(top, 0, 0).unwrap(), Some(blue()));
+    assert_eq!(
+        doc.pixel(middle, 0, 0).unwrap_err(),
+        DocumentError::MissingLayer
+    );
+
+    let missing = LayerId::from_raw(bottom.raw().wrapping_add(100));
+    assert_eq!(
+        doc.delete_layer(missing).unwrap_err(),
+        DocumentError::MissingLayer
+    );
+    assert_eq!(ids(&doc), vec![bottom, top]);
+    assert_eq!(doc.pixel(bottom, 0, 0).unwrap(), Some(red()));
+    assert_eq!(doc.pixel(top, 0, 0).unwrap(), Some(blue()));
+}
+
+#[test]
+fn delete_last_layer_keeps_the_document() {
+    let mut doc = Document::new(1, 1).unwrap();
+    let id = only_layer(&doc);
+    doc.set_pixel(id, 0, 0, red()).unwrap();
+    doc.rename_layer(id, "Paint").unwrap();
+
+    assert_eq!(doc.delete_layer(id).unwrap_err(), DocumentError::LastLayer);
+    assert_eq!(ids(&doc), vec![id]);
+    assert_eq!(doc.layer_name(id).unwrap(), "Paint");
+    assert_eq!(doc.pixel(id, 0, 0).unwrap(), Some(red()));
+}
+
+#[test]
+fn duplicate_layer_shares_pixels_until_one_side_is_written() {
+    let mut doc = Document::new(2, 2).unwrap();
+    let source = only_layer(&doc);
+    doc.rename_layer(source, "Sky").unwrap();
+    doc.set_visible(source, false).unwrap();
+    doc.set_opacity(source, Opacity::new(0.25).unwrap())
+        .unwrap();
+    let written = Rgba {
+        r: 4,
+        g: 5,
+        b: 6,
+        a: 7,
+    };
+    doc.set_pixel(source, 1, 0, written).unwrap();
+    let above = doc.add_layer();
+    let before = doc.clone();
+
+    let copy = doc.duplicate_layer(source).unwrap();
+    assert_eq!(ids(&doc), vec![source, copy, above]);
+    assert_ne!(copy, source);
+    assert_eq!(doc.layer_name(copy).unwrap(), "Sky copy");
+    assert!(!doc.is_visible(copy).unwrap());
+    assert_eq!(doc.opacity(copy).unwrap().value(), 0.25);
+    assert_eq!(doc.pixel(copy, 1, 0).unwrap(), Some(written));
+    assert_eq!(retained_pixel_bytes(&before, &[&doc]), Some(0));
+
+    let edited = Rgba {
+        r: 9,
+        g: 8,
+        b: 7,
+        a: 6,
+    };
+    doc.set_pixel(copy, 1, 0, edited).unwrap();
+    assert_eq!(
+        retained_pixel_bytes(&before, &[&doc]),
+        Some(rgba_buffer_bytes(2, 2))
+    );
+    assert_eq!(before.pixel(source, 1, 0).unwrap(), Some(written));
+    assert_eq!(doc.pixel(source, 1, 0).unwrap(), Some(written));
+    assert_eq!(doc.pixel(copy, 1, 0).unwrap(), Some(edited));
+
+    assert_eq!(
+        doc.duplicate_layer(LayerId::from_raw(99)).unwrap_err(),
+        DocumentError::MissingLayer
+    );
+    assert_eq!(ids(&doc), vec![source, copy, above]);
+}
+
+#[test]
+fn rename_layer_rejects_an_empty_name_and_a_missing_id() {
+    let mut doc = Document::new(1, 1).unwrap();
+    let id = only_layer(&doc);
+    doc.rename_layer(id, " Sky ").unwrap();
+    assert_eq!(doc.layer_name(id).unwrap(), " Sky ");
+
+    assert_eq!(
+        doc.rename_layer(id, "").unwrap_err(),
+        DocumentError::EmptyName
+    );
+    assert_eq!(doc.layer_name(id).unwrap(), " Sky ");
+
+    let missing = LayerId::from_raw(id.raw() + 3);
+    assert_eq!(
+        doc.rename_layer(missing, "Other").unwrap_err(),
+        DocumentError::MissingLayer
+    );
+    assert_eq!(doc.layer_name(id).unwrap(), " Sky ");
+    assert_eq!(ids(&doc), vec![id]);
+}
+
+#[test]
+fn move_layer_uses_the_index_after_the_move() {
+    let mut doc = Document::new(1, 1).unwrap();
+    let a = only_layer(&doc);
+    let b = doc.add_layer();
+    let c = doc.add_layer();
+    assert_eq!(ids(&doc), vec![a, b, c]);
+
+    doc.move_layer(c, 0).unwrap();
+    assert_eq!(ids(&doc), vec![c, a, b]);
+
+    let mut doc = Document::new(1, 1).unwrap();
+    let a = only_layer(&doc);
+    let b = doc.add_layer();
+    let c = doc.add_layer();
+    doc.move_layer(a, 2).unwrap();
+    assert_eq!(ids(&doc), vec![b, c, a]);
+
+    doc.move_layer(a, 2).unwrap();
+    assert_eq!(ids(&doc), vec![b, c, a]);
+
+    assert_eq!(doc.move_layer(a, 3).unwrap_err(), DocumentError::LayerIndex);
+    assert_eq!(ids(&doc), vec![b, c, a]);
+    assert_eq!(
+        doc.move_layer(LayerId::from_raw(50), 0).unwrap_err(),
+        DocumentError::MissingLayer
+    );
+    assert_eq!(ids(&doc), vec![b, c, a]);
+}

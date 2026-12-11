@@ -111,6 +111,9 @@ fn size_error(error: DocumentError) -> PngError {
         DocumentError::InvalidOpacity
         | DocumentError::InvalidRadius
         | DocumentError::MissingLayer
-        | DocumentError::OutsideCanvas => PngError::MalformedBytes,
+        | DocumentError::OutsideCanvas
+        | DocumentError::LastLayer
+        | DocumentError::EmptyName
+        | DocumentError::LayerIndex => PngError::MalformedBytes,
     }
 }

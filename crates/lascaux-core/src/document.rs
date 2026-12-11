@@ -21,6 +21,12 @@ pub enum DocumentError {
     MissingLayer,
     #[error("coordinate is outside the canvas")]
     OutsideCanvas,
+    #[error("the document must keep one layer")]
+    LastLayer,
+    #[error("layer name must not be empty")]
+    EmptyName,
+    #[error("layer index is outside the stack")]
+    LayerIndex,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,6 +69,18 @@ impl Opacity {
 /// Identity of a layer inside one document. Not a coordinate and not an opacity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct LayerId(u64);
+
+impl LayerId {
+    /// Integer stored for this id in commands and layer listings.
+    pub fn raw(self) -> u64 {
+        self.0
+    }
+
+    /// Id from the integer stored in commands and layer listings.
+    pub fn from_raw(raw: u64) -> Self {
+        Self(raw)
+    }
+}
 
 #[derive(Clone, Debug)]
 struct Layer {
@@ -141,6 +159,72 @@ impl Document {
         self.push_layer(vec![Rgba::TRANSPARENT; len])
     }
 
+    /// [`DocumentError::MissingLayer`] means the id is not in this document.
+    /// [`DocumentError::LastLayer`] means it is the only layer, and the document stays as it was.
+    pub fn delete_layer(&mut self, id: LayerId) -> Result<(), DocumentError> {
+        let index = self.layer_index(id)?;
+        if self.layers.len() == 1 {
+            return Err(DocumentError::LastLayer);
+        }
+        self.layers.remove(index);
+        Ok(())
+    }
+
+    /// Inserts a copy one place above the source and returns the new id.
+    ///
+    /// The copy is named `{name} copy`. It keeps the source visibility, opacity, and pixel buffer.
+    /// [`DocumentError::MissingLayer`] means the id is not in this document.
+    pub fn duplicate_layer(&mut self, id: LayerId) -> Result<LayerId, DocumentError> {
+        let index = self.layer_index(id)?;
+        let name = format!("{} copy", self.layers[index].name);
+        let visible = self.layers[index].visible;
+        let opacity = self.layers[index].opacity;
+        let pixels = Arc::clone(&self.layers[index].pixels);
+        let copy_id = self.allocate_id();
+        self.layers.insert(
+            index + 1,
+            Layer {
+                id: copy_id,
+                name,
+                visible,
+                opacity,
+                pixels,
+            },
+        );
+        Ok(copy_id)
+    }
+
+    /// Sets the layer name to `name` as given.
+    ///
+    /// An empty name returns [`DocumentError::EmptyName`] and the stored name stays.
+    /// [`DocumentError::MissingLayer`] means the id is not in this document.
+    pub fn rename_layer(&mut self, id: LayerId, name: &str) -> Result<(), DocumentError> {
+        let index = self.layer_index(id)?;
+        if name.is_empty() {
+            return Err(DocumentError::EmptyName);
+        }
+        self.layers[index].name = name.to_string();
+        Ok(())
+    }
+
+    /// Moves the layer so it sits at `index`, where 0 is the bottom.
+    ///
+    /// The same index leaves the stack as it was.
+    /// [`DocumentError::LayerIndex`] means `index` is past the last layer.
+    /// [`DocumentError::MissingLayer`] means the id is not in this document.
+    pub fn move_layer(&mut self, id: LayerId, index: usize) -> Result<(), DocumentError> {
+        let from = self.layer_index(id)?;
+        if index >= self.layers.len() {
+            return Err(DocumentError::LayerIndex);
+        }
+        if from == index {
+            return Ok(());
+        }
+        let layer = self.layers.remove(from);
+        self.layers.insert(index, layer);
+        Ok(())
+    }
+
     /// Returns the layer name, or [`DocumentError::MissingLayer`].
     pub fn layer_name(&self, id: LayerId) -> Result<&str, DocumentError> {
         let index = self.layer_index(id)?;
@@ -204,9 +288,14 @@ impl Document {
         Ok(())
     }
 
-    fn push_layer(&mut self, pixels: Vec<Rgba>) -> LayerId {
+    fn allocate_id(&mut self) -> LayerId {
         let id = LayerId(self.next_id);
         self.next_id += 1;
+        id
+    }
+
+    fn push_layer(&mut self, pixels: Vec<Rgba>) -> LayerId {
+        let id = self.allocate_id();
         let ordinal = self.layers.len() + 1;
         self.layers.push(Layer {
             id,
