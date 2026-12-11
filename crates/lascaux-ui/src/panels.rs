@@ -27,6 +27,7 @@ pub(crate) fn center(ui: &mut egui::Ui, app: &mut LascauxApp) {
         paint_canvas(ui, canvas_rect, app, revision, active, enabled, &settings);
     if let Some(command) = command {
         app.execute(command);
+        app.canvas.accept_stroke(revision, app.session.revision());
     }
     let (width, height) = {
         let document = app.session.document();

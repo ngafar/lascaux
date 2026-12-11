@@ -473,6 +473,45 @@ impl Document {
         Ok(next)
     }
 
+    pub(crate) fn edit_layer_pixels_mut(
+        &mut self,
+        id: LayerId,
+        edit: impl FnOnce(&mut [Rgba]),
+    ) -> Result<(), DocumentError> {
+        let index = self.layer_index(id)?;
+        let pixels = Arc::make_mut(&mut self.layers[index].pixels);
+        edit(pixels.as_mut_slice());
+        Ok(())
+    }
+
+    pub(crate) fn layer_pixels_addr(&self, id: LayerId) -> Result<usize, DocumentError> {
+        let index = self.layer_index(id)?;
+        Ok(Arc::as_ptr(&self.layers[index].pixels) as usize)
+    }
+
+    pub(crate) fn composite_rect_rgba8(&self, x: u32, y: u32, width: u32, height: u32) -> Vec<u8> {
+        let canvas_width = self.width.get() as usize;
+        let mut bytes = vec![0; width as usize * height as usize * 4];
+        for row in 0..height as usize {
+            for col in 0..width as usize {
+                let index = (y as usize + row) * canvas_width + x as usize + col;
+                let mut pixel = Rgba::TRANSPARENT;
+                for layer in &self.layers {
+                    if !layer.visible {
+                        continue;
+                    }
+                    pixel = source_over(pixel, layer.pixels[index], layer.opacity.value());
+                }
+                let dest = (row * width as usize + col) * 4;
+                bytes[dest] = pixel.r;
+                bytes[dest + 1] = pixel.g;
+                bytes[dest + 2] = pixel.b;
+                bytes[dest + 3] = pixel.a;
+            }
+        }
+        bytes
+    }
+
     fn allocate_id(&mut self) -> LayerId {
         let id = LayerId(self.next_id);
         self.next_id += 1;

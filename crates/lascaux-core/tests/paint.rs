@@ -1,6 +1,6 @@
 use lascaux_core::{
-    CoverageMask, Document, DocumentError, LayerId, Opacity, PaintError, Rgba, Stroke, StrokeTool,
-    paint_stroke,
+    CoverageMask, Document, DocumentError, LayerId, Opacity, PaintError, PreviewPatch, Rgba,
+    Stroke, StrokePreview, StrokeTool, paint_stroke,
 };
 
 fn px(r: u8, g: u8, b: u8, a: u8) -> Rgba {
@@ -333,4 +333,174 @@ fn coverage_gates_pixels_and_scales_partial_opacity() {
         PaintError::CoverageSize
     );
     assert_pixel(&document, id, 0, 0, white);
+}
+
+fn apply_patch(image: &mut [u8], canvas_width: u32, patch: &PreviewPatch) {
+    let stride = canvas_width as usize * 4;
+    let row_bytes = patch.width as usize * 4;
+    for row in 0..patch.height as usize {
+        let src = row * row_bytes;
+        let dst = (patch.y as usize + row) * stride + patch.x as usize * 4;
+        image[dst..dst + row_bytes].copy_from_slice(&patch.rgba[src..src + row_bytes]);
+    }
+}
+
+fn assert_same_pixels(left: &Document, right: &Document, id: LayerId) {
+    assert_eq!(left.width(), right.width());
+    assert_eq!(left.height(), right.height());
+    for y in 0..left.height() {
+        for x in 0..left.width() {
+            assert_eq!(
+                left.pixel(id, x, y).unwrap(),
+                right.pixel(id, x, y).unwrap(),
+                "{x},{y}"
+            );
+        }
+    }
+}
+
+fn preview_one_point_at_a_time(
+    document: &Document,
+    stroke: &Stroke,
+    coverage: Option<&CoverageMask>,
+) -> (Document, Vec<u8>) {
+    let mut image = document.composite_rgba8();
+    let mut first = stroke.clone();
+    first.points.truncate(1);
+    let mut preview = StrokePreview::start(document, &first, coverage)
+        .unwrap()
+        .unwrap();
+    if let Some(patch) = preview.take_patch() {
+        apply_patch(&mut image, document.width(), &patch);
+    }
+    assert!(preview.take_patch().is_none());
+    for point in stroke.points.iter().skip(1) {
+        preview.append(&[*point], coverage).unwrap();
+        if let Some(patch) = preview.take_patch() {
+            apply_patch(&mut image, document.width(), &patch);
+        }
+        assert!(preview.take_patch().is_none());
+    }
+    assert_eq!(image, preview.document().composite_rgba8());
+    (preview.document().clone(), image)
+}
+
+#[test]
+fn an_incremental_preview_matches_one_paint_and_patches_the_composite() {
+    let white = px(255, 255, 255, 255);
+    let (document, id) = solid(12, 8, white);
+    let mut dab = stroke(
+        id,
+        StrokeTool::Brush,
+        vec![[1.5, 2.5], [3.2, 2.5], [6.0, 4.0], [9.5, 6.5]],
+    );
+    dab.diameter = 4.0;
+    dab.opacity = 0.45;
+    dab.color = [20, 40, 180];
+    let direct = paint_stroke(&document, &dab, None).unwrap().unwrap();
+    let (preview, patched) = preview_one_point_at_a_time(&document, &dab, None);
+    assert_same_pixels(&preview, &direct, id);
+    assert_eq!(patched, direct.composite_rgba8());
+    assert_pixel(&document, id, 1, 2, white);
+
+    let mut whole = StrokePreview::start(&document, &dab, None)
+        .unwrap()
+        .unwrap();
+    assert_same_pixels(whole.document(), &direct, id);
+    let mut folded = document.composite_rgba8();
+    apply_patch(&mut folded, document.width(), &whole.take_patch().unwrap());
+    assert_eq!(folded, direct.composite_rgba8());
+}
+
+#[test]
+fn an_incremental_eraser_and_coverage_mask_match_one_paint() {
+    let white = px(255, 255, 255, 255);
+    let (document, id) = solid(8, 4, white);
+    let mut eraser = stroke(
+        id,
+        StrokeTool::Eraser,
+        vec![[1.2, 1.2], [2.0, 1.2], [4.5, 2.5]],
+    );
+    eraser.diameter = 3.0;
+    eraser.opacity = 0.5;
+    let direct = paint_stroke(&document, &eraser, None).unwrap().unwrap();
+    let (preview, _) = preview_one_point_at_a_time(&document, &eraser, None);
+    assert_same_pixels(&preview, &direct, id);
+
+    let mut samples = vec![0; 8 * 4];
+    samples[8 + 1] = 128;
+    samples[8 + 2] = 255;
+    let coverage = mask(8, 4, &samples);
+    let gated = paint_stroke(&document, &eraser, Some(&coverage))
+        .unwrap()
+        .unwrap();
+    let (preview, patched) = preview_one_point_at_a_time(&document, &eraser, Some(&coverage));
+    assert_same_pixels(&preview, &gated, id);
+    assert_eq!(patched, gated.composite_rgba8());
+}
+
+#[test]
+fn a_preview_on_a_lower_layer_patches_only_the_composited_change() {
+    let (mut document, bottom) = solid(6, 6, px(255, 0, 0, 255));
+    let top = document.add_layer();
+    for y in 0..6 {
+        for x in 0..6 {
+            document.set_pixel(top, x, y, px(0, 0, 255, 128)).unwrap();
+        }
+    }
+    let before = document.composite_rgba8();
+    let mut dab = stroke(bottom, StrokeTool::Brush, vec![[1.5, 1.5], [3.5, 2.5]]);
+    dab.color = [0, 180, 0];
+    dab.diameter = 2.0;
+    dab.opacity = 0.7;
+    let direct = paint_stroke(&document, &dab, None).unwrap().unwrap();
+    let (preview, patched) = preview_one_point_at_a_time(&document, &dab, None);
+    assert_same_pixels(&preview, &direct, bottom);
+    assert_same_pixels(&preview, &direct, top);
+    assert_eq!(patched, direct.composite_rgba8());
+    assert_eq!(document.composite_rgba8(), before);
+}
+
+#[test]
+fn an_incremental_preview_rejects_when_extensions_pass_the_stamp_limit() {
+    let document = Document::new(130_002, 1).unwrap();
+    let id = document.layer_ids().next().unwrap();
+    let start = [0.5, 0.5];
+    let middle = [100_000.5, 0.5];
+    let end = [130_000.5, 0.5];
+    let first = stroke(id, StrokeTool::Brush, vec![start, middle]);
+    let second = stroke(id, StrokeTool::Brush, vec![middle, end]);
+    let whole = stroke(id, StrokeTool::Brush, vec![start, middle, end]);
+
+    let painted_first = paint_stroke(&document, &first, None).unwrap().unwrap();
+    let mut preview = StrokePreview::start(&document, &first, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        preview.document().composite_rgba8(),
+        painted_first.composite_rgba8()
+    );
+
+    let painted_second = paint_stroke(&document, &second, None).unwrap().unwrap();
+    let alone = StrokePreview::start(&document, &second, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        alone.document().composite_rgba8(),
+        painted_second.composite_rgba8()
+    );
+
+    assert_eq!(
+        preview.append(&[end], None).unwrap_err(),
+        PaintError::ExcessiveStroke
+    );
+    assert_eq!(preview.applied(), 2);
+    assert_eq!(
+        preview.document().composite_rgba8(),
+        painted_first.composite_rgba8()
+    );
+    assert_eq!(
+        paint_stroke(&document, &whole, None).unwrap_err(),
+        PaintError::ExcessiveStroke
+    );
 }
