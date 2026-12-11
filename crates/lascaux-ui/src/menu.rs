@@ -1,54 +1,42 @@
 use super::LascauxApp;
+use super::shortcuts::{self, Action};
 
 pub(crate) fn show(app: &mut LascauxApp, ui: &mut egui::Ui) {
     egui::MenuBar::new().ui(ui, |ui| {
+        let enabled = app.file_menu_enabled();
         ui.menu_button("File", |ui| {
-            let enabled = app.file_menu_enabled();
-            if ui.add_enabled(enabled, egui::Button::new("New…")).clicked() {
+            if item(ui, enabled, "New…", Action::NewDocument) {
                 app.new_document();
-                ui.close();
             }
-            if ui
-                .add_enabled(enabled, egui::Button::new("Open…"))
-                .clicked()
-            {
+            if item(ui, enabled, "Open…", Action::Open) {
                 app.open();
-                ui.close();
             }
-            if ui
-                .add_enabled(enabled, egui::Button::new("Export…"))
-                .clicked()
-            {
+            if plain(ui, enabled, "Export…") {
                 app.export();
-                ui.close();
+            }
+        });
+        ui.menu_button("Edit", |ui| {
+            if item(ui, true, "Undo", Action::Undo) {
+                app.undo();
+            }
+            if item(ui, true, "Redo", Action::Redo) {
+                app.redo();
             }
         });
         ui.menu_button("Image", |ui| {
-            if ui.button("Resize").clicked() {
-                app.resize();
-                ui.close();
+            if plain(ui, true, "Resize…") {
+                app.open_resize();
             }
-            if ui.button("Rotate 90").clicked() {
+            if plain(ui, true, "Rotate 90") {
                 app.rotate();
-                ui.close();
             }
-            if ui.button("Blur").clicked() {
-                app.blur();
-                ui.close();
-            }
-            if ui.button("Undo").clicked() {
-                app.undo();
-                ui.close();
-            }
-            if ui.button("Redo").clicked() {
-                app.redo();
-                ui.close();
+            if plain(ui, true, "Blur…") {
+                app.open_blur();
             }
         });
         ui.menu_button("View", |ui| {
-            if ui.button("Fit on Screen").clicked() {
+            if item(ui, true, "Fit on Screen", Action::FitOnScreen) {
                 app.canvas.fit();
-                ui.close();
             }
             if ui
                 .add(egui::Button::new("Actual Size").shortcut_text("100%"))
@@ -59,4 +47,24 @@ pub(crate) fn show(app: &mut LascauxApp, ui: &mut egui::Ui) {
             }
         });
     });
+}
+
+fn item(ui: &mut egui::Ui, enabled: bool, label: &str, action: Action) -> bool {
+    let mut button = egui::Button::new(label);
+    if let Some(shortcut) = shortcuts::shortcut(action) {
+        button = button.shortcut_text(ui.ctx().format_shortcut(&shortcut));
+    }
+    clicked(ui, enabled, button)
+}
+
+fn plain(ui: &mut egui::Ui, enabled: bool, label: &str) -> bool {
+    clicked(ui, enabled, egui::Button::new(label))
+}
+
+fn clicked(ui: &mut egui::Ui, enabled: bool, button: egui::Button<'_>) -> bool {
+    let clicked = ui.add_enabled(enabled, button).clicked();
+    if clicked {
+        ui.close();
+    }
+    clicked
 }

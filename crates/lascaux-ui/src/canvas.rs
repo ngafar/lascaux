@@ -52,6 +52,10 @@ pub(crate) struct View {
 }
 
 impl View {
+    pub(crate) fn zoom(self) -> f32 {
+        self.zoom
+    }
+
     fn fit(size_px: Vec2, screen: Screen) -> Self {
         let fit = (screen.rect.size() * screen.pixels_per_point / size_px).min_elem();
         let zoom = if fit >= 1.0 { fit.floor() } else { fit };
@@ -180,20 +184,26 @@ impl Canvas {
         });
     }
 
-    pub fn tool_picker(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.tool, Tool::Hand, "Hand");
-            ui.selectable_value(&mut self.tool, Tool::Zoom, "Zoom");
-        });
+    pub fn tool(&self) -> Tool {
+        self.tool
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui, document: &Document, revision: Revision) {
+    pub fn set_tool(&mut self, tool: Tool) {
+        self.tool = tool;
+    }
+
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        document: &Document,
+        revision: Revision,
+    ) -> Option<View> {
         let (width, height) = (document.width(), document.height());
         let max_side = ui.ctx().input(|input| input.max_texture_side);
         if width as usize > max_side || height as usize > max_side {
             self.texture = None;
             ui.label("The document is too large to draw.");
-            return;
+            return None;
         }
 
         let options = egui::TextureOptions {
@@ -217,9 +227,7 @@ impl Canvas {
         };
         let texture = texture.handle.id();
 
-        let available = ui.available_rect_before_wrap();
-        let line = ui.text_style_height(&egui::TextStyle::Body);
-        let (rect, status) = available.split_top_bottom_at_y(available.bottom() - line);
+        let rect = ui.available_rect_before_wrap();
         let screen = Screen {
             rect,
             pixels_per_point: ui.ctx().pixels_per_point(),
@@ -271,9 +279,7 @@ impl Canvas {
             painter.image(texture, visible, uv, egui::Color32::WHITE);
         }
 
-        ui.scope_builder(egui::UiBuilder::new().max_rect(status), |ui| {
-            ui.label(format!("{}   {width} × {height} px", percent(view.zoom)));
-        });
+        Some(view)
     }
 
     fn navigate(
@@ -321,13 +327,6 @@ impl Canvas {
 }
 
 #[cfg(test)]
-impl View {
-    pub fn zoom(self) -> f32 {
-        self.zoom
-    }
-}
-
-#[cfg(test)]
 impl Canvas {
     pub fn view(&self, document: &Document) -> Option<View> {
         self.screen
@@ -338,16 +337,12 @@ impl Canvas {
         self.screen
     }
 
-    pub fn set_tool(&mut self, tool: Tool) {
-        self.tool = tool;
-    }
-
     pub fn document_texture(&self) -> Option<egui::TextureId> {
         self.texture.as_ref().map(|texture| texture.handle.id())
     }
 }
 
-fn percent(zoom: f32) -> String {
+pub(crate) fn zoom_percent(zoom: f32) -> String {
     let text = format!("{:.2}", zoom * 100.0);
     format!("{}%", text.trim_end_matches('0').trim_end_matches('.'))
 }
@@ -377,7 +372,7 @@ mod tests {
 
     use super::{
         MAX_DEVICE_PIXELS_PER_DOCUMENT_PIXEL, MIN_DEVICE_PIXELS_PER_DOCUMENT_PIXEL, Screen, View,
-        percent, stop_above, stop_below,
+        stop_above, stop_below, zoom_percent,
     };
 
     fn assert_within(actual: Pos2, expected: Pos2, tolerance: f32) {
@@ -574,10 +569,10 @@ mod tests {
 
     #[test]
     fn status_shows_the_zoom_as_a_short_percent() {
-        assert_eq!(percent(1.0), "100%");
-        assert_eq!(percent(1.0 / 3.0), "33.33%");
-        assert_eq!(percent(12.5), "1250%");
-        assert_eq!(percent(1.0 / 16.0), "6.25%");
-        assert_eq!(percent(MIN_DEVICE_PIXELS_PER_DOCUMENT_PIXEL), "1%");
+        assert_eq!(zoom_percent(1.0), "100%");
+        assert_eq!(zoom_percent(1.0 / 3.0), "33.33%");
+        assert_eq!(zoom_percent(12.5), "1250%");
+        assert_eq!(zoom_percent(1.0 / 16.0), "6.25%");
+        assert_eq!(zoom_percent(MIN_DEVICE_PIXELS_PER_DOCUMENT_PIXEL), "1%");
     }
 }

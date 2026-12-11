@@ -8,6 +8,13 @@ pub(crate) enum Modal {
         width_text: String,
         height_text: String,
     },
+    Resize {
+        width_text: String,
+        height_text: String,
+    },
+    Blur {
+        radius_text: String,
+    },
     ConfirmDiscard(Discard),
 }
 
@@ -31,15 +38,11 @@ pub(crate) fn show(app: &mut LascauxApp, ctx: &egui::Context) {
             let response = egui::Modal::new(egui::Id::unique("new-document")).show(ctx, |ui| {
                 ui.heading("New document");
                 ui.label("Width");
-                ui.text_edit_singleline(width_text);
+                text_field(ui, width_text, "new-width");
                 ui.label("Height");
-                ui.text_edit_singleline(height_text);
-                if !status.is_empty() {
-                    let color = ui.visuals().error_fg_color;
-                    ui.colored_label(color, status);
-                }
-                ui.horizontal(|ui| (ui.button("Create").clicked(), ui.button("Cancel").clicked()))
-                    .inner
+                text_field(ui, height_text, "new-height");
+                error(ui, status);
+                choice(ui, "Create")
             });
             let (create, cancel) = response.inner;
             if create {
@@ -48,17 +51,48 @@ pub(crate) fn show(app: &mut LascauxApp, ctx: &egui::Context) {
                 app.close_modal();
             }
         }
+        Modal::Resize {
+            width_text,
+            height_text,
+        } => {
+            let status = &app.status;
+            let response = egui::Modal::new(egui::Id::unique("resize")).show(ctx, |ui| {
+                ui.heading("Resize");
+                ui.label("Width");
+                text_field(ui, width_text, "resize-width");
+                ui.label("Height");
+                text_field(ui, height_text, "resize-height");
+                error(ui, status);
+                choice(ui, "Resize")
+            });
+            let (confirm, cancel) = response.inner;
+            if confirm {
+                app.confirm_resize();
+            } else if cancel || response.should_close() {
+                app.cancel_resize_or_blur();
+            }
+        }
+        Modal::Blur { radius_text } => {
+            let status = &app.status;
+            let response = egui::Modal::new(egui::Id::unique("blur")).show(ctx, |ui| {
+                ui.heading("Blur");
+                ui.label("Radius");
+                text_field(ui, radius_text, "blur-radius");
+                error(ui, status);
+                choice(ui, "Blur")
+            });
+            let (confirm, cancel) = response.inner;
+            if confirm {
+                app.confirm_blur();
+            } else if cancel || response.should_close() {
+                app.cancel_resize_or_blur();
+            }
+        }
         Modal::ConfirmDiscard(_) => {
             let file_name = &app.file_name;
             let response = egui::Modal::new(egui::Id::unique("confirm-discard")).show(ctx, |ui| {
                 ui.label(format!("Discard unsaved changes to {file_name}?"));
-                ui.horizontal(|ui| {
-                    (
-                        ui.button("Discard").clicked(),
-                        ui.button("Cancel").clicked(),
-                    )
-                })
-                .inner
+                choice(ui, "Discard")
             });
             let (discard, cancel) = response.inner;
             if discard {
@@ -68,4 +102,19 @@ pub(crate) fn show(app: &mut LascauxApp, ctx: &egui::Context) {
             }
         }
     }
+}
+
+fn text_field(ui: &mut egui::Ui, text: &mut String, id: &str) {
+    ui.add(egui::TextEdit::singleline(text).id(egui::Id::unique(id)));
+}
+
+fn error(ui: &mut egui::Ui, status: &str) {
+    if !status.is_empty() {
+        ui.colored_label(ui.visuals().error_fg_color, status);
+    }
+}
+
+fn choice(ui: &mut egui::Ui, confirm: &str) -> (bool, bool) {
+    ui.horizontal(|ui| (ui.button(confirm).clicked(), ui.button("Cancel").clicked()))
+        .inner
 }

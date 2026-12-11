@@ -7,7 +7,11 @@
 mod canvas;
 mod dialogs;
 mod menu;
+mod options;
+mod panels;
 mod platform;
+mod shortcuts;
+mod toolbar;
 
 use std::mem::replace;
 use std::sync::mpsc;
@@ -27,9 +31,6 @@ struct LascauxApp {
     file_name: String,
     /// Revision last opened, created, or exported. Any other revision is unsaved.
     saved: Revision,
-    width_text: String,
-    height_text: String,
-    radius_text: String,
     status: String,
     canvas: Canvas,
     file_task: Option<FileTask>,
@@ -50,17 +51,12 @@ impl LascauxApp {
     fn new(platform: Box<dyn Platform>, ctx: egui::Context) -> Self {
         let session = Session::new(startup_document());
         let saved = session.revision();
-        let width_text = session.document().width().to_string();
-        let height_text = session.document().height().to_string();
         let (sender, events) = mpsc::channel();
         Self {
             session,
             platform,
             file_name: UNTITLED.to_string(),
             saved,
-            width_text,
-            height_text,
-            radius_text: "1".to_string(),
             status: String::new(),
             canvas: Canvas::new(),
             file_task: None,
@@ -80,23 +76,8 @@ impl LascauxApp {
         self.file_task.is_none()
     }
 
-    fn resize(&mut self) {
-        match parse_size(&self.width_text, &self.height_text) {
-            Ok((width, height)) => self.execute(Command::Resize { width, height }),
-            Err(message) => self.status = message.to_string(),
-        }
-    }
-
     fn rotate(&mut self) {
         self.execute(Command::Rotate { degrees: 90.0 });
-    }
-
-    fn blur(&mut self) {
-        let Ok(radius) = self.radius_text.trim().parse::<f32>() else {
-            self.status = "blur radius must be a number".to_string();
-            return;
-        };
-        self.execute(Command::GaussianBlur { radius });
     }
 
     fn undo(&mut self) {
@@ -108,24 +89,10 @@ impl LascauxApp {
     }
 
     fn execute(&mut self, command: Command) {
-        let width = self.session.document().width();
-        let height = self.session.document().height();
         match self.session.execute(command) {
-            Ok(()) => {
-                let document = self.session.document();
-                if document.width() != width || document.height() != height {
-                    self.reset_size_fields();
-                }
-                self.status.clear();
-            }
+            Ok(()) => self.status.clear(),
             Err(error) => self.status = error.to_string(),
         }
-    }
-
-    fn reset_size_fields(&mut self) {
-        let document = self.session.document();
-        self.width_text = document.width().to_string();
-        self.height_text = document.height().to_string();
     }
 
     fn new_document(&mut self) {
@@ -156,6 +123,59 @@ impl LascauxApp {
             Ok(document) => self.offer(document, UNTITLED.to_string()),
             Err(error) => self.status = error.to_string(),
         }
+    }
+
+    fn open_resize(&mut self) {
+        let document = self.session.document();
+        self.modal = Modal::Resize {
+            width_text: document.width().to_string(),
+            height_text: document.height().to_string(),
+        };
+        self.status.clear();
+    }
+
+    fn open_blur(&mut self) {
+        self.modal = Modal::Blur {
+            radius_text: "1".to_string(),
+        };
+        self.status.clear();
+    }
+
+    fn confirm_resize(&mut self) {
+        let parsed = match &self.modal {
+            Modal::Resize {
+                width_text,
+                height_text,
+            } => parse_size(width_text, height_text),
+            _ => return,
+        };
+        match parsed {
+            Ok((width, height)) => self.finish_edit(Command::Resize { width, height }),
+            Err(message) => self.status = message.to_string(),
+        }
+    }
+
+    fn confirm_blur(&mut self) {
+        let parsed = match &self.modal {
+            Modal::Blur { radius_text } => radius_text.trim().parse::<f32>(),
+            _ => return,
+        };
+        match parsed {
+            Ok(radius) => self.finish_edit(Command::GaussianBlur { radius }),
+            Err(_) => self.status = "blur radius must be a number".to_string(),
+        }
+    }
+
+    fn finish_edit(&mut self, command: Command) {
+        self.execute(command);
+        if self.status.is_empty() {
+            self.modal = Modal::None;
+        }
+    }
+
+    fn cancel_resize_or_blur(&mut self) {
+        self.modal = Modal::None;
+        self.status.clear();
     }
 
     fn open(&mut self) {
@@ -226,7 +246,6 @@ impl LascauxApp {
         self.session.replace_document(document);
         self.saved = self.session.revision();
         self.file_name = file_name;
-        self.reset_size_fields();
         self.status.clear();
         self.canvas.fit();
     }
@@ -260,63 +279,64 @@ impl LascauxApp {
         }
     }
 
-    fn controls(&mut self, ui: &mut egui::Ui) {
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            self.canvas.tool_picker(ui);
-            ui.separator();
-            let (width, height) = {
-                let document = self.session.document();
-                (document.width(), document.height())
-            };
-            let marker = if self.unsaved() { "*" } else { "" };
-            ui.label(format!("{}{marker}", self.file_name));
-            ui.label(format!("{width} x {height}"));
-            ui.separator();
-            ui.label("Width");
-            ui.text_edit_singleline(&mut self.width_text);
-            ui.label("Height");
-            ui.text_edit_singleline(&mut self.height_text);
-            if ui.button("Resize").clicked() {
-                self.resize();
-            }
-            if ui.button("Rotate 90").clicked() {
-                self.rotate();
-            }
-            ui.label("Blur radius");
-            ui.text_edit_singleline(&mut self.radius_text);
-            if ui.button("Blur").clicked() {
-                self.blur();
-            }
-            ui.separator();
-            if ui.button("Undo").clicked() {
-                self.undo();
-            }
-            if ui.button("Redo").clicked() {
-                self.redo();
-            }
-            if !self.status.is_empty() {
-                ui.separator();
-                let color = ui.visuals().error_fg_color;
-                ui.colored_label(color, &self.status);
-            }
-        });
-    }
-
     fn show(&mut self, ui: &mut egui::Ui) {
+        theme(ui.ctx());
         self.receive_file_events();
         self.guard_close(ui.ctx());
         egui::Panel::top("menu").show(ui, |ui| menu::show(self, ui));
-        egui::Panel::left("controls")
+        if let Some(action) = self.pressed_action(ui.ctx()) {
+            self.perform(action);
+        }
+        let toolbar =
+            egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::symmetric(4, 4));
+        let canvas_frame =
+            egui::Frame::central_panel(ui.style()).fill(egui::Color32::from_gray(24));
+        egui::Panel::top("options").show(ui, |ui| options::show(self, ui));
+        egui::Panel::left("toolbar")
+            .resizable(false)
+            .exact_size(40.0)
+            .frame(toolbar)
+            .show(ui, |ui| toolbar::show(self, ui));
+        egui::Panel::right("properties")
             .resizable(true)
-            .default_size(220.0)
-            .show(ui, |ui| self.controls(ui));
-        egui::CentralPanel::default().show(ui, |ui| {
-            self.canvas
-                .show(ui, self.session.document(), self.session.revision());
-        });
+            .default_size(200.0)
+            .min_size(140.0)
+            .show(ui, |ui| panels::properties(ui, self));
+        egui::CentralPanel::default()
+            .frame(canvas_frame)
+            .show(ui, |ui| panels::center(ui, self));
         dialogs::show(self, ui.ctx());
         self.platform.set_unsaved(self.unsaved());
     }
+
+    fn pressed_action(&self, ctx: &egui::Context) -> Option<shortcuts::Action> {
+        if !matches!(self.modal, Modal::None) || ctx.any_popup_open() {
+            return None;
+        }
+        shortcuts::pressed(ctx)
+    }
+
+    fn perform(&mut self, action: shortcuts::Action) {
+        match action {
+            shortcuts::Action::NewDocument if self.file_menu_enabled() => self.new_document(),
+            shortcuts::Action::Open if self.file_menu_enabled() => self.open(),
+            shortcuts::Action::NewDocument | shortcuts::Action::Open => {}
+            shortcuts::Action::Undo => self.undo(),
+            shortcuts::Action::Redo => self.redo(),
+            shortcuts::Action::FitOnScreen => self.canvas.fit(),
+            shortcuts::Action::ActualSize => self.canvas.actual_size(self.session.document()),
+            shortcuts::Action::SelectTool(tool) => self.canvas.set_tool(tool),
+        }
+    }
+}
+
+fn theme(ctx: &egui::Context) {
+    ctx.set_visuals(egui::Visuals::dark());
+    ctx.global_style_mut(|style| {
+        style.visuals.panel_fill = egui::Color32::from_gray(32);
+        style.spacing.item_spacing = egui::vec2(6.0, 4.0);
+        style.spacing.button_padding = egui::vec2(6.0, 2.0);
+    });
 }
 
 impl eframe::App for LascauxApp {
@@ -553,16 +573,36 @@ mod tests {
         *height_text = height.to_string();
     }
 
+    fn set_resize_size(app: &mut LascauxApp, width: &str, height: &str) {
+        let Modal::Resize {
+            width_text,
+            height_text,
+        } = &mut app.modal
+        else {
+            panic!("expected the Resize dialog");
+        };
+        *width_text = width.to_string();
+        *height_text = height.to_string();
+    }
+
+    fn set_blur_radius(app: &mut LascauxApp, radius: &str) {
+        let Modal::Blur { radius_text } = &mut app.modal else {
+            panic!("expected the Blur dialog");
+        };
+        *radius_text = radius.to_string();
+    }
+
     struct Frame {
         uploads: Vec<egui::ColorImage>,
         commands: Vec<egui::ViewportCommand>,
     }
 
-    fn frame_with(app: &mut LascauxApp, mut input: egui::RawInput) -> Frame {
-        input.screen_rect = Some(egui::Rect::from_min_size(
-            egui::Pos2::ZERO,
-            egui::vec2(960.0, 640.0),
-        ));
+    fn frame_with(app: &mut LascauxApp, input: egui::RawInput) -> Frame {
+        frame_at(app, input, egui::vec2(960.0, 640.0))
+    }
+
+    fn frame_at(app: &mut LascauxApp, mut input: egui::RawInput, size: egui::Vec2) -> Frame {
+        input.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size));
         let ctx = app.ctx.clone();
         let mut output = ctx.run_ui(input, |ui| app.show(ui));
         let document_texture = app.canvas.document_texture();
@@ -662,6 +702,19 @@ mod tests {
         }
     }
 
+    fn press(app: &mut LascauxApp, key: egui::Key, modifiers: egui::Modifiers) {
+        send(
+            app,
+            vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }],
+        );
+    }
+
     fn space(pressed: bool) -> egui::Event {
         egui::Event::Key {
             key: egui::Key::Space,
@@ -734,8 +787,9 @@ mod tests {
         frame_uploads(&mut app);
         assert!(platform.unsaved.get());
         app.undo();
-        app.radius_text = "1.5".to_string();
-        app.blur();
+        app.open_blur();
+        set_blur_radius(&mut app, "1.5");
+        app.confirm_blur();
         app.export();
         let (file_name, exported, reply) = platform.take_export();
         assert_eq!(file_name, "photo.png");
@@ -890,9 +944,9 @@ mod tests {
     #[test]
     fn new_document_checks_size_then_starts_blank_with_empty_history() {
         let (mut app, _platform) = app();
-        app.width_text = "6".to_string();
-        app.height_text = "3".to_string();
-        app.resize();
+        app.open_resize();
+        set_resize_size(&mut app, "6", "3");
+        app.confirm_resize();
         let edited = current(&app);
 
         app.new_document();
@@ -914,12 +968,14 @@ mod tests {
         app.confirm_discard();
         assert_eq!(current(&app), snapshot(&Document::new(5, 2).unwrap()));
         assert_eq!(app.file_name, "untitled.png");
-        assert_eq!(
-            (app.width_text.as_str(), app.height_text.as_str()),
-            ("5", "2")
-        );
         assert!(app.status.is_empty());
         assert!(!app.unsaved());
+        app.open_resize();
+        assert!(matches!(
+            &app.modal,
+            Modal::Resize { width_text, height_text } if width_text == "5" && height_text == "2"
+        ));
+        app.cancel_resize_or_blur();
 
         app.undo();
         assert_eq!(app.status, EngineError::EmptyHistory.to_string());
@@ -1021,9 +1077,9 @@ mod tests {
         let opaque = bytes.chunks(4).filter(|pixel| pixel[3] != 0).count();
         assert!(opaque >= 2, "startup canvas needs opaque pixels");
 
-        app.width_text = "6".to_string();
-        app.height_text = "3".to_string();
-        app.resize();
+        app.open_resize();
+        set_resize_size(&mut app, "6", "3");
+        app.confirm_resize();
         assert_eq!(canvas_size(&app), (6, 3));
 
         app.undo();
@@ -1036,17 +1092,19 @@ mod tests {
         app.undo();
         assert_eq!(canvas_size(&app), (4, 4));
 
-        app.width_text = "8".to_string();
-        app.height_text = "2".to_string();
-        app.resize();
+        app.open_resize();
+        set_resize_size(&mut app, "8", "2");
+        app.confirm_resize();
         assert_eq!(canvas_size(&app), (8, 2));
 
-        app.width_text = "0".to_string();
-        app.resize();
+        app.open_resize();
+        set_resize_size(&mut app, "0", "2");
+        app.confirm_resize();
         assert_eq!(canvas_size(&app), (8, 2));
+        assert!(matches!(app.modal, Modal::Resize { .. }));
 
-        app.width_text = "many".to_string();
-        app.resize();
+        set_resize_size(&mut app, "many", "2");
+        app.confirm_resize();
         assert_eq!(canvas_size(&app), (8, 2));
     }
 
@@ -1229,5 +1287,190 @@ mod tests {
         app.canvas.fit();
         frame_uploads(&mut app);
         assert_eq!(placement(&app).0, fitted);
+    }
+
+    #[test]
+    fn shortcuts_run_the_menu_commands() {
+        let (mut app, platform) = placed_app();
+        let document = egui::vec2(300.0, 200.0);
+        let (fitted, screen) = placement(&app);
+        assert_eq!(fitted, Viewport::Fit.view(document, screen));
+
+        pinch(&mut app, screen.rect.center(), 0.5);
+        assert_ne!(placement(&app).0.zoom(), fitted.zoom());
+        press(&mut app, egui::Key::Num0, egui::Modifiers::COMMAND);
+        let (view, screen) = placement(&app);
+        assert_eq!(view, Viewport::Fit.view(document, screen));
+
+        press(&mut app, egui::Key::Num1, egui::Modifiers::COMMAND);
+        assert_eq!(placement(&app).0.zoom(), 1.0);
+
+        let before = current(&app);
+        app.rotate();
+        let rotated = current(&app);
+        press(&mut app, egui::Key::Z, egui::Modifiers::COMMAND);
+        assert_eq!(current(&app), before);
+        press(
+            &mut app,
+            egui::Key::Z,
+            egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+        );
+        assert_eq!(current(&app), rotated);
+
+        assert_eq!(app.canvas.tool(), Tool::Hand);
+        press(&mut app, egui::Key::Z, egui::Modifiers::NONE);
+        assert_eq!(app.canvas.tool(), Tool::Zoom);
+        press(&mut app, egui::Key::H, egui::Modifiers::NONE);
+        assert_eq!(app.canvas.tool(), Tool::Hand);
+
+        press(&mut app, egui::Key::N, egui::Modifiers::COMMAND);
+        assert!(matches!(app.modal, Modal::NewDocument { .. }));
+        app.close_modal();
+
+        press(&mut app, egui::Key::O, egui::Modifiers::COMMAND);
+        assert!(!app.file_menu_enabled());
+        drop(platform.take_open());
+    }
+
+    #[test]
+    fn shift_or_ctrl_h_does_not_select_hand() {
+        let (mut app, _platform) = app();
+        app.canvas.set_tool(Tool::Zoom);
+        press(&mut app, egui::Key::H, egui::Modifiers::SHIFT);
+        assert_eq!(app.canvas.tool(), Tool::Zoom);
+        press(&mut app, egui::Key::H, egui::Modifiers::CTRL);
+        assert_eq!(app.canvas.tool(), Tool::Zoom);
+    }
+
+    #[test]
+    fn shortcuts_do_nothing_while_a_text_field_is_focused() {
+        let (mut app, _platform) = app();
+        app.canvas.set_tool(Tool::Zoom);
+        app.rotate();
+        let revision = app.session.revision();
+        let edited = current(&app);
+
+        app.open_resize();
+        frame_uploads(&mut app);
+        app.ctx
+            .memory_mut(|memory| memory.request_focus(egui::Id::unique("resize-width")));
+        assert!(app.ctx.text_edit_focused());
+
+        press(&mut app, egui::Key::H, egui::Modifiers::NONE);
+        assert_eq!(app.canvas.tool(), Tool::Zoom);
+        press(&mut app, egui::Key::Z, egui::Modifiers::COMMAND);
+        assert_eq!(app.session.revision(), revision);
+        assert_eq!(current(&app), edited);
+    }
+
+    #[test]
+    fn new_and_open_shortcuts_wait_until_the_file_task_finishes() {
+        let (mut app, platform) = app();
+        app.open();
+        assert_eq!(platform.requests.borrow().len(), 1);
+
+        press(&mut app, egui::Key::N, egui::Modifiers::COMMAND);
+        assert!(matches!(app.modal, Modal::None));
+        press(&mut app, egui::Key::O, egui::Modifiers::COMMAND);
+        assert_eq!(platform.requests.borrow().len(), 1);
+        assert!(!app.file_menu_enabled());
+    }
+
+    #[test]
+    fn cancel_resize_and_blur_keeps_the_document_and_confirm_applies_it() {
+        let (mut app, _platform) = app();
+        app.rotate();
+        let revision = app.session.revision();
+        let pixels = current(&app);
+        assert!(app.unsaved());
+
+        app.open_resize();
+        set_resize_size(&mut app, "9", "9");
+        app.cancel_resize_or_blur();
+        assert!(matches!(app.modal, Modal::None));
+        assert!(app.status.is_empty());
+        assert_eq!(app.session.revision(), revision);
+        assert_eq!(current(&app), pixels);
+        assert!(app.unsaved());
+
+        app.open_blur();
+        set_blur_radius(&mut app, "4");
+        app.cancel_resize_or_blur();
+        assert!(matches!(app.modal, Modal::None));
+        assert!(app.status.is_empty());
+        assert_eq!(app.session.revision(), revision);
+        assert_eq!(current(&app), pixels);
+        assert!(app.unsaved());
+
+        app.open_resize();
+        set_resize_size(&mut app, "6", "3");
+        app.confirm_resize();
+        assert!(matches!(app.modal, Modal::None));
+        assert_eq!(canvas_size(&app), (6, 3));
+        assert_ne!(app.session.revision(), revision);
+
+        let resized = app.session.revision();
+        app.open_blur();
+        set_blur_radius(&mut app, "1");
+        app.confirm_blur();
+        assert!(matches!(app.modal, Modal::None));
+        assert!(app.status.is_empty());
+        assert_ne!(app.session.revision(), resized);
+        assert_ne!(current(&app), pixels);
+    }
+
+    #[test]
+    fn dialogs_and_tool_changes_do_not_upload_or_edit() {
+        let (mut app, _platform) = placed_app();
+        let revision = app.session.revision();
+        let pixels = current(&app);
+        let unsaved = app.unsaved();
+
+        app.open_resize();
+        let mut uploads = frame_uploads(&mut app);
+        app.cancel_resize_or_blur();
+        uploads.extend(frame_uploads(&mut app));
+
+        app.open_blur();
+        uploads.extend(frame_uploads(&mut app));
+        app.cancel_resize_or_blur();
+        uploads.extend(frame_uploads(&mut app));
+
+        app.canvas.set_tool(Tool::Zoom);
+        uploads.extend(frame_uploads(&mut app));
+
+        assert_eq!(uploads, []);
+        assert_eq!(app.session.revision(), revision);
+        assert_eq!(current(&app), pixels);
+        assert_eq!(app.unsaved(), unsaved);
+    }
+
+    #[test]
+    fn fit_follows_a_smaller_screen_until_the_zoom_is_fixed() {
+        let (mut app, _platform) = placed_app();
+        let document = egui::vec2(300.0, 200.0);
+        let smaller = egui::vec2(800.0, 500.0);
+        frame_at(&mut app, egui::RawInput::default(), smaller);
+        let (view, screen) = placement(&app);
+        assert_eq!(view, Viewport::Fit.view(document, screen));
+
+        let pointer = screen.rect.center();
+        frame_at(
+            &mut app,
+            egui::RawInput {
+                events: vec![egui::Event::PointerMoved(pointer), egui::Event::Zoom(1.5)],
+                ..Default::default()
+            },
+            smaller,
+        );
+        let fixed = placement(&app).0.zoom();
+        assert_ne!(fixed, view.zoom());
+
+        frame_at(
+            &mut app,
+            egui::RawInput::default(),
+            egui::vec2(700.0, 420.0),
+        );
+        assert_eq!(placement(&app).0.zoom(), fixed);
     }
 }

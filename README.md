@@ -8,9 +8,15 @@ Lascaux is a raster image editor. The editing engine is a library. The desktop, 
 
 `lascaux` opens a window on the current document. The window sends resize, rotate, blur, undo, and redo to the session. From `apps/lascaux`, `trunk serve` opens that same window in a browser.
 
-The File menu has New, Open, and Export. New asks for a width and a height and starts a blank document. Open reads a PNG file. Export saves the current document as a PNG file. New and Open clear undo and redo. The side panel shows the file name. A `*` after the name means the document has edits that were not exported. New and Open ask before they discard those edits. Closing the desktop window asks too. Closing the browser tab shows the browser's leave-page warning.
+The menu bar has File, Edit, Image, and View. File has New, Open, and Export. New asks for a width and a height and starts a blank document. Open reads a PNG file. Export saves the current document as a PNG file. New and Open clear undo and redo. Edit has Undo and Redo. Image has Resize, Rotate 90, and Blur. Resize and Blur ask for the new size or the radius before they run. Rotate 90 runs immediately. View has Fit on Screen and Actual Size. Actual Size shows one document pixel per screen pixel.
 
-The canvas fits the whole document in the window. The mouse wheel and a pinch zoom around the pointer. The Hand tool and Space+drag pan the document. The Zoom tool zooms in one step at the click, and Alt+click zooms out one step. Zoom runs from 1% to 12800%. The View menu has Fit on Screen and Actual Size. Actual Size shows one document pixel per screen pixel. The line under the canvas shows the zoom and the document size. A checkerboard shows through transparent pixels. Exports never include it. New and Open fit the new document. Zoom and pan never change the document, its history, or its unsaved state.
+The options bar names the active tool. With the Zoom tool it also has Fit on Screen and Actual Size. The toolbar selects Hand or Zoom. The properties column shows the file name, the width and height, and `8-bit RGBA`. A `*` after the name means the document has edits that were not exported. The status line shows the zoom, the document size, and `8-bit RGBA`. A dialog error shows on the left of that line.
+
+New and Open ask before they discard unsaved edits. Closing the desktop window asks too. Closing the browser tab shows the browser's leave-page warning.
+
+The canvas fits the whole document in the window. The mouse wheel and a pinch zoom around the pointer. The Hand tool and Space+drag pan the document. The Zoom tool zooms in one step at the click, and Alt+click zooms out one step. Zoom runs from 1% to 12800%. A checkerboard shows through transparent pixels. Exports never include it. New and Open fit the new document. Zoom and pan never change the document, its history, or its unsaved state.
+
+H selects Hand. Z selects Zoom. With Ctrl or Cmd, N opens New, O opens a file, Z undoes, Shift+Z redoes, 0 fits the document, and 1 shows actual size. While a text field is focused, these shortcuts leave the document and the tool unchanged. In the browser, Ctrl or Cmd with N, Z, 0, and 1 stays with the editor.
 
 `lascaux-ui` defines the `Platform` trait for file access. The window asks the platform for PNG bytes to open and hands it PNG bytes to save. The desktop shell implements `Platform` with native file dialogs and the filesystem. The browser shell implements it with a file input and a download. Each request gets one `Reply`. A reply dropped without an answer counts as a cancel.
 
