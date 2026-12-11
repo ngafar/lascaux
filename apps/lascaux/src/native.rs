@@ -1,6 +1,5 @@
 //! Desktop file access through native dialogs and the filesystem.
 
-use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -164,68 +163,32 @@ fn ensure_lascaux(path: &Path) -> PathBuf {
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = sibling(path, ".tmp");
-    let aside = sibling(path, ".aside");
-    if !path.exists() && aside.exists() {
-        std::fs::rename(&aside, path)?;
-    }
-    {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-    }
-    if let Err(error) = replace_file(&tmp, path, &aside) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(error);
-    }
-    if let Some(parent) = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        && let Ok(dir) = std::fs::File::open(parent)
-    {
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let mut temp = tempfile::Builder::new()
+        .prefix(".lascaux-")
+        .suffix(".tmp")
+        .tempfile_in(parent)?;
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    temp.persist(path).map_err(|error| error.error)?;
+    if let Ok(dir) = std::fs::File::open(parent) {
         let _ = dir.sync_all();
     }
     Ok(())
 }
 
-fn replace_file(tmp: &Path, path: &Path, aside: &Path) -> std::io::Result<()> {
-    #[cfg(windows)]
-    {
-        if path.exists() {
-            std::fs::rename(path, aside)?;
-        }
-        if let Err(error) = std::fs::rename(tmp, path) {
-            if aside.exists() {
-                let _ = std::fs::rename(aside, path);
-            }
-            return Err(error);
-        }
-        let _ = std::fs::remove_file(aside);
-        Ok(())
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = aside;
-        std::fs::rename(tmp, path)
-    }
-}
-
-fn sibling(path: &Path, suffix: &str) -> PathBuf {
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(suffix);
-    path.with_file_name(name)
-}
-
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::thread;
+
     use super::atomic_write;
 
-    #[test]
-    fn atomic_write_replaces_the_file_and_removes_the_temporary() {
+    fn scratch() -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "lascaux-atomic-{}-{}",
             std::process::id(),
@@ -234,17 +197,83 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("painting.lascaux");
-        std::fs::write(&path, b"old").unwrap();
-        atomic_write(&path, b"new bytes").unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), b"new bytes");
-        assert!(!sibling_exists(&path, ".tmp"));
-        assert!(!sibling_exists(&path, ".aside"));
-        let _ = std::fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
     }
 
-    fn sibling_exists(path: &std::path::Path, suffix: &str) -> bool {
-        super::sibling(path, suffix).exists()
+    fn names(dir: &std::path::Path) -> Vec<String> {
+        let mut names = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn atomic_write_replaces_the_file_and_leaves_other_names_alone() {
+        let dir = scratch();
+        let path = dir.join("painting.lascaux");
+        fs::write(&path, b"old").unwrap();
+        fs::write(dir.join("painting.lascaux.tmp"), b"keep").unwrap();
+        fs::write(dir.join("painting.lascaux.aside"), b"keep-aside").unwrap();
+        atomic_write(&path, b"new bytes").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new bytes");
+        assert_eq!(fs::read(dir.join("painting.lascaux.tmp")).unwrap(), b"keep");
+        assert_eq!(
+            fs::read(dir.join("painting.lascaux.aside")).unwrap(),
+            b"keep-aside"
+        );
+        assert_eq!(
+            names(&dir),
+            vec![
+                "painting.lascaux".to_string(),
+                "painting.lascaux.aside".to_string(),
+                "painting.lascaux.tmp".to_string(),
+            ]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn simultaneous_saves_do_not_share_a_temporary_file() {
+        let dir = scratch();
+        let first = dir.join("one.lascaux");
+        let second = dir.join("two.lascaux");
+        fs::write(&first, b"one-old").unwrap();
+        fs::write(&second, b"two-old").unwrap();
+        thread::scope(|scope| {
+            scope.spawn(|| atomic_write(&first, b"one-new").unwrap());
+            scope.spawn(|| atomic_write(&second, b"two-new").unwrap());
+        });
+        assert_eq!(fs::read(&first).unwrap(), b"one-new");
+        assert_eq!(fs::read(&second).unwrap(), b"two-new");
+        assert_eq!(
+            names(&dir),
+            vec!["one.lascaux".to_string(), "two.lascaux".to_string()]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_replacement_keeps_the_previous_file_and_removes_the_temporary() {
+        let dir = scratch();
+        let dest = dir.join("not-a-file");
+        fs::create_dir(&dest).unwrap();
+        fs::write(dest.join("inside"), b"stay").unwrap();
+        assert!(atomic_write(&dest, b"new").is_err());
+        assert!(dest.is_dir());
+        assert_eq!(fs::read(dest.join("inside")).unwrap(), b"stay");
+        assert_eq!(names(&dir), vec!["not-a-file".to_string()]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_missing_directory_creates_nothing() {
+        let dir = scratch();
+        let missing = dir.join("missing").join("painting.lascaux");
+        assert!(atomic_write(&missing, b"new").is_err());
+        assert!(names(&dir).is_empty());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

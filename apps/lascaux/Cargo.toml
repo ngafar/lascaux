@@ -11,6 +11,7 @@ lascaux-ui = { path = "../../crates/lascaux-ui" }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 pollster = "1"
 rfd = "0.18"
+tempfile = "3.23"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 js-sys = "0.3.107"

@@ -11,13 +11,27 @@ use crate::png::{decode_rgba_png, encode_rgba_png};
 
 const FORMAT_VERSION: u32 = 1;
 const PIXEL_FORMAT: &str = "rgba8";
-const MAX_LAYERS: usize = 128;
-const MAX_NAME_CHARS: usize = 1024;
-const MAX_ARCHIVE_BYTES: usize = 512 * 1024 * 1024;
-const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
-const MAX_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
-const MAX_UNCOMPRESSED_BYTES: u64 = 1024 * 1024 * 1024;
-const MAX_TOTAL_PIXELS: u128 = 256_000_000;
+
+#[derive(Clone, Copy)]
+struct Limits {
+    max_layers: usize,
+    max_name_chars: usize,
+    max_archive_bytes: usize,
+    max_manifest_bytes: u64,
+    max_entry_bytes: u64,
+    max_uncompressed_bytes: u64,
+    max_total_pixels: u128,
+}
+
+const LIMITS: Limits = Limits {
+    max_layers: 128,
+    max_name_chars: 1024,
+    max_archive_bytes: 512 * 1024 * 1024,
+    max_manifest_bytes: 1024 * 1024,
+    max_entry_bytes: 512 * 1024 * 1024,
+    max_uncompressed_bytes: 1024 * 1024 * 1024,
+    max_total_pixels: 256_000_000,
+};
 
 /// Variants are matched by kind. Archive text is not part of the kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
@@ -59,16 +73,31 @@ struct ManifestLayer {
 /// color under a transparent pixel. The archive does not include undo history
 /// or the viewport.
 pub fn project_bytes(document: &Document) -> Result<Vec<u8>, ProjectError> {
+    encode(document, &LIMITS)
+}
+
+fn encode(document: &Document, limits: &Limits) -> Result<Vec<u8>, ProjectError> {
     let width = document.width();
     let height = document.height();
     let stored: Vec<_> = document.stored_layers().collect();
-    if stored.is_empty() || stored.len() > MAX_LAYERS {
+    if stored.is_empty() {
         return Err(ProjectError::InvalidLayer);
+    }
+    if stored.len() > limits.max_layers {
+        return Err(ProjectError::TooLarge);
+    }
+    let layer_count = u128::try_from(stored.len()).map_err(|_| ProjectError::TooLarge)?;
+    let total_pixels = u128::from(width)
+        .checked_mul(u128::from(height))
+        .and_then(|area| area.checked_mul(layer_count))
+        .ok_or(ProjectError::TooLarge)?;
+    if total_pixels > limits.max_total_pixels {
+        return Err(ProjectError::TooLarge);
     }
     let mut layers = Vec::with_capacity(stored.len());
     let mut pngs = Vec::with_capacity(stored.len());
     for layer in &stored {
-        if layer.name.is_empty() || layer.name.chars().count() > MAX_NAME_CHARS {
+        if layer.name.is_empty() || layer.name.chars().count() > limits.max_name_chars {
             return Err(ProjectError::InvalidLayer);
         }
         let file = layer_file(layer.id.raw());
@@ -92,8 +121,13 @@ pub fn project_bytes(document: &Document) -> Result<Vec<u8>, ProjectError> {
         layers,
     };
     let manifest_bytes = serde_json::to_vec(&manifest).map_err(|_| ProjectError::Malformed)?;
-    if manifest_bytes.len() as u64 > MAX_MANIFEST_BYTES {
+    if manifest_bytes.len() as u64 > limits.max_manifest_bytes {
         return Err(ProjectError::TooLarge);
+    }
+    let mut uncompressed = 0u64;
+    accept_entry(&mut uncompressed, manifest_bytes.len() as u64, limits)?;
+    for (_, png) in &pngs {
+        accept_entry(&mut uncompressed, png.len() as u64, limits)?;
     }
 
     let mut cursor = Cursor::new(Vec::new());
@@ -109,18 +143,37 @@ pub fn project_bytes(document: &Document) -> Result<Vec<u8>, ProjectError> {
         zip.write_all(&png).map_err(|_| ProjectError::Malformed)?;
     }
     zip.finish().map_err(|_| ProjectError::Malformed)?;
-    Ok(cursor.into_inner())
+    let bytes = cursor.into_inner();
+    if bytes.len() > limits.max_archive_bytes {
+        return Err(ProjectError::TooLarge);
+    }
+    Ok(bytes)
+}
+
+fn accept_entry(total: &mut u64, len: u64, limits: &Limits) -> Result<(), ProjectError> {
+    if len > limits.max_entry_bytes {
+        return Err(ProjectError::TooLarge);
+    }
+    *total = total.checked_add(len).ok_or(ProjectError::TooLarge)?;
+    if *total > limits.max_uncompressed_bytes {
+        return Err(ProjectError::TooLarge);
+    }
+    Ok(())
 }
 
 pub fn document_from_project(bytes: &[u8]) -> Result<Document, ProjectError> {
-    if bytes.len() > MAX_ARCHIVE_BYTES {
+    decode(bytes, &LIMITS)
+}
+
+fn decode(bytes: &[u8], limits: &Limits) -> Result<Document, ProjectError> {
+    if bytes.len() > limits.max_archive_bytes {
         return Err(ProjectError::TooLarge);
     }
     let mut archive = ZipArchive::new(Cursor::new(bytes)).map_err(|_| ProjectError::Malformed)?;
     if archive.is_empty() {
         return Err(ProjectError::Malformed);
     }
-    if archive.len() > MAX_LAYERS + 1 {
+    if archive.len() > limits.max_layers + 1 {
         return Err(ProjectError::TooLarge);
     }
 
@@ -140,7 +193,7 @@ pub fn document_from_project(bytes: &[u8]) -> Result<Document, ProjectError> {
         }
         let size = file.size();
         declared = declared.checked_add(size).ok_or(ProjectError::TooLarge)?;
-        if size > MAX_ENTRY_BYTES || declared > MAX_UNCOMPRESSED_BYTES {
+        if size > limits.max_entry_bytes || declared > limits.max_uncompressed_bytes {
             return Err(ProjectError::TooLarge);
         }
         entries.push((index, name, size));
@@ -151,10 +204,10 @@ pub fn document_from_project(bytes: &[u8]) -> Result<Document, ProjectError> {
         .find(|(_, name, _)| name == "manifest.json")
         .map(|(index, _, size)| (*index, *size))
         .ok_or(ProjectError::Malformed)?;
-    if manifest_index.1 > MAX_MANIFEST_BYTES {
+    if manifest_index.1 > limits.max_manifest_bytes {
         return Err(ProjectError::TooLarge);
     }
-    let manifest_bytes = read_entry(&mut archive, manifest_index.0, manifest_index.1)?;
+    let manifest_bytes = read_entry(&mut archive, manifest_index.0, manifest_index.1, limits)?;
     let manifest: Manifest =
         serde_json::from_slice(&manifest_bytes).map_err(|_| ProjectError::Malformed)?;
     if manifest.format_version != FORMAT_VERSION {
@@ -166,7 +219,7 @@ pub fn document_from_project(bytes: &[u8]) -> Result<Document, ProjectError> {
     if manifest.layers.is_empty() {
         return Err(ProjectError::InvalidLayer);
     }
-    if manifest.layers.len() > MAX_LAYERS {
+    if manifest.layers.len() > limits.max_layers {
         return Err(ProjectError::TooLarge);
     }
     let canvas_len = canvas(manifest.width, manifest.height)
@@ -175,7 +228,7 @@ pub fn document_from_project(bytes: &[u8]) -> Result<Document, ProjectError> {
     let total_pixels = u128::from(manifest.width)
         * u128::from(manifest.height)
         * u128::try_from(manifest.layers.len()).map_err(|_| ProjectError::TooLarge)?;
-    if total_pixels > MAX_TOTAL_PIXELS {
+    if total_pixels > limits.max_total_pixels {
         return Err(ProjectError::TooLarge);
     }
 
@@ -189,7 +242,7 @@ pub fn document_from_project(bytes: &[u8]) -> Result<Document, ProjectError> {
         if layer.id >= manifest.next_layer_id {
             return Err(ProjectError::InvalidLayer);
         }
-        if layer.name.is_empty() || layer.name.chars().count() > MAX_NAME_CHARS {
+        if layer.name.is_empty() || layer.name.chars().count() > limits.max_name_chars {
             return Err(ProjectError::InvalidLayer);
         }
         if !layer.opacity.is_finite() || !(0.0..=1.0).contains(&layer.opacity) {
@@ -224,7 +277,7 @@ pub fn document_from_project(bytes: &[u8]) -> Result<Document, ProjectError> {
             .find(|(_, name, _)| name == &layer.file)
             .map(|(index, _, size)| (*index, *size))
             .ok_or(ProjectError::Malformed)?;
-        let png = read_entry(&mut archive, index, size)?;
+        let png = read_entry(&mut archive, index, size, limits)?;
         let (width, height, pixels) =
             decode_rgba_png(&png).map_err(|_| ProjectError::InvalidLayer)?;
         if width != manifest.width || height != manifest.height || pixels.len() != canvas_len {
@@ -271,11 +324,12 @@ fn read_entry<R: Read + std::io::Seek>(
     archive: &mut ZipArchive<R>,
     index: usize,
     declared: u64,
+    limits: &Limits,
 ) -> Result<Vec<u8>, ProjectError> {
     let mut file = archive
         .by_index(index)
         .map_err(|_| ProjectError::Malformed)?;
-    let cap = declared.min(MAX_ENTRY_BYTES);
+    let cap = declared.min(limits.max_entry_bytes);
     let mut limited = (&mut file).take(cap.saturating_add(1));
     let mut bytes = Vec::new();
     limited
@@ -306,5 +360,77 @@ fn stored_error(error: StoredDocumentError) -> ProjectError {
         | StoredDocumentError::IdNotBelowHighWater
         | StoredDocumentError::EmptyName
         | StoredDocumentError::PixelCount => ProjectError::InvalidLayer,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LIMITS, Limits, decode, encode};
+    use crate::document::Document;
+    use crate::project::ProjectError;
+
+    fn two_pixels() -> Document {
+        let mut document = Document::new(1, 1).unwrap();
+        document.add_layer();
+        document
+    }
+
+    #[test]
+    fn encoder_and_decoder_share_the_pixel_limit() {
+        let document = two_pixels();
+        let limits = Limits {
+            max_total_pixels: 1,
+            ..LIMITS
+        };
+        assert_eq!(encode(&document, &limits), Err(ProjectError::TooLarge));
+        let bytes = encode(&document, &LIMITS).unwrap();
+        assert!(matches!(
+            decode(&bytes, &limits),
+            Err(ProjectError::TooLarge)
+        ));
+        let opened = decode(&bytes, &LIMITS).unwrap();
+        assert_eq!(opened.layer_ids().count(), 2);
+    }
+
+    #[test]
+    fn encoder_and_decoder_share_the_archive_and_entry_limits() {
+        let document = Document::new(1, 1).unwrap();
+        let bytes = encode(&document, &LIMITS).unwrap();
+        for limits in [
+            Limits {
+                max_archive_bytes: 1,
+                ..LIMITS
+            },
+            Limits {
+                max_entry_bytes: 1,
+                ..LIMITS
+            },
+            Limits {
+                max_uncompressed_bytes: 1,
+                ..LIMITS
+            },
+            Limits {
+                max_manifest_bytes: 1,
+                ..LIMITS
+            },
+        ] {
+            assert_eq!(encode(&document, &limits), Err(ProjectError::TooLarge));
+            assert!(matches!(
+                decode(&bytes, &limits),
+                Err(ProjectError::TooLarge)
+            ));
+        }
+    }
+
+    #[test]
+    fn a_project_at_the_pixel_limit_round_trips() {
+        let document = two_pixels();
+        let limits = Limits {
+            max_total_pixels: 2,
+            ..LIMITS
+        };
+        let bytes = encode(&document, &limits).unwrap();
+        let opened = decode(&bytes, &limits).unwrap();
+        assert_eq!(opened.layer_ids().count(), 2);
     }
 }

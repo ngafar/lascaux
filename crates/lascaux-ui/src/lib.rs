@@ -21,7 +21,7 @@ use std::sync::mpsc;
 
 use lascaux_engine::{
     Command, Document, LayerId, Revision, Rgba, Session, document_from_png, document_from_project,
-    png_bytes, png_preserves_layers, project_bytes,
+    png_bytes, project_bytes,
 };
 
 use canvas::Canvas;
@@ -38,8 +38,8 @@ struct LascauxApp {
     export_name: String,
     /// File name of the open project, when the last confirmed project save or open set one.
     project_name: Option<String>,
-    /// Revision last opened or created, or last exported when that PNG restores the layers.
-    /// Any other revision is unsaved.
+    /// Revision last opened, created, or written by a confirmed project save.
+    /// Export does not change it. Any other revision is unsaved.
     saved: Revision,
     status: String,
     /// Layer the window is editing. Not stored in the document.
@@ -60,14 +60,8 @@ struct LascauxApp {
 /// The platform request whose [`Reply`] has not arrived. At most one at a time.
 enum FileTask {
     Opening,
-    Exporting {
-        revision: Revision,
-        /// Opening the exported PNG restores the layers that were current.
-        preserves_layers: bool,
-    },
-    Saving {
-        revision: Revision,
-    },
+    Exporting,
+    Saving { revision: Revision },
 }
 
 impl LascauxApp {
@@ -358,12 +352,7 @@ impl LascauxApp {
     fn export(&mut self) {
         match png_bytes(self.session.document()) {
             Ok(bytes) => {
-                let revision = self.session.revision();
-                let preserves_layers = png_preserves_layers(self.session.document());
-                self.file_task = Some(FileTask::Exporting {
-                    revision,
-                    preserves_layers,
-                });
+                self.file_task = Some(FileTask::Exporting);
                 self.platform
                     .export_png(self.export_name.clone(), bytes, self.reply());
             }
@@ -393,24 +382,15 @@ impl LascauxApp {
             (FileTask::Opening, FileEvent::Opened { file_name, bytes }) => {
                 self.open_bytes(file_name, &bytes);
             }
-            (
-                FileTask::Exporting {
-                    revision,
-                    preserves_layers,
-                },
-                FileEvent::Exported { file_name },
-            ) => {
-                if preserves_layers && self.session.revision() == revision {
-                    self.saved = revision;
-                }
+            (FileTask::Exporting, FileEvent::Exported { file_name }) => {
                 self.export_name = file_name.clone();
                 if self.project_name.is_none() {
                     self.file_name = file_name;
                 }
             }
             (FileTask::Saving { revision }, FileEvent::ProjectSaved { file_name }) => {
+                self.saved = revision;
                 if self.session.revision() == revision {
-                    self.saved = revision;
                     self.status.clear();
                 } else {
                     self.status = format!("saved {file_name}. Newer edits are still unsaved.");
@@ -1119,11 +1099,11 @@ mod tests {
             snapshot(expected.document())
         );
         assert_ne!(snapshot(expected.document()), snapshot(&photo()));
-        assert!(!app.unsaved());
+        assert!(app.unsaved());
         assert_eq!(app.file_name, "photo-blur.png");
         assert!(app.status.is_empty());
         frame_uploads(&mut app);
-        assert!(!platform.unsaved.get());
+        assert!(platform.unsaved.get());
     }
 
     #[test]
@@ -1313,12 +1293,14 @@ mod tests {
     }
 
     #[test]
-    fn export_of_unpreserved_layers_stays_unsaved_and_close_still_asks() {
+    fn export_never_marks_the_document_saved() {
         let (mut flat, platform) = app();
         flat.rotate();
         confirm_export(&mut flat, &platform, "flat.png");
-        assert!(!flat.unsaved());
+        assert!(flat.unsaved());
         assert_eq!(flat.file_name, "flat.png");
+        flat.undo();
+        assert!(!flat.unsaved());
 
         let (mut stacked, platform) = app();
         stacked.add_layer();
@@ -1459,6 +1441,41 @@ mod tests {
         assert!(!opened.is_visible(bottom).unwrap());
         app.undo();
         assert!(!app.unsaved());
+    }
+
+    #[test]
+    fn a_save_records_the_written_revision_when_later_edits_exist() {
+        let (mut app, platform) = app();
+        let id = app.active;
+        let original = app.session.document().pixel(id, 0, 0).unwrap();
+        app.rotate();
+        let rotated = app.session.document().pixel(id, 0, 0).unwrap();
+        assert_ne!(original, rotated);
+        app.save(false);
+        app.add_layer();
+        let (_, bytes, reply) = take_save(&platform);
+        reply.send(FileEvent::ProjectSaved {
+            file_name: "artwork.lascaux".into(),
+        });
+        app.receive_file_events();
+        assert!(app.unsaved());
+        assert!(app.status.contains("Newer edits are still unsaved."));
+        let written = lascaux_engine::document_from_project(&bytes).unwrap();
+        assert_eq!(written.layer_ids().count(), 1);
+        assert_eq!(written.pixel(id, 0, 0).unwrap(), rotated);
+
+        app.undo();
+        assert!(!app.unsaved());
+        assert_eq!(app.session.document().pixel(id, 0, 0).unwrap(), rotated);
+
+        app.undo();
+        assert!(app.unsaved());
+        assert_eq!(app.session.document().pixel(id, 0, 0).unwrap(), original);
+        app.redo();
+        assert!(!app.unsaved());
+        app.redo();
+        assert!(app.unsaved());
+        assert_eq!(app.session.document().layer_ids().count(), 2);
     }
 
     #[test]

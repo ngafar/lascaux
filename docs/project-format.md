@@ -56,7 +56,7 @@ Each layer file is an 8-bit RGBA PNG. Its width and height match the manifest. T
 
 ## Limits
 
-A file outside these limits is rejected. The document that is already open stays as it was.
+A file outside these limits is rejected. Saving uses the same limits and refuses to write a file this version cannot open. The document that is already open stays as it was.
 
 | Limit | Maximum |
 | --- | --- |
