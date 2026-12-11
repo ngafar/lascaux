@@ -32,6 +32,18 @@ pub enum PngError {
 /// before the document is built.
 /// Other bytes that are not a PNG return [`PngError::MalformedBytes`].
 pub fn document_from_png(bytes: &[u8]) -> Result<Document, PngError> {
+    let (width, height, pixels) = raster_from_png(bytes)?;
+    Document::from_rgba(width, height, pixels).map_err(size_error)
+}
+
+/// Decodes PNG bytes into 8-bit RGBA pixels.
+///
+/// RGB, grayscale, and palette images become 8-bit RGBA.
+/// A source without alpha uses alpha 255.
+/// A width or height of 0 returns [`PngError::ZeroSide`].
+/// More than 64_000_000 pixels returns [`PngError::TooManyPixels`].
+/// Other bytes that are not a PNG return [`PngError::MalformedBytes`].
+pub fn raster_from_png(bytes: &[u8]) -> Result<(u32, u32, Vec<Rgba>), PngError> {
     let (width, height) = declared_size(bytes)?;
     checked_len(width, height)?;
 
@@ -58,7 +70,7 @@ pub fn document_from_png(bytes: &[u8]) -> Result<Document, PngError> {
             a: chunk[3],
         })
         .collect();
-    Document::from_rgba(width, height, pixels).map_err(size_error)
+    Ok((width, height, pixels))
 }
 
 /// Whether opening a PNG of this document restores every layer.
@@ -187,6 +199,8 @@ fn size_error(error: DocumentError) -> PngError {
         | DocumentError::OutsideCanvas
         | DocumentError::LastLayer
         | DocumentError::EmptyName
-        | DocumentError::LayerIndex => PngError::MalformedBytes,
+        | DocumentError::LayerIndex
+        | DocumentError::InvalidRaster
+        | DocumentError::RasterOutsideCanvas => PngError::MalformedBytes,
     }
 }

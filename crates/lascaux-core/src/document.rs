@@ -29,6 +29,10 @@ pub enum DocumentError {
     EmptyName,
     #[error("layer index is outside the stack")]
     LayerIndex,
+    #[error("raster width, height, and pixel count do not match")]
+    InvalidRaster,
+    #[error("raster does not intersect the canvas")]
+    RasterOutsideCanvas,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -219,6 +223,83 @@ impl Document {
             },
         );
         Ok(copy_id)
+    }
+
+    /// Inserts one visible, fully opaque layer immediately above `above` and returns its id.
+    ///
+    /// `pixels` is row-major. Source pixel `(0, 0)` lands at document `(x, y)`.
+    /// A pixel that lands inside the canvas is copied unchanged, including color under alpha 0.
+    /// A pixel that lands outside is dropped. The canvas size stays the same.
+    /// An empty `name` returns [`DocumentError::EmptyName`].
+    /// A side of 0, or a pixel count other than `width * height`, returns [`DocumentError::InvalidRaster`].
+    /// More than 64_000_000 source pixels returns [`DocumentError::TooManyPixels`].
+    /// [`DocumentError::MissingLayer`] means `above` is not in this document.
+    /// [`DocumentError::RasterOutsideCanvas`] means the source misses the canvas.
+    /// Failure leaves the document as it was.
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_raster_layer(
+        &mut self,
+        above: LayerId,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        pixels: &[Rgba],
+        name: &str,
+    ) -> Result<LayerId, DocumentError> {
+        if name.is_empty() {
+            return Err(DocumentError::EmptyName);
+        }
+        if width == 0 || height == 0 {
+            return Err(DocumentError::InvalidRaster);
+        }
+        let area = u128::from(width) * u128::from(height);
+        if area > u128::from(MAX_PIXELS) {
+            return Err(DocumentError::TooManyPixels);
+        }
+        let Some(source_len) = usize::try_from(area).ok() else {
+            return Err(DocumentError::TooManyPixels);
+        };
+        if pixels.len() != source_len {
+            return Err(DocumentError::InvalidRaster);
+        }
+        let above_index = self.layer_index(above)?;
+        let origin_x = i64::from(x);
+        let origin_y = i64::from(y);
+        let end_x = origin_x + i64::from(width);
+        let end_y = origin_y + i64::from(height);
+        let canvas_w = i64::from(self.width.get());
+        let canvas_h = i64::from(self.height.get());
+        if end_x <= 0 || end_y <= 0 || origin_x >= canvas_w || origin_y >= canvas_h {
+            return Err(DocumentError::RasterOutsideCanvas);
+        }
+
+        let copy_x0 = origin_x.max(0);
+        let copy_y0 = origin_y.max(0);
+        let copy_x1 = end_x.min(canvas_w);
+        let copy_y1 = end_y.min(canvas_h);
+        let mut buffer = vec![Rgba::TRANSPARENT; self.layers[0].pixels.len()];
+        for dest_y in copy_y0..copy_y1 {
+            for dest_x in copy_x0..copy_x1 {
+                let source_x = (dest_x - origin_x) as u32;
+                let source_y = (dest_y - origin_y) as u32;
+                let source_index = pixel_offset(width, source_x, source_y);
+                let dest_index = pixel_offset(self.width.get(), dest_x as u32, dest_y as u32);
+                buffer[dest_index] = pixels[source_index];
+            }
+        }
+        let id = self.allocate_id();
+        self.layers.insert(
+            above_index + 1,
+            Layer {
+                id,
+                name: name.to_string(),
+                visible: true,
+                opacity: Opacity::OPAQUE,
+                pixels: Arc::new(buffer),
+            },
+        );
+        Ok(id)
     }
 
     /// Sets the layer name to `name` as given.

@@ -5,8 +5,8 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use lascaux_engine::{
-    Command, Document, EngineError, PngError, ProjectError, Session, command_from_json,
-    document_from_png, document_from_project, png_bytes, project_bytes,
+    Command, Document, EngineError, LayerId, PngError, ProjectError, Session, command_from_json,
+    document_from_png, document_from_project, png_bytes, project_bytes, raster_from_png,
 };
 use serde_json::{Map, Value, json};
 use thiserror::Error;
@@ -98,6 +98,21 @@ enum CliCommand {
         #[arg(long)]
         command: Vec<String>,
     },
+    ImportLayer {
+        input: PathBuf,
+        #[arg(long)]
+        image: PathBuf,
+        #[arg(long, allow_negative_numbers = true)]
+        x: i32,
+        #[arg(long, allow_negative_numbers = true)]
+        y: i32,
+        #[arg(long)]
+        above: Option<u64>,
+        #[arg(long, value_enum)]
+        format: Option<ImageFormat>,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
 }
 
 struct Workflow {
@@ -158,6 +173,78 @@ fn run() -> Result<(), CliError> {
         }
         CliCommand::Run { workflow } => run_workflow(&workflow),
         CliCommand::Layers { input, command } => list_layers(&input, command),
+        CliCommand::ImportLayer {
+            input,
+            image,
+            x,
+            y,
+            above,
+            format,
+            output,
+        } => import_layer(&input, &image, x, y, above, &output, format),
+    }
+}
+
+fn import_layer(
+    input: &Path,
+    image: &Path,
+    x: i32,
+    y: i32,
+    above: Option<u64>,
+    output: &Path,
+    format: Option<ImageFormat>,
+) -> Result<(), CliError> {
+    let format = output_format(output, format)?;
+    let bytes = fs::read(image).map_err(|source| CliError::Read {
+        path: image.to_path_buf(),
+        source,
+    })?;
+    let (width, height, pixels) = raster_from_png(&bytes)?;
+    let name = layer_name_from_image(image)?;
+    let document = open_document(input)?;
+    let above = match above {
+        Some(raw) => LayerId::from_raw(raw),
+        None => document.layer_ids().last().expect("a document has a layer"),
+    };
+    let pixels = pixels
+        .into_iter()
+        .map(|pixel| [pixel.r, pixel.g, pixel.b, pixel.a])
+        .collect();
+    let mut session = Session::new(document);
+    session.execute(Command::InsertRasterLayer {
+        above,
+        x,
+        y,
+        width,
+        height,
+        pixels,
+        name,
+    })?;
+    write_document(output, format, session.document())
+}
+
+fn layer_name_from_image(path: &Path) -> Result<String, CliError> {
+    let stem = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("");
+    let name = strip_png_suffix(stem);
+    if name.is_empty() {
+        return Err(CliError::Format(
+            "image file name has no layer name".to_string(),
+        ));
+    }
+    Ok(name.to_string())
+}
+
+fn strip_png_suffix(stem: &str) -> &str {
+    let Some(bare) = stem.len().checked_sub(4) else {
+        return stem;
+    };
+    if stem.as_bytes()[bare..].eq_ignore_ascii_case(b".png") {
+        &stem[..bare]
+    } else {
+        stem
     }
 }
 

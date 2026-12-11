@@ -45,6 +45,16 @@ impl Platform for NativePlatform {
         });
     }
 
+    fn import_png(&self, reply: Reply) {
+        thread::spawn(move || {
+            let event = match pollster::block_on(png_dialog().pick_file()) {
+                Some(file) => read(&file),
+                None => FileEvent::Cancelled,
+            };
+            reply.send(event);
+        });
+    }
+
     fn export_png(&self, file_name: String, bytes: Vec<u8>, reply: Reply) {
         thread::spawn(move || {
             let dialog = png_dialog().set_file_name(file_name);

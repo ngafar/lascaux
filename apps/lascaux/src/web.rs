@@ -134,32 +134,11 @@ impl WebPlatform {
 
 impl Platform for WebPlatform {
     fn open_file(&self, reply: Reply) {
-        let input = match file_input() {
-            Ok(input) => input,
-            Err(error) => {
-                reply.send(FileEvent::Failed(format!(
-                    "could not show a file picker: {}",
-                    describe(&error)
-                )));
-                return;
-            }
-        };
-        let picked = input.clone();
-        // The input fires `change` after a pick or `cancel` after a dismissal, never both.
-        let answer = Closure::once_into_js(move |event: web_sys::Event| {
-            picked.remove();
-            let file = picked
-                .files()
-                .and_then(|files| files.get(0))
-                .filter(|_| event.type_() == "change");
-            match file {
-                Some(file) => spawn_local(read(file, reply)),
-                None => reply.send(FileEvent::Cancelled),
-            }
-        });
-        input.set_onchange(Some(answer.unchecked_ref()));
-        input.set_oncancel(Some(answer.unchecked_ref()));
-        input.click();
+        pick_file(".png,.lascaux,image/png", reply);
+    }
+
+    fn import_png(&self, reply: Reply) {
+        pick_file(".png,image/png", reply);
     }
 
     fn export_png(&self, file_name: String, bytes: Vec<u8>, reply: Reply) {
@@ -380,11 +359,40 @@ fn document() -> Result<web_sys::Document, JsValue> {
         .ok_or_else(|| JsValue::from_str("no document"))
 }
 
-fn file_input() -> Result<web_sys::HtmlInputElement, JsValue> {
+fn pick_file(accept: &str, reply: Reply) {
+    let input = match file_input(accept) {
+        Ok(input) => input,
+        Err(error) => {
+            reply.send(FileEvent::Failed(format!(
+                "could not show a file picker: {}",
+                describe(&error)
+            )));
+            return;
+        }
+    };
+    let picked = input.clone();
+    // The input fires `change` after a pick or `cancel` after a dismissal, never both.
+    let answer = Closure::once_into_js(move |event: web_sys::Event| {
+        picked.remove();
+        let file = picked
+            .files()
+            .and_then(|files| files.get(0))
+            .filter(|_| event.type_() == "change");
+        match file {
+            Some(file) => spawn_local(read(file, reply)),
+            None => reply.send(FileEvent::Cancelled),
+        }
+    });
+    input.set_onchange(Some(answer.unchecked_ref()));
+    input.set_oncancel(Some(answer.unchecked_ref()));
+    input.click();
+}
+
+fn file_input(accept: &str) -> Result<web_sys::HtmlInputElement, JsValue> {
     let document = document()?;
     let input: web_sys::HtmlInputElement = document.create_element("input")?.unchecked_into();
     input.set_type("file");
-    input.set_accept(".png,.lascaux,image/png");
+    input.set_accept(accept);
     input.set_hidden(true);
     let body = document
         .body()

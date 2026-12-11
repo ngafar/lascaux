@@ -16,6 +16,10 @@ pub trait Platform {
     /// Asks the user for a PNG or `.lascaux` file and answers with [`FileEvent::Opened`].
     fn open_file(&self, reply: Reply);
 
+    /// Asks the user for a PNG and answers with [`FileEvent::Opened`].
+    /// This does not record a project path.
+    fn import_png(&self, reply: Reply);
+
     /// Saves `bytes` under a name the user picks, suggesting `file_name`, and
     /// answers with [`FileEvent::Exported`] when the bytes are stored.
     /// A download that only started answers with [`FileEvent::DownloadStarted`].

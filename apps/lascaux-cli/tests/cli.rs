@@ -4,6 +4,7 @@ use std::process::Command;
 
 use lascaux_engine::{
     Command as Edit, Document, Rgba, Session, document_from_png, document_from_project, png_bytes,
+    project_bytes,
 };
 
 fn sample_png() -> Vec<u8> {
@@ -889,4 +890,287 @@ fn malformed_project_leaves_the_output_unwritten() {
         String::from_utf8_lossy(&unknown.stderr).trim_end(),
         "notes.txt needs a .png or .lascaux extension"
     );
+}
+
+fn stamp() -> Rgba {
+    Rgba {
+        r: 9,
+        g: 8,
+        b: 7,
+        a: 0,
+    }
+}
+
+fn write_stack(dir: &Path) -> Document {
+    let mut document = Document::new(2, 1).unwrap();
+    let bottom = document.layer_ids().next().unwrap();
+    document
+        .set_pixel(
+            bottom,
+            0,
+            0,
+            Rgba {
+                r: 1,
+                g: 2,
+                b: 3,
+                a: 255,
+            },
+        )
+        .unwrap();
+    let top = document.add_layer();
+    document
+        .set_pixel(
+            top,
+            1,
+            0,
+            Rgba {
+                r: 4,
+                g: 5,
+                b: 6,
+                a: 255,
+            },
+        )
+        .unwrap();
+    fs::write(dir.join("in.lascaux"), project_bytes(&document).unwrap()).unwrap();
+    document
+}
+
+fn write_stamp(dir: &Path) {
+    // 1x1 RGBA pixel 9, 8, 7, 0. A flattened export drops color under alpha 0.
+    let png = [
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6,
+        0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 224, 228, 96, 103, 0,
+        0, 0, 79, 0, 25, 211, 140, 179, 204, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ];
+    fs::write(dir.join("stamp.png"), png).unwrap();
+}
+
+#[test]
+fn import_layer_round_trips_through_a_project_a_second_invocation_can_read() {
+    let scratch = Scratch::new("import-layer");
+    let source = write_stack(scratch.path());
+    write_stamp(scratch.path());
+    let bottom = source.layer_ids().next().unwrap();
+    let top = source.layer_ids().last().unwrap();
+    let imported = lascaux(
+        scratch.path(),
+        &[
+            "import-layer",
+            "in.lascaux",
+            "--image",
+            "stamp.png",
+            "--x",
+            "0",
+            "--y",
+            "0",
+            "-o",
+            "out.lascaux",
+        ],
+    );
+    assert_ok(&imported);
+    let opened = open_saved(&scratch.path().join("out.lascaux"));
+    let ids: Vec<_> = opened.layer_ids().collect();
+    assert_eq!(ids.len(), 3);
+    assert_eq!(ids[0], bottom);
+    assert_eq!(ids[1], top);
+    let added = ids[2];
+    assert_eq!(opened.layer_name(added).unwrap(), "stamp");
+    assert_eq!(opened.pixel(added, 0, 0).unwrap(), Some(stamp()));
+    assert_eq!(opened.pixel(added, 1, 0).unwrap(), Some(Rgba::TRANSPARENT));
+    assert_eq!(
+        opened.pixel(bottom, 0, 0).unwrap(),
+        source.pixel(bottom, 0, 0).unwrap()
+    );
+    assert_eq!(
+        opened.pixel(top, 1, 0).unwrap(),
+        source.pixel(top, 1, 0).unwrap()
+    );
+
+    let listed = lascaux(scratch.path(), &["layers", "out.lascaux"]);
+    assert_ok(&listed);
+    let json: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+    let layers = json["layers"].as_array().unwrap();
+    assert_eq!(layers.len(), 3);
+    assert_eq!(layers[2]["name"], "stamp");
+    assert_eq!(layers[2]["index"], 2);
+}
+
+#[test]
+fn import_layer_above_the_bottom_layer_sits_between_them() {
+    let scratch = Scratch::new("import-above");
+    let source = write_stack(scratch.path());
+    write_stamp(scratch.path());
+    let bottom = source.layer_ids().next().unwrap();
+    let top = source.layer_ids().last().unwrap();
+    let above = bottom.raw().to_string();
+    let imported = lascaux(
+        scratch.path(),
+        &[
+            "import-layer",
+            "in.lascaux",
+            "--image",
+            "stamp.png",
+            "--x",
+            "1",
+            "--y",
+            "0",
+            "--above",
+            &above,
+            "-o",
+            "out.lascaux",
+        ],
+    );
+    assert_ok(&imported);
+    let opened = open_saved(&scratch.path().join("out.lascaux"));
+    let ids: Vec<_> = opened.layer_ids().collect();
+    assert_eq!(ids[0], bottom);
+    assert_eq!(ids[2], top);
+    let added = ids[1];
+    assert_eq!(opened.pixel(added, 1, 0).unwrap(), Some(stamp()));
+    assert_eq!(opened.pixel(added, 0, 0).unwrap(), Some(Rgba::TRANSPARENT));
+    assert_eq!(
+        opened.pixel(bottom, 0, 0).unwrap(),
+        source.pixel(bottom, 0, 0).unwrap()
+    );
+}
+
+#[test]
+fn a_workflow_insert_raster_layer_writes_the_same_pixels() {
+    let scratch = Scratch::new("import-workflow");
+    let source = write_stack(scratch.path());
+    let bottom = source.layer_ids().next().unwrap();
+    let workflow = serde_json::json!({
+        "input": "in.lascaux",
+        "commands": [{
+            "type": "insert_raster_layer",
+            "above": bottom.raw(),
+            "x": 0,
+            "y": 0,
+            "width": 1,
+            "height": 1,
+            "pixels": [[9, 8, 7, 0]],
+            "name": "Dot"
+        }],
+        "output": "out.lascaux"
+    });
+    fs::write(
+        scratch.path().join("workflow.json"),
+        serde_json::to_string(&workflow).unwrap(),
+    )
+    .unwrap();
+    let ran = lascaux(scratch.path(), &["run", "workflow.json"]);
+    assert_ok(&ran);
+    let opened = open_saved(&scratch.path().join("out.lascaux"));
+    let added = opened.layer_ids().nth(1).unwrap();
+    assert_eq!(opened.layer_name(added).unwrap(), "Dot");
+    assert_eq!(opened.pixel(added, 0, 0).unwrap(), Some(stamp()));
+    assert_eq!(
+        opened.pixel(bottom, 0, 0).unwrap(),
+        source.pixel(bottom, 0, 0).unwrap()
+    );
+}
+
+#[test]
+fn import_layer_accepts_a_negative_origin() {
+    let scratch = Scratch::new("import-negative");
+    let source = write_stack(scratch.path());
+    let mut image = Document::new(2, 2).unwrap();
+    let id = image.layer_ids().next().unwrap();
+    image
+        .set_pixel(
+            id,
+            0,
+            0,
+            Rgba {
+                r: 1,
+                g: 0,
+                b: 0,
+                a: 255,
+            },
+        )
+        .unwrap();
+    let kept = Rgba {
+        r: 9,
+        g: 8,
+        b: 7,
+        a: 255,
+    };
+    image.set_pixel(id, 1, 1, kept).unwrap();
+    fs::write(scratch.path().join("wide.png"), png_bytes(&image).unwrap()).unwrap();
+    let imported = lascaux(
+        scratch.path(),
+        &[
+            "import-layer",
+            "in.lascaux",
+            "--image",
+            "wide.png",
+            "--x",
+            "-1",
+            "--y",
+            "-1",
+            "-o",
+            "out.lascaux",
+        ],
+    );
+    assert_ok(&imported);
+    let opened = open_saved(&scratch.path().join("out.lascaux"));
+    let added = opened.layer_ids().last().unwrap();
+    let bottom = source.layer_ids().next().unwrap();
+    assert_eq!(opened.pixel(added, 0, 0).unwrap(), Some(kept));
+    assert_eq!(opened.pixel(added, 1, 0).unwrap(), Some(Rgba::TRANSPARENT));
+    assert_eq!(
+        opened.pixel(bottom, 0, 0).unwrap(),
+        source.pixel(bottom, 0, 0).unwrap()
+    );
+}
+
+#[test]
+fn import_layer_failures_leave_the_output_absent() {
+    let scratch = Scratch::new("import-fail");
+    write_stack(scratch.path());
+    write_stamp(scratch.path());
+    let outside = lascaux(
+        scratch.path(),
+        &[
+            "import-layer",
+            "in.lascaux",
+            "--image",
+            "stamp.png",
+            "--x",
+            "10",
+            "--y",
+            "0",
+            "-o",
+            "out.lascaux",
+        ],
+    );
+    assert!(!outside.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&outside.stderr).trim_end(),
+        "raster does not intersect the canvas"
+    );
+    assert!(!scratch.path().join("out.lascaux").exists());
+
+    fs::write(scratch.path().join("bad.png"), b"not a png").unwrap();
+    let malformed = lascaux(
+        scratch.path(),
+        &[
+            "import-layer",
+            "in.lascaux",
+            "--image",
+            "bad.png",
+            "--x",
+            "0",
+            "--y",
+            "0",
+            "-o",
+            "bad-out.lascaux",
+        ],
+    );
+    assert!(!malformed.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&malformed.stderr).trim_end(),
+        "png bytes are malformed"
+    );
+    assert!(!scratch.path().join("bad-out.lascaux").exists());
 }
