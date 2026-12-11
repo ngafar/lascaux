@@ -45,6 +45,20 @@ pub enum SelectionError {
 }
 
 const MAX_POLYGON_POINTS: usize = 100_000;
+/// Tallest canvas a document can store, one pixel wide.
+const TALLEST_CANVAS: u64 = 64_000_000;
+/// Scanline tests, crossing sorts, and boundary walks for one clipped polygon.
+///
+/// A four-edge outline of the tallest canvas is the budget: one test per edge
+/// per row, two sort steps per edge per row, and a walk of each vertical edge.
+/// 100_000 edges over 4_096 rows exceed it before the mask is allocated.
+const MAX_POLYGON_WORK: u64 = {
+    let rows = TALLEST_CANVAS;
+    let edges = 4;
+    let sort_steps_per_edge = 2;
+    let vertical_edges = 2;
+    rows * edges + rows * edges * sort_steps_per_edge + rows * vertical_edges
+};
 
 impl CoverageMask {
     /// Builds a mask from row-major samples.
@@ -141,7 +155,10 @@ pub fn rectangle(
 /// A pixel is inside when its center `(px + 0.5, py + 0.5)` is inside, and a
 /// center that lands on an edge is inside. Fewer than 3 points returns
 /// [`SelectionError::Empty`]. A non-finite point returns [`SelectionError::Invalid`].
-/// More than 100_000 points returns [`SelectionError::Excessive`].
+/// More than 100_000 points, or more edge-row visits than a four-edge outline
+/// of the tallest canvas after clipping, returns [`SelectionError::Excessive`]
+/// before a mask is allocated. A finite coordinate whose clip math is not
+/// finite does too.
 pub fn polygon(
     width: u32,
     height: u32,
@@ -160,9 +177,18 @@ pub fn polygon(
         return Err(SelectionError::Invalid);
     }
     let len = canvas_len(width, height)?;
+    let clipped = clip_polygon(width, height, points)?;
+    if clipped.len() < 3 {
+        return Ok(CoverageMask {
+            width,
+            height,
+            samples: vec![0u8; len].into(),
+        });
+    }
+    polygon_work(width, height, &clipped)?;
     let mut samples = vec![0u8; len];
     if len > 0 {
-        fill_polygon(&mut samples, width, height, points);
+        fill_polygon(&mut samples, width, height, &clipped);
     }
     Ok(CoverageMask {
         width,
@@ -273,7 +299,161 @@ fn canvas_len(width: u32, height: u32) -> Result<usize, SelectionError> {
     width.checked_mul(height).ok_or(SelectionError::Excessive)
 }
 
-fn fill_polygon(samples: &mut [u8], width: u32, height: u32, points: &[[f32; 2]]) {
+fn clip_polygon(
+    width: u32,
+    height: u32,
+    points: &[[f32; 2]],
+) -> Result<Vec<[f64; 2]>, SelectionError> {
+    let mut output: Vec<[f64; 2]> = points
+        .iter()
+        .map(|point| [f64::from(point[0]), f64::from(point[1])])
+        .collect();
+    let right = f64::from(width);
+    let bottom = f64::from(height);
+    output = clip_plane(
+        &output,
+        |point| point[0] >= 0.0,
+        |start, end| intersect_vertical(start, end, 0.0),
+    )?;
+    output = clip_plane(
+        &output,
+        |point| point[0] <= right,
+        |start, end| intersect_vertical(start, end, right),
+    )?;
+    output = clip_plane(
+        &output,
+        |point| point[1] >= 0.0,
+        |start, end| intersect_horizontal(start, end, 0.0),
+    )?;
+    output = clip_plane(
+        &output,
+        |point| point[1] <= bottom,
+        |start, end| intersect_horizontal(start, end, bottom),
+    )?;
+    if output
+        .iter()
+        .any(|point| !point[0].is_finite() || !point[1].is_finite())
+    {
+        return Err(SelectionError::Excessive);
+    }
+    Ok(output)
+}
+
+fn clip_plane(
+    input: &[[f64; 2]],
+    inside: impl Fn([f64; 2]) -> bool,
+    cross: impl Fn([f64; 2], [f64; 2]) -> Result<[f64; 2], SelectionError>,
+) -> Result<Vec<[f64; 2]>, SelectionError> {
+    if input.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut output = Vec::new();
+    let mut previous = *input.last().expect("polygon has a point");
+    let mut previous_inside = inside(previous);
+    for &point in input {
+        let point_inside = inside(point);
+        if point_inside {
+            if !previous_inside {
+                output.push(cross(previous, point)?);
+            }
+            output.push(point);
+        } else if previous_inside {
+            output.push(cross(previous, point)?);
+        }
+        previous = point;
+        previous_inside = point_inside;
+    }
+    Ok(output)
+}
+
+fn intersect_vertical(start: [f64; 2], end: [f64; 2], x: f64) -> Result<[f64; 2], SelectionError> {
+    let dx = end[0] - start[0];
+    if dx == 0.0 || !dx.is_finite() {
+        return Err(SelectionError::Excessive);
+    }
+    let t = (x - start[0]) / dx;
+    let y = start[1] + t * (end[1] - start[1]);
+    if !t.is_finite() || !y.is_finite() {
+        return Err(SelectionError::Excessive);
+    }
+    Ok([x, y])
+}
+
+fn intersect_horizontal(
+    start: [f64; 2],
+    end: [f64; 2],
+    y: f64,
+) -> Result<[f64; 2], SelectionError> {
+    let dy = end[1] - start[1];
+    if dy == 0.0 || !dy.is_finite() {
+        return Err(SelectionError::Excessive);
+    }
+    let t = (y - start[1]) / dy;
+    let x = start[0] + t * (end[0] - start[0]);
+    if !t.is_finite() || !x.is_finite() {
+        return Err(SelectionError::Excessive);
+    }
+    Ok([x, y])
+}
+
+fn polygon_work(width: u32, height: u32, points: &[[f64; 2]]) -> Result<(), SelectionError> {
+    let edges = u64::try_from(points.len()).map_err(|_| SelectionError::Excessive)?;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut boundary = 0u64;
+    let mut previous = *points.last().expect("polygon has at least 3 points");
+    for point in points {
+        boundary = boundary
+            .checked_add(edge_visits(previous, *point, width, height))
+            .ok_or(SelectionError::Excessive)?;
+        min_y = min_y.min(point[1]);
+        max_y = max_y.max(point[1]);
+        previous = *point;
+    }
+    let rows = row_count(min_y, max_y, height);
+    let scan = rows.checked_mul(edges).ok_or(SelectionError::Excessive)?;
+    let sort = scan
+        .checked_mul(ceil_log2(edges))
+        .ok_or(SelectionError::Excessive)?;
+    let work = scan
+        .checked_add(sort)
+        .and_then(|total| total.checked_add(boundary))
+        .ok_or(SelectionError::Excessive)?;
+    if work > MAX_POLYGON_WORK {
+        return Err(SelectionError::Excessive);
+    }
+    Ok(())
+}
+
+fn edge_visits(start: [f64; 2], end: [f64; 2], width: u32, height: u32) -> u64 {
+    let min_y = start[1].min(end[1]);
+    let max_y = start[1].max(end[1]);
+    let rows = row_count(min_y, max_y, height);
+    if start[1] != end[1] {
+        return rows;
+    }
+    let mut columns = 0u64;
+    for y in rows_in(min_y, max_y, height) {
+        if f64::from(y) + 0.5 == start[1] {
+            columns = columns.saturating_add(u64::from(width));
+        }
+    }
+    rows.saturating_add(columns)
+}
+
+fn ceil_log2(value: u64) -> u64 {
+    if value <= 1 {
+        return 1;
+    }
+    u64::from(u64::BITS - (value - 1).leading_zeros())
+}
+
+fn row_count(min_y: f64, max_y: f64, height: u32) -> u64 {
+    let rows = rows_in(min_y, max_y, height);
+    u64::from(rows.end.saturating_sub(rows.start))
+}
+
+fn fill_polygon(samples: &mut [u8], width: u32, height: u32, points: &[[f64; 2]]) {
     let mut edges = Vec::with_capacity(points.len());
     let mut previous = *points.last().expect("polygon has at least 3 points");
     for point in points {
@@ -286,19 +466,19 @@ fn fill_polygon(samples: &mut [u8], width: u32, height: u32, points: &[[f32; 2]]
 
     let (min_y, max_y) = points
         .iter()
-        .fold((f32::INFINITY, f32::NEG_INFINITY), |span, point| {
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |span, point| {
             (span.0.min(point[1]), span.1.max(point[1]))
         });
     let mut crossings = Vec::new();
     for y in rows_in(min_y, max_y, height) {
-        let py = y as f32 + 0.5;
+        let py = f64::from(y) + 0.5;
         crossings.clear();
         for &(start, end) in &edges {
             if let Some(x) = crossing_x(start, end, py) {
                 crossings.push(x);
             }
         }
-        crossings.sort_unstable_by(f32::total_cmp);
+        crossings.sort_unstable_by(f64::total_cmp);
         let mut index = 0;
         while index + 1 < crossings.len() {
             let left = crossings[index];
@@ -318,21 +498,21 @@ fn mark_centers_on_segment(
     samples: &mut [u8],
     width: u32,
     height: u32,
-    start: [f32; 2],
-    end: [f32; 2],
+    start: [f64; 2],
+    end: [f64; 2],
 ) {
     let min_y = start[1].min(end[1]);
     let max_y = start[1].max(end[1]);
     if start[1] == end[1] {
         for y in rows_in(min_y, max_y, height) {
-            let cy = y as f32 + 0.5;
+            let cy = f64::from(y) + 0.5;
             if cy != start[1] {
                 continue;
             }
             let min_x = start[0].min(end[0]);
             let max_x = start[0].max(end[0]);
             for x in 0..width {
-                let center = [x as f32 + 0.5, cy];
+                let center = [f64::from(x) + 0.5, cy];
                 if center[0] >= min_x && center[0] <= max_x {
                     samples[(y * width + x) as usize] = 255;
                 }
@@ -341,7 +521,7 @@ fn mark_centers_on_segment(
         return;
     }
     for y in rows_in(min_y, max_y, height) {
-        let cy = y as f32 + 0.5;
+        let cy = f64::from(y) + 0.5;
         if cy < min_y || cy > max_y {
             continue;
         }
@@ -363,14 +543,14 @@ fn mark_centers_on_segment(
                 continue;
             }
             let x = x as u32;
-            if on_segment(start, end, [x as f32 + 0.5, cy]) {
+            if on_segment(start, end, [f64::from(x) + 0.5, cy]) {
                 samples[(y * width + x) as usize] = 255;
             }
         }
     }
 }
 
-fn on_segment(start: [f32; 2], end: [f32; 2], point: [f32; 2]) -> bool {
+fn on_segment(start: [f64; 2], end: [f64; 2], point: [f64; 2]) -> bool {
     let abx = end[0] - start[0];
     let aby = end[1] - start[1];
     let apx = point[0] - start[0];
@@ -386,7 +566,7 @@ fn on_segment(start: [f32; 2], end: [f32; 2], point: [f32; 2]) -> bool {
     dot <= length_sq
 }
 
-fn crossing_x(start: [f32; 2], end: [f32; 2], y: f32) -> Option<f32> {
+fn crossing_x(start: [f64; 2], end: [f64; 2], y: f64) -> Option<f64> {
     if (start[1] > y) == (end[1] > y) {
         return None;
     }
@@ -399,10 +579,11 @@ fn crossing_x(start: [f32; 2], end: [f32; 2], y: f32) -> Option<f32> {
     x.is_finite().then_some(x)
 }
 
-fn strict_span(left: f32, right: f32, width: u32) -> Option<(u32, u32)> {
+fn strict_span(left: f64, right: f64, width: u32) -> Option<(u32, u32)> {
     if width == 0 || left >= right {
         return None;
     }
+    let width_f = f64::from(width);
     let first = (left - 0.5).floor() + 1.0;
     let last_exclusive = (right - 0.5).ceil();
     if !first.is_finite() || !last_exclusive.is_finite() {
@@ -410,14 +591,14 @@ fn strict_span(left: f32, right: f32, width: u32) -> Option<(u32, u32)> {
     }
     let start = if first <= 0.0 {
         0
-    } else if first >= width as f32 {
+    } else if first >= width_f {
         return None;
     } else {
         first as u32
     };
     let end = if last_exclusive <= 0.0 {
         return None;
-    } else if last_exclusive >= width as f32 {
+    } else if last_exclusive >= width_f {
         width
     } else {
         last_exclusive as u32
@@ -425,10 +606,11 @@ fn strict_span(left: f32, right: f32, width: u32) -> Option<(u32, u32)> {
     (start < end).then_some((start, end))
 }
 
-fn rows_in(min_y: f32, max_y: f32, height: u32) -> std::ops::Range<u32> {
+fn rows_in(min_y: f64, max_y: f64, height: u32) -> std::ops::Range<u32> {
     if height == 0 || !(min_y.is_finite() && max_y.is_finite()) || min_y > max_y {
         return 0..0;
     }
+    let height_f = f64::from(height);
     let start = (min_y - 0.5).ceil();
     let end = (max_y - 0.5).floor() + 1.0;
     if !start.is_finite() || !end.is_finite() {
@@ -436,14 +618,14 @@ fn rows_in(min_y: f32, max_y: f32, height: u32) -> std::ops::Range<u32> {
     }
     let start = if start <= 0.0 {
         0
-    } else if start >= height as f32 {
+    } else if start >= height_f {
         return 0..0;
     } else {
         start as u32
     };
     let end = if end <= 0.0 {
         return 0..0;
-    } else if end >= height as f32 {
+    } else if end >= height_f {
         height
     } else {
         end as u32

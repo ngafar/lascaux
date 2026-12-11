@@ -343,6 +343,7 @@ impl Canvas {
                 &painter,
                 view.document_to_screen(screen),
                 screen.pixels_per_point,
+                rect,
                 selection.selecting,
                 edges,
             );

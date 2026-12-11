@@ -187,3 +187,50 @@ fn bad_polygons_fail_before_a_mask_is_built() {
         SelectionError::Excessive
     );
 }
+
+#[test]
+fn polygon_rejects_excessive_work_and_keeps_extreme_coordinates() {
+    let covered = polygon(
+        4,
+        4,
+        &[
+            [-f32::MAX, -f32::MAX],
+            [f32::MAX, -f32::MAX],
+            [f32::MAX, f32::MAX],
+            [-f32::MAX, f32::MAX],
+        ],
+    )
+    .unwrap();
+    assert!(
+        rows(&covered)
+            .iter()
+            .all(|row| row.iter().all(|sample| *sample == 255)),
+        "a covering rectangle at the extremes of f32 stays inside"
+    );
+
+    let degenerate = polygon(4, 4, &[[1.0, 1.0], [1.0, 1.0], [1.0, 1.0]]).unwrap();
+    assert_eq!(degenerate.width(), 4);
+    assert_eq!(degenerate.height(), 4);
+
+    let outside = polygon(
+        4,
+        4,
+        &[[1.0e20, 1.0e20], [1.0e20, 1.0e20], [1.0e20 + 8.0, 1.0e20]],
+    )
+    .unwrap();
+    assert!(
+        rows(&outside)
+            .iter()
+            .all(|row| row.iter().all(|sample| *sample == 0))
+    );
+
+    let mut points = Vec::with_capacity(80_000);
+    for index in 0..80_000 {
+        let x = if index % 2 == 0 { 0.0 } else { 4.0 };
+        points.push([x, (index % 4096) as f32]);
+    }
+    assert_eq!(
+        polygon(4, 4096, &points).unwrap_err(),
+        SelectionError::Excessive
+    );
+}

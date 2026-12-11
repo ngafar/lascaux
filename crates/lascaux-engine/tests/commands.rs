@@ -1568,6 +1568,38 @@ fn a_bad_polygon_leaves_history_empty() {
 }
 
 #[test]
+fn an_excessive_polygon_leaves_the_session_unchanged() {
+    let mut session = Session::new(Document::new(4, 4096).unwrap());
+    let revision = session.revision();
+    let pixels = png_bytes(session.document()).unwrap();
+    session.execute(select_rect(0, 0, 2, 2)).unwrap();
+    let selected = session.selection().clone();
+    let mut points = Vec::with_capacity(80_000);
+    for index in 0..80_000 {
+        let x = if index % 2 == 0 { 0.0 } else { 4.0 };
+        points.push([x, (index % 4096) as f32]);
+    }
+    assert_eq!(
+        session
+            .execute(Command::SelectPolygon {
+                points,
+                mode: SelectionMode::Add,
+            })
+            .unwrap_err(),
+        EngineError::Selection(SelectionError::Excessive)
+    );
+    assert_eq!(session.selection(), &selected);
+    assert_eq!(session.revision(), revision);
+    assert_eq!(png_bytes(session.document()).unwrap(), pixels);
+    session.execute(Command::Undo).unwrap();
+    assert!(matches!(session.selection(), Selection::Inactive));
+    assert_eq!(
+        session.execute(Command::Undo).unwrap_err(),
+        EngineError::EmptyHistory
+    );
+}
+
+#[test]
 fn a_repeated_selection_does_not_become_an_undo_step() {
     let mut session = Session::new(Document::new(2, 2).unwrap());
     let revision = session.revision();
