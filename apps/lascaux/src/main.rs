@@ -5,7 +5,7 @@ mod web;
 
 fn main() {
     #[cfg(not(target_arch = "wasm32"))]
-    if let Err(error) = lascaux_ui::run(Box::new(native::NativePlatform)) {
+    if let Err(error) = lascaux_ui::run(Box::new(native::NativePlatform::new())) {
         eprintln!("{error}");
         std::process::exit(1);
     }

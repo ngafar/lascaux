@@ -4,6 +4,8 @@ use super::canvas::Tool;
 pub(crate) enum Action {
     NewDocument,
     Open,
+    Save,
+    SaveAs,
     Redo,
     Undo,
     FitOnScreen,
@@ -25,6 +27,18 @@ const COMMANDS: &[Binding] = &[
     Binding {
         action: Action::Open,
         shortcut: egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::O),
+    },
+    // Save As is before Save. `matches_logically` treats extra Shift as a match.
+    Binding {
+        action: Action::SaveAs,
+        shortcut: egui::KeyboardShortcut::new(
+            egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT),
+            egui::Key::S,
+        ),
+    },
+    Binding {
+        action: Action::Save,
+        shortcut: egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::S),
     },
     Binding {
         action: Action::Redo,
