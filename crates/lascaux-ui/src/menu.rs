@@ -1,0 +1,71 @@
+use super::LascauxApp;
+use super::shortcuts::{self, Action};
+
+pub(crate) fn show(app: &mut LascauxApp, ui: &mut egui::Ui) {
+    egui::MenuBar::new().ui(ui, |ui| {
+        let enabled = app.file_menu_enabled();
+        ui.menu_button("File", |ui| {
+            if item(ui, enabled, "New…", Action::NewDocument) {
+                app.new_document();
+            }
+            if item(ui, enabled, "Open…", Action::Open) {
+                app.open();
+            }
+            if plain(ui, enabled, "Export…") {
+                app.export();
+            }
+        });
+        ui.menu_button("Edit", |ui| {
+            if item(ui, true, "Undo", Action::Undo) {
+                app.undo();
+            }
+            if item(ui, true, "Redo", Action::Redo) {
+                app.redo();
+            }
+        });
+        ui.menu_button("Image", |ui| {
+            if plain(ui, true, "Resize…") {
+                app.open_resize();
+            }
+            if plain(ui, true, "Rotate 90") {
+                app.rotate();
+            }
+            if plain(ui, true, "Blur…") {
+                app.open_blur();
+            }
+        });
+        ui.menu_button("View", |ui| {
+            if item(ui, true, "Fit on Screen", Action::FitOnScreen) {
+                app.canvas.fit();
+            }
+            let mut button = egui::Button::new("Actual Size");
+            if let Some(shortcut) = shortcuts::shortcut(Action::ActualSize) {
+                button =
+                    button.shortcut_text(format!("100%  {}", ui.ctx().format_shortcut(&shortcut)));
+            }
+            if clicked(ui, true, button) {
+                app.canvas.actual_size(app.session.document());
+            }
+        });
+    });
+}
+
+fn item(ui: &mut egui::Ui, enabled: bool, label: &str, action: Action) -> bool {
+    let mut button = egui::Button::new(label);
+    if let Some(shortcut) = shortcuts::shortcut(action) {
+        button = button.shortcut_text(ui.ctx().format_shortcut(&shortcut));
+    }
+    clicked(ui, enabled, button)
+}
+
+fn plain(ui: &mut egui::Ui, enabled: bool, label: &str) -> bool {
+    clicked(ui, enabled, egui::Button::new(label))
+}
+
+fn clicked(ui: &mut egui::Ui, enabled: bool, button: egui::Button<'_>) -> bool {
+    let clicked = ui.add_enabled(enabled, button).clicked();
+    if clicked {
+        ui.close();
+    }
+    clicked
+}

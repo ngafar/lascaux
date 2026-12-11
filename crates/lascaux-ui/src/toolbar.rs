@@ -1,0 +1,56 @@
+use super::LascauxApp;
+use super::canvas::Tool;
+
+const BUTTON: f32 = 28.0;
+
+pub(crate) fn show(app: &mut LascauxApp, ui: &mut egui::Ui) {
+    let tool = app.canvas.tool();
+    let mut picked = None;
+    ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
+        if button(ui, tool == Tool::Hand, "Hand (H)", Tool::Hand) {
+            picked = Some(Tool::Hand);
+        }
+        if button(ui, tool == Tool::Zoom, "Zoom (Z)", Tool::Zoom) {
+            picked = Some(Tool::Zoom);
+        }
+    });
+    if let Some(tool) = picked {
+        app.canvas.set_tool(tool);
+    }
+}
+
+fn button(ui: &mut egui::Ui, selected: bool, tip: &str, tool: Tool) -> bool {
+    let response = ui
+        .add(
+            egui::Button::new("")
+                .min_size(egui::vec2(BUTTON, BUTTON))
+                .selected(selected),
+        )
+        .on_hover_text(tip);
+    stroke_icon(ui, response.rect, tool);
+    response.clicked()
+}
+
+fn stroke_icon(ui: &egui::Ui, rect: egui::Rect, tool: Tool) {
+    let origin = rect.center() - egui::vec2(8.0, 8.0);
+    let p = |x: f32, y: f32| origin + egui::vec2(x, y);
+    let stroke = egui::Stroke::new(1.0, ui.visuals().text_color());
+    let painter = ui.painter();
+    match tool {
+        Tool::Zoom => {
+            painter.circle_stroke(p(6.0, 6.0), 4.0, stroke);
+            painter.line_segment([p(9.0, 9.0), p(14.0, 14.0)], stroke);
+        }
+        Tool::Hand => {
+            for points in [
+                [p(4.5, 7.0), p(4.5, 14.0), p(12.0, 14.0), p(12.0, 8.0)],
+                [p(4.5, 7.0), p(4.5, 3.0), p(7.0, 3.0), p(7.0, 7.0)],
+                [p(7.0, 7.0), p(7.0, 1.5), p(9.5, 1.5), p(9.5, 7.0)],
+                [p(9.5, 8.0), p(9.5, 3.0), p(12.0, 3.0), p(12.0, 8.0)],
+                [p(4.5, 10.0), p(1.5, 8.0), p(1.5, 5.5), p(4.5, 7.0)],
+            ] {
+                painter.add(egui::Shape::line(points.to_vec(), stroke));
+            }
+        }
+    }
+}

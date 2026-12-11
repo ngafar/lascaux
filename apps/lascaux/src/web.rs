@@ -35,6 +35,7 @@ impl WebHandle {
     /// Starts the editor on `canvas`.
     pub async fn start(&self, canvas: web_sys::HtmlCanvasElement) -> Result<(), JsValue> {
         let platform = WebPlatform::new()?;
+        prevent_browser_shortcuts(&canvas)?;
         lascaux_ui::run_web(&self.runner, canvas, Box::new(platform)).await
     }
 }
@@ -55,6 +56,20 @@ pub fn start() {
             .await
             .expect("start Lascaux on the canvas");
     });
+}
+
+fn prevent_browser_shortcuts(canvas: &web_sys::HtmlCanvasElement) -> Result<(), JsValue> {
+    let listener =
+        Closure::<dyn FnMut(web_sys::KeyboardEvent)>::new(|event: web_sys::KeyboardEvent| {
+            let claim = (event.ctrl_key() || event.meta_key())
+                && matches!(event.key().as_str(), "n" | "N" | "0" | "1");
+            if claim {
+                event.prevent_default();
+            }
+        });
+    canvas.add_event_listener_with_callback("keydown", listener.as_ref().unchecked_ref())?;
+    listener.forget();
+    Ok(())
 }
 
 fn canvas() -> web_sys::HtmlCanvasElement {
