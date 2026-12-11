@@ -822,8 +822,8 @@ mod tests {
     use std::rc::Rc;
 
     use lascaux_engine::{
-        Command, Document, DocumentError, EngineError, LayerId, PngError, Rgba, Selection,
-        SelectionMode, Session, StrokeTool, document_from_png, png_bytes,
+        Command, Document, DocumentError, EngineError, LayerId, PaintError, PngError, Rgba,
+        Selection, SelectionMode, Session, StrokeTool, document_from_png, png_bytes,
     };
 
     use super::canvas::{Screen, Tool, View, Viewport};
@@ -2642,8 +2642,78 @@ mod tests {
 
         app.undo();
         assert_eq!(app.session.document().composite_rgba8(), before);
+        assert_eq!(
+            frame_uploads(&mut app),
+            vec![egui::ColorImage::from_rgba_unmultiplied(
+                [width, app.session.document().height() as usize],
+                &before,
+            )]
+        );
         app.undo();
         assert_eq!(app.status, EngineError::EmptyHistory.to_string());
+    }
+
+    #[test]
+    fn a_preview_stays_only_for_the_revision_the_stroke_committed() {
+        let (mut app, _platform) = placed_app();
+        press(&mut app, egui::Key::B, egui::Modifiers::NONE);
+        let center = placement(&app).1.rect.center();
+        stroke_screen(&mut app, center, center + egui::vec2(80.0, -24.0));
+        let committed = document_pixels(app.session.document());
+
+        app.set_layer_opacity(0.5);
+        let faded = document_pixels(app.session.document());
+        assert_ne!(faded, committed);
+        assert_eq!(frame_uploads(&mut app), vec![faded]);
+
+        app.undo();
+        assert_eq!(frame_uploads(&mut app), vec![committed.clone()]);
+        app.undo();
+        let restored = document_pixels(app.session.document());
+        assert_eq!(frame_uploads(&mut app), vec![restored]);
+        app.redo();
+        assert_eq!(frame_uploads(&mut app), vec![committed.clone()]);
+
+        app.install(Document::new(8, 8).unwrap(), "other.png".into(), false);
+        let replacement = document_pixels(app.session.document());
+        assert_eq!(replacement.width(), 8);
+        assert_ne!(replacement, committed);
+        assert_eq!(frame_uploads(&mut app), vec![replacement]);
+    }
+
+    #[test]
+    fn a_rejected_stroke_drops_the_preview_before_later_edits() {
+        let (mut app, _platform) = app();
+        frame_uploads(&mut app);
+        press(&mut app, egui::Key::B, egui::Modifiers::NONE);
+        let center = placement(&app).1.rect.center();
+        send(&mut app, vec![egui::Event::PointerMoved(center)]);
+        send(&mut app, vec![button(center, true)]);
+        send(
+            &mut app,
+            vec![egui::Event::PointerMoved(center + egui::vec2(40.0, -16.0))],
+        );
+        let revision = app.session.revision();
+        let before = document_pixels(app.session.document());
+        app.execute(Command::PaintStroke {
+            id: app.active,
+            tool: StrokeTool::Brush,
+            color: Some(app.brush.color),
+            size: 8_193.0,
+            opacity: 1.0,
+            points: vec![[0.5, 0.5]],
+        });
+        assert_eq!(app.session.revision(), revision);
+        assert!(!app.painting.is_drawing());
+        assert_eq!(
+            app.status,
+            EngineError::Paint(PaintError::ExcessiveStroke).to_string()
+        );
+        assert_eq!(frame_uploads(&mut app), vec![before.clone()]);
+        app.set_layer_opacity(0.5);
+        let faded = document_pixels(app.session.document());
+        assert_ne!(faded, before);
+        assert_eq!(frame_uploads(&mut app), vec![faded]);
     }
 
     #[test]

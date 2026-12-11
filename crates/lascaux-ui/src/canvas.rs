@@ -474,17 +474,6 @@ impl Canvas {
         if self
             .texture
             .as_ref()
-            .is_some_and(|texture| texture.keep && texture.revision != revision)
-        {
-            let texture = self.texture.as_mut().unwrap();
-            texture.revision = revision;
-            texture.preview = false;
-            texture.keep = false;
-            return self.texture.as_ref().unwrap();
-        }
-        if self
-            .texture
-            .as_ref()
             .is_some_and(|texture| !texture.preview && texture.revision == revision)
         {
             return self.texture.as_ref().unwrap();
@@ -554,6 +543,20 @@ impl Canvas {
             keep,
             handle: ctx.load_texture("document", image, options),
         })
+    }
+
+    pub(crate) fn accept_stroke(&mut self, before: Revision, after: Revision) {
+        let Some(texture) = &mut self.texture else {
+            return;
+        };
+        if !texture.keep {
+            return;
+        }
+        texture.keep = false;
+        if texture.preview && texture.revision == before && after != before {
+            texture.revision = after;
+            texture.preview = false;
+        }
     }
 
     fn finish_stroke(

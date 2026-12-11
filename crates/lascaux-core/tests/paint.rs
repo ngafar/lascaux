@@ -460,3 +460,47 @@ fn a_preview_on_a_lower_layer_patches_only_the_composited_change() {
     assert_eq!(patched, direct.composite_rgba8());
     assert_eq!(document.composite_rgba8(), before);
 }
+
+#[test]
+fn an_incremental_preview_rejects_when_extensions_pass_the_stamp_limit() {
+    let document = Document::new(130_002, 1).unwrap();
+    let id = document.layer_ids().next().unwrap();
+    let start = [0.5, 0.5];
+    let middle = [100_000.5, 0.5];
+    let end = [130_000.5, 0.5];
+    let first = stroke(id, StrokeTool::Brush, vec![start, middle]);
+    let second = stroke(id, StrokeTool::Brush, vec![middle, end]);
+    let whole = stroke(id, StrokeTool::Brush, vec![start, middle, end]);
+
+    let painted_first = paint_stroke(&document, &first, None).unwrap().unwrap();
+    let mut preview = StrokePreview::start(&document, &first, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        preview.document().composite_rgba8(),
+        painted_first.composite_rgba8()
+    );
+
+    let painted_second = paint_stroke(&document, &second, None).unwrap().unwrap();
+    let alone = StrokePreview::start(&document, &second, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        alone.document().composite_rgba8(),
+        painted_second.composite_rgba8()
+    );
+
+    assert_eq!(
+        preview.append(&[end], None).unwrap_err(),
+        PaintError::ExcessiveStroke
+    );
+    assert_eq!(preview.applied(), 2);
+    assert_eq!(
+        preview.document().composite_rgba8(),
+        painted_first.composite_rgba8()
+    );
+    assert_eq!(
+        paint_stroke(&document, &whole, None).unwrap_err(),
+        PaintError::ExcessiveStroke
+    );
+}

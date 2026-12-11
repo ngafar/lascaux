@@ -214,6 +214,7 @@ fn erase(pixel: Rgba, opacity: f32) -> Rgba {
 struct PlannedStamps {
     centers: Vec<[f32; 2]>,
     visits: u64,
+    stamps: usize,
 }
 
 fn plan_stroke(
@@ -227,6 +228,7 @@ fn plan_stroke(
     let mut planned = PlannedStamps {
         centers: Vec::new(),
         visits: 0,
+        stamps: 0,
     };
     if points.len() == 1 {
         push_center(&mut planned, width, height, radius, points[0])?;
@@ -250,12 +252,14 @@ fn plan_extension(
     height: u32,
     radius: f32,
     visits: u64,
+    stamps: usize,
 ) -> Result<PlannedStamps, PaintError> {
     let step = stamp_step(radius);
     let margin = clip_margin(radius);
     let mut planned = PlannedStamps {
         centers: Vec::new(),
         visits,
+        stamps,
     };
     let mut prev = previous;
     for point in points {
@@ -281,7 +285,7 @@ fn push_center(
     if !center[0].is_finite() || !center[1].is_finite() {
         return Err(PaintError::ExcessiveStroke);
     }
-    if planned.centers.len() >= MAX_STAMPS {
+    if planned.stamps >= MAX_STAMPS {
         return Err(PaintError::ExcessiveStroke);
     }
     if let Some(bounds) = stamp_bounds(width, height, radius, center) {
@@ -294,6 +298,7 @@ fn push_center(
             return Err(PaintError::ExcessiveStroke);
         }
     }
+    planned.stamps += 1;
     planned.centers.push(center);
     Ok(())
 }
@@ -577,6 +582,7 @@ pub struct StrokePreview {
     applied: usize,
     last_point: [f32; 2],
     visits: u64,
+    stamps: usize,
     covered: Vec<u8>,
     document: Document,
     patch: Option<PreviewPatch>,
@@ -612,6 +618,7 @@ impl StrokePreview {
             applied: 0,
             last_point: [0.0, 0.0],
             visits: 0,
+            stamps: 0,
             covered: vec![0; cells],
             document: document.clone(),
             patch: None,
@@ -704,9 +711,18 @@ impl StrokePreview {
             all.extend_from_slice(points);
             plan_stroke(&all, width, height, radius)?
         } else {
-            plan_extension(self.last_point, points, width, height, radius, self.visits)?
+            plan_extension(
+                self.last_point,
+                points,
+                width,
+                height,
+                radius,
+                self.visits,
+                self.stamps,
+            )?
         };
         self.visits = planned.visits;
+        self.stamps = planned.stamps;
         let mut newly = Vec::new();
         let limit = radius * radius;
         for center in planned.centers {
