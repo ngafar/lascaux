@@ -356,6 +356,67 @@ fn assert_centered_blur(doc: &Document, id: LayerId) {
 }
 
 #[test]
+fn gaussian_blur_keeps_opaque_color_against_transparent_black() {
+    let red = px(255, 0, 0, 255);
+    let mut doc = Document::new(5, 5).unwrap();
+    let id = doc.layer_ids().next().unwrap();
+    doc.set_pixel(id, 2, 2, red).unwrap();
+
+    let blurred = gaussian_blur(&doc, 2.0).unwrap();
+    let mut fringe = false;
+    for y in 0..5 {
+        for x in 0..5 {
+            let pixel = blurred.pixel(id, x, y).unwrap().unwrap();
+            if pixel.a == 0 {
+                assert_eq!(pixel, Rgba::TRANSPARENT, "pixel {x},{y}");
+            } else {
+                assert_eq!(pixel.r, red.r, "pixel {x},{y}");
+                assert_eq!(pixel.g, 0, "pixel {x},{y}");
+                assert_eq!(pixel.b, 0, "pixel {x},{y}");
+                if pixel.a < 255 {
+                    fringe = true;
+                }
+            }
+        }
+    }
+    assert!(fringe);
+    assert_eq!(doc.pixel(id, 2, 2).unwrap(), Some(red));
+    assert_eq!(doc.pixel(id, 0, 0).unwrap(), Some(Rgba::TRANSPARENT));
+    assert_eq!(blurred.opacity(id).unwrap().value(), 1.0);
+    assert_eq!(blurred.layer_name(id).unwrap(), "Layer 1");
+}
+
+#[test]
+fn gaussian_blur_ignores_color_stored_under_zero_alpha() {
+    let red = px(255, 0, 0, 255);
+    let hidden = px(0, 255, 0, 0);
+    let mut doc = Document::new(5, 5).unwrap();
+    let id = doc.layer_ids().next().unwrap();
+    for y in 0..5 {
+        for x in 0..5 {
+            doc.set_pixel(id, x, y, hidden).unwrap();
+        }
+    }
+    doc.set_pixel(id, 2, 2, red).unwrap();
+
+    let blurred = gaussian_blur(&doc, 2.0).unwrap();
+    for y in 0..5 {
+        for x in 0..5 {
+            let pixel = blurred.pixel(id, x, y).unwrap().unwrap();
+            assert_eq!(pixel.g, 0, "pixel {x},{y}");
+            assert_eq!(pixel.b, 0, "pixel {x},{y}");
+            if pixel.a == 0 {
+                assert_eq!(pixel, Rgba::TRANSPARENT, "pixel {x},{y}");
+            } else {
+                assert_eq!(pixel.r, red.r, "pixel {x},{y}");
+            }
+        }
+    }
+    assert_eq!(doc.pixel(id, 0, 0).unwrap(), Some(hidden));
+    assert_eq!(doc.pixel(id, 2, 2).unwrap(), Some(red));
+}
+
+#[test]
 fn gaussian_blur_rejects_a_bad_radius() {
     let written = px(9, 8, 7, 6);
     let mut doc = Document::new(2, 2).unwrap();
