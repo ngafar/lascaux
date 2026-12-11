@@ -1,5 +1,5 @@
 use super::LascauxApp;
-use super::canvas::{CanvasOutput, PaintInput, View, zoom_percent};
+use super::canvas::{CanvasOutput, PaintInput, SelectionInput, View, zoom_percent};
 use super::painting::BrushSettings;
 
 const RGBA8: &str = "8-bit RGBA";
@@ -23,9 +23,9 @@ pub(crate) fn center(ui: &mut egui::Ui, app: &mut LascauxApp) {
     let active = app.active;
     let enabled = matches!(app.modal, super::Modal::None);
     let settings = app.brush;
-    let CanvasOutput { view, stroke } =
+    let CanvasOutput { view, command } =
         paint_canvas(ui, canvas_rect, app, revision, active, enabled, &settings);
-    if let Some(command) = stroke {
+    if let Some(command) = command {
         app.execute(command);
     }
     let (width, height) = {
@@ -44,10 +44,12 @@ fn paint_canvas(
     enabled: bool,
     settings: &BrushSettings,
 ) -> CanvasOutput {
+    let mode = app.selection_mode;
     let super::LascauxApp {
         session,
         canvas,
         painting,
+        selecting,
         ..
     } = app;
     ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
@@ -60,6 +62,11 @@ fn paint_canvas(
                 settings,
                 painting,
                 enabled,
+            },
+            SelectionInput {
+                selection: session.selection(),
+                selecting,
+                mode,
             },
         )
     })

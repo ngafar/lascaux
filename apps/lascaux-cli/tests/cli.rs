@@ -255,6 +255,90 @@ fn paint_stroke_json_matches_session_png() {
 }
 
 #[test]
+fn workflow_select_rectangle_then_paint_changes_only_inside() {
+    let scratch = Scratch::new("select-paint");
+    let source = write_sample(scratch.path());
+    let opened = document_from_png(&source).unwrap();
+    let id = opened.layer_ids().next().unwrap();
+    let workflow = format!(
+        r#"{{
+  "input": "in.png",
+  "commands": [
+    {{ "type": "select_rectangle", "x": 0, "y": 0, "width": 1, "height": 1, "mode": "replace" }},
+    {{
+      "type": "paint_stroke",
+      "id": {raw},
+      "tool": "brush",
+      "color": [0, 255, 0],
+      "size": 1.0,
+      "opacity": 1.0,
+      "points": [[0.5, 0.5], [1.5, 0.5], [0.5, 1.5], [1.5, 1.5]]
+    }}
+  ],
+  "output": "out.png"
+}}
+"#,
+        raw = id.raw(),
+    );
+    fs::write(scratch.path().join("workflow.json"), workflow).unwrap();
+    let output = lascaux(scratch.path(), &["run", "workflow.json"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let painted = document_from_png(&fs::read(scratch.path().join("out.png")).unwrap()).unwrap();
+    let painted_id = painted.layer_ids().next().unwrap();
+    let green = Rgba {
+        r: 0,
+        g: 255,
+        b: 0,
+        a: 255,
+    };
+    assert_eq!(painted.pixel(painted_id, 0, 0).unwrap(), Some(green));
+    for (x, y) in [(1, 0), (0, 1), (1, 1)] {
+        assert_eq!(
+            painted.pixel(painted_id, x, y).unwrap(),
+            opened.pixel(id, x, y).unwrap()
+        );
+    }
+}
+
+#[test]
+fn workflow_select_only_keeps_the_input_pixels() {
+    let scratch = Scratch::new("select-only");
+    let source = write_sample(scratch.path());
+    let opened = document_from_png(&source).unwrap();
+    let id = opened.layer_ids().next().unwrap();
+    fs::write(
+        scratch.path().join("workflow.json"),
+        r#"{
+  "input": "in.png",
+  "commands": [
+    { "type": "select_rectangle", "x": 0, "y": 0, "width": 1, "height": 1, "mode": "replace" }
+  ],
+  "output": "out.png"
+}
+"#,
+    )
+    .unwrap();
+    let output = lascaux(scratch.path(), &["run", "workflow.json"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let written = document_from_png(&fs::read(scratch.path().join("out.png")).unwrap()).unwrap();
+    let written_id = written.layer_ids().next().unwrap();
+    for (x, y) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+        assert_eq!(
+            written.pixel(written_id, x, y).unwrap(),
+            opened.pixel(id, x, y).unwrap()
+        );
+    }
+}
+
+#[test]
 fn a_painted_stroke_reopens_from_lascaux_with_the_same_pixels() {
     let scratch = Scratch::new("paint-project");
     let source = write_sample(scratch.path());

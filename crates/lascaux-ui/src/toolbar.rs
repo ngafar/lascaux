@@ -13,6 +13,17 @@ pub(crate) fn show(app: &mut LascauxApp, ui: &mut egui::Ui) {
         if button(ui, tool == Tool::Eraser, "Eraser (E)", Tool::Eraser) {
             picked = Some(Tool::Eraser);
         }
+        if button(
+            ui,
+            tool == Tool::Marquee,
+            "Rectangular Marquee (M)",
+            Tool::Marquee,
+        ) {
+            picked = Some(Tool::Marquee);
+        }
+        if button(ui, tool == Tool::Lasso, "Freehand Lasso (L)", Tool::Lasso) {
+            picked = Some(Tool::Lasso);
+        }
         if button(ui, tool == Tool::Hand, "Hand (H)", Tool::Hand) {
             picked = Some(Tool::Hand);
         }
@@ -49,6 +60,26 @@ fn stroke_icon(ui: &egui::Ui, rect: egui::Rect, tool: Tool) {
         Tool::Eraser => {
             painter.line_segment([p(3.0, 11.0), p(13.0, 5.0)], stroke);
             painter.line_segment([p(3.0, 5.0), p(13.0, 11.0)], stroke);
+        }
+        Tool::Marquee => {
+            let corners = [p(3.0, 3.0), p(13.0, 3.0), p(13.0, 13.0), p(3.0, 13.0)];
+            for index in 0..4 {
+                painter.line_segment([corners[index], corners[(index + 1) % 4]], stroke);
+            }
+        }
+        Tool::Lasso => {
+            let points = [
+                p(4.0, 11.0),
+                p(3.0, 6.0),
+                p(7.0, 3.0),
+                p(12.0, 5.0),
+                p(11.0, 10.0),
+                p(7.0, 13.0),
+            ];
+            for pair in points.windows(2) {
+                painter.line_segment([pair[0], pair[1]], stroke);
+            }
+            painter.line_segment([points[5], points[0]], stroke);
         }
         Tool::Zoom => {
             painter.circle_stroke(p(6.0, 6.0), 4.0, stroke);

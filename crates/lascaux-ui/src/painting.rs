@@ -1,4 +1,4 @@
-use lascaux_engine::{Command, Document, LayerId, Stroke, StrokeTool, paint_stroke};
+use lascaux_engine::{Command, CoverageMask, Document, LayerId, Stroke, StrokeTool, paint_stroke};
 
 use crate::canvas::Tool;
 
@@ -80,15 +80,23 @@ impl Painting {
         self.draft.take().map(command_from_draft)
     }
 
-    pub fn preview(&self, document: &Document) -> Option<Document> {
+    pub fn preview(
+        &self,
+        document: &Document,
+        coverage: Option<&CoverageMask>,
+    ) -> Option<Document> {
         let draft = self.draft.as_ref()?;
-        paint_stroke(document, &stroke_from_draft(draft))
+        paint_stroke(document, &stroke_from_draft(draft), coverage)
             .ok()
             .flatten()
     }
 }
 
-pub(crate) fn preview_command(document: &Document, command: &Command) -> Option<Document> {
+pub(crate) fn preview_command(
+    document: &Document,
+    command: &Command,
+    coverage: Option<&CoverageMask>,
+) -> Option<Document> {
     let Command::PaintStroke {
         id,
         tool,
@@ -110,6 +118,7 @@ pub(crate) fn preview_command(document: &Document, command: &Command) -> Option<
             opacity: *opacity,
             points: points.clone(),
         },
+        coverage,
     )
     .ok()
     .flatten()
@@ -119,7 +128,7 @@ fn stroke_tool(tool: Tool) -> Option<StrokeTool> {
     match tool {
         Tool::Brush => Some(StrokeTool::Brush),
         Tool::Eraser => Some(StrokeTool::Eraser),
-        Tool::Hand | Tool::Zoom => None,
+        Tool::Hand | Tool::Zoom | Tool::Marquee | Tool::Lasso => None,
     }
 }
 

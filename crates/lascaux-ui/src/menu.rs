@@ -29,6 +29,17 @@ pub(crate) fn show(app: &mut LascauxApp, ui: &mut egui::Ui) {
                 app.redo();
             }
         });
+        ui.menu_button("Select", |ui| {
+            if item(ui, true, "All", Action::SelectAll) {
+                app.select_all();
+            }
+            if item(ui, true, "Deselect", Action::Deselect) {
+                app.deselect();
+            }
+            if item(ui, true, "Inverse", Action::InvertSelection) {
+                app.invert_selection();
+            }
+        });
         ui.menu_button("Image", |ui| {
             if plain(ui, true, "Resize…") {
                 app.open_resize();
