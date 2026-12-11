@@ -2395,7 +2395,7 @@ mod tests {
     #[test]
     fn eraser_and_brush_leave_the_unselected_layer() {
         let (mut app, _platform) = app();
-        app.install(red_under_blue(), "colors.png".into());
+        app.install(red_under_blue(), "colors.png".into(), false);
         frame_uploads(&mut app);
         let bottom = app.session.document().layer_ids().next().unwrap();
         let top = app.active;
