@@ -1,3 +1,5 @@
+use lascaux_engine::SelectionMode;
+
 use super::LascauxApp;
 use super::canvas::Tool;
 
@@ -12,6 +14,8 @@ pub(crate) fn show(app: &mut LascauxApp, ui: &mut egui::Ui) {
             Tool::Zoom => "Zoom",
             Tool::Brush => "Brush",
             Tool::Eraser => "Eraser",
+            Tool::Marquee => "Rectangular Marquee",
+            Tool::Lasso => "Freehand Lasso",
         });
         if tool == Tool::Zoom {
             fit = ui.button("Fit on Screen").clicked();
@@ -28,6 +32,16 @@ pub(crate) fn show(app: &mut LascauxApp, ui: &mut egui::Ui) {
             if tool == Tool::Brush {
                 ui.color_edit_button_srgb(&mut app.brush.color);
             }
+        }
+        if matches!(tool, Tool::Marquee | Tool::Lasso) {
+            ui.selectable_value(&mut app.selection_mode, SelectionMode::Replace, "Replace");
+            ui.selectable_value(&mut app.selection_mode, SelectionMode::Add, "Add");
+            ui.selectable_value(&mut app.selection_mode, SelectionMode::Subtract, "Subtract");
+            ui.selectable_value(
+                &mut app.selection_mode,
+                SelectionMode::Intersect,
+                "Intersect",
+            );
         }
     });
     if fit {

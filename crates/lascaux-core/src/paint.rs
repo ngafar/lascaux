@@ -1,6 +1,7 @@
 use thiserror::Error;
 
 use crate::document::{self, Document, DocumentError, LayerId, Opacity, Rgba};
+use crate::selection::CoverageMask;
 
 /// Brush or eraser. The eraser ignores color.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,6 +47,8 @@ pub enum PaintError {
     MissingColor,
     #[error("stroke is too large to paint")]
     ExcessiveStroke,
+    #[error("coverage mask does not match the document")]
+    CoverageSize,
 }
 
 /// Paints `stroke` onto its layer and returns the new document.
@@ -60,7 +63,18 @@ pub enum PaintError {
 /// A brush wider than 8192 pixels, more than 100_000 samples, non-finite
 /// geometry, or too much stamp work returns [`PaintError::ExcessiveStroke`]
 /// before any pixel buffer is allocated.
-pub fn paint_stroke(document: &Document, stroke: &Stroke) -> Result<Option<Document>, PaintError> {
+///
+/// `coverage` gates each painted pixel. `None` paints the same pixels as a
+/// stroke with no mask. A mask whose width or height differs from the document
+/// returns [`PaintError::CoverageSize`]. Sample 0 skips the pixel. Sample 255
+/// keeps the stroke opacity. Any other sample multiplies that opacity by
+/// `sample / 255` before the brush source-over or the eraser alpha scale. A
+/// scaled opacity of 0 skips the pixel.
+pub fn paint_stroke(
+    document: &Document,
+    stroke: &Stroke,
+    coverage: Option<&CoverageMask>,
+) -> Result<Option<Document>, PaintError> {
     if !(stroke.diameter.is_finite() && stroke.diameter > 0.0) {
         return Err(PaintError::InvalidSize);
     }
@@ -83,6 +97,11 @@ pub fn paint_stroke(document: &Document, stroke: &Stroke) -> Result<Option<Docum
     let opacity = Opacity::new(stroke.opacity)?;
     if document.pixel(stroke.layer, 0, 0).is_err() {
         return Err(PaintError::Document(DocumentError::MissingLayer));
+    }
+    if let Some(mask) = coverage
+        && (mask.width() != document.width() || mask.height() != document.height())
+    {
+        return Err(PaintError::CoverageSize);
     }
     if opacity.value() == 0.0 {
         return Ok(None);
@@ -126,6 +145,24 @@ pub fn paint_stroke(document: &Document, stroke: &Stroke) -> Result<Option<Docum
             let Some(pixel_index) = pixel_index(width, x, y) else {
                 continue;
             };
+            let pixel_opacity = match coverage {
+                None => opacity,
+                Some(coverage) => {
+                    let sample = coverage.coverage(x, y);
+                    if sample == 0 {
+                        continue;
+                    }
+                    if sample == 255 {
+                        opacity
+                    } else {
+                        let scaled = opacity * (f32::from(sample) / 255.0);
+                        if scaled == 0.0 {
+                            continue;
+                        }
+                        scaled
+                    }
+                }
+            };
             let updated = match tool {
                 StrokeTool::Brush => document::source_over(
                     pixels[pixel_index],
@@ -135,9 +172,9 @@ pub fn paint_stroke(document: &Document, stroke: &Stroke) -> Result<Option<Docum
                         b: color[2],
                         a: 255,
                     },
-                    opacity,
+                    pixel_opacity,
                 ),
-                StrokeTool::Eraser => erase(pixels[pixel_index], opacity),
+                StrokeTool::Eraser => erase(pixels[pixel_index], pixel_opacity),
             };
             if updated != pixels[pixel_index] {
                 changed = true;

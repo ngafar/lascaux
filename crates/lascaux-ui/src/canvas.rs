@@ -1,8 +1,9 @@
 use egui::emath::TSTransform;
 use egui::{Pos2, Rect, Vec2};
-use lascaux_engine::{Document, LayerId, Revision};
+use lascaux_engine::{CoverageMask, Document, LayerId, Revision, Selection, SelectionMode};
 
 use crate::painting::{BrushSettings, Painting, preview_command};
+use crate::selection::{self, Selecting};
 
 pub(crate) struct PaintInput<'a> {
     pub active: LayerId,
@@ -11,9 +12,15 @@ pub(crate) struct PaintInput<'a> {
     pub enabled: bool,
 }
 
+pub(crate) struct SelectionInput<'a> {
+    pub selection: &'a Selection,
+    pub selecting: &'a mut Selecting,
+    pub mode: SelectionMode,
+}
+
 pub(crate) struct CanvasOutput {
     pub view: Option<View>,
-    pub stroke: Option<lascaux_engine::Command>,
+    pub command: Option<lascaux_engine::Command>,
 }
 
 const MIN_DEVICE_PIXELS_PER_DOCUMENT_PIXEL: f32 = 0.01;
@@ -159,6 +166,8 @@ pub(crate) enum Tool {
     Zoom,
     Brush,
     Eraser,
+    Marquee,
+    Lasso,
 }
 
 pub(crate) struct Canvas {
@@ -167,6 +176,12 @@ pub(crate) struct Canvas {
     screen: Option<Screen>,
     texture: Option<DocumentTexture>,
     checkerboard: Option<egui::TextureHandle>,
+    outline: Option<OutlineCache>,
+}
+
+struct OutlineCache {
+    mask: CoverageMask,
+    edges: Vec<([f32; 2], [f32; 2])>,
 }
 
 struct DocumentTexture {
@@ -184,6 +199,7 @@ impl Canvas {
             screen: None,
             texture: None,
             checkerboard: None,
+            outline: None,
         }
     }
 
@@ -216,16 +232,18 @@ impl Canvas {
         document: &Document,
         revision: Revision,
         mut paint: PaintInput<'_>,
+        mut selection: SelectionInput<'_>,
     ) -> CanvasOutput {
         let (width, height) = (document.width(), document.height());
         let max_side = ui.ctx().input(|input| input.max_texture_side);
         if width as usize > max_side || height as usize > max_side {
             self.texture = None;
             paint.painting.cancel();
+            selection.selecting.cancel();
             ui.label("The document is too large to draw.");
             return CanvasOutput {
                 view: None,
-                stroke: None,
+                command: None,
             };
         }
 
@@ -239,24 +257,38 @@ impl Canvas {
         let (space, alt) =
             ui.input(|input| (input.key_down(egui::Key::Space), input.modifiers.alt));
         let space_hand = space && !ui.ctx().egui_wants_keyboard_input();
-        let tool = if space_hand && !paint.painting.is_drawing() {
-            Tool::Hand
-        } else {
-            self.tool
-        };
+        let tool =
+            if space_hand && !paint.painting.is_drawing() && !selection.selecting.is_gesturing() {
+                Tool::Hand
+            } else {
+                self.tool
+            };
         let sense = match tool {
-            Tool::Hand | Tool::Brush | Tool::Eraser => egui::Sense::drag(),
+            Tool::Hand | Tool::Brush | Tool::Eraser | Tool::Marquee | Tool::Lasso => {
+                egui::Sense::drag()
+            }
             Tool::Zoom => egui::Sense::click(),
         };
         let response = ui.allocate_rect(rect, sense);
         let size = document_size(document);
         let view = self.navigate(&response, tool, alt, screen, size);
+        let escape =
+            ui.input(|input| input.key_pressed(egui::Key::Escape)) && !ui.ctx().text_edit_focused();
+        if !paint.enabled || escape {
+            selection.selecting.cancel();
+        } else {
+            self.track_selection(&response, tool, &view, screen, &mut selection);
+        }
         let stroke = self.track_stroke(&response, tool, &view, screen, &mut paint);
+        let coverage = match selection.selection {
+            Selection::Inactive => None,
+            Selection::Active(mask) => Some(mask),
+        };
 
         let preview = stroke
             .as_ref()
-            .and_then(|command| preview_command(document, command))
-            .or_else(|| paint.painting.preview(document));
+            .and_then(|command| preview_command(document, command, coverage))
+            .or_else(|| paint.painting.preview(document, coverage));
         let shown = preview.as_ref().unwrap_or(document);
         let options = egui::TextureOptions {
             magnification: egui::TextureFilter::Nearest,
@@ -306,7 +338,23 @@ impl Canvas {
                 (to / document_rect.size()).to_pos2(),
             );
             painter.image(texture, visible, uv, egui::Color32::WHITE);
+            let edges = self.outline_edges(selection.selection);
+            selection::paint_overlay(
+                &painter,
+                view.document_to_screen(screen),
+                screen.pixels_per_point,
+                rect,
+                selection.selecting,
+                edges,
+            );
         }
+
+        let selected =
+            if paint.enabled && !escape && response.drag_stopped_by(egui::PointerButton::Primary) {
+                selection.selecting.end(selection.mode)
+            } else {
+                None
+            };
 
         if response.hovered() || response.dragged() {
             match tool {
@@ -326,6 +374,9 @@ impl Canvas {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
                 }
                 Tool::Hand => ui.ctx().set_cursor_icon(egui::CursorIcon::Grab),
+                Tool::Marquee | Tool::Lasso => {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair)
+                }
                 Tool::Zoom if alt => ui.ctx().set_cursor_icon(egui::CursorIcon::ZoomOut),
                 Tool::Zoom => ui.ctx().set_cursor_icon(egui::CursorIcon::ZoomIn),
             }
@@ -333,7 +384,58 @@ impl Canvas {
 
         CanvasOutput {
             view: Some(view),
-            stroke,
+            command: stroke.or(selected),
+        }
+    }
+
+    fn outline_edges(&mut self, selection: &Selection) -> &[([f32; 2], [f32; 2])] {
+        let Selection::Active(mask) = selection else {
+            self.outline = None;
+            return &[];
+        };
+        let cached = matches!(
+            &self.outline,
+            Some(cached) if cached.mask.shares_allocation(mask)
+        );
+        if !cached {
+            self.outline = Some(OutlineCache {
+                edges: selection::boundary_edges(mask),
+                mask: mask.clone(),
+            });
+        }
+        self.outline
+            .as_ref()
+            .map(|cached| cached.edges.as_slice())
+            .unwrap_or(&[])
+    }
+
+    fn track_selection(
+        &self,
+        response: &egui::Response,
+        tool: Tool,
+        view: &View,
+        screen: Screen,
+        selection: &mut SelectionInput<'_>,
+    ) {
+        if !selection.selecting.is_gesturing() && !matches!(tool, Tool::Marquee | Tool::Lasso) {
+            return;
+        }
+        let to_document = view.screen_to_document(screen);
+        let point_at = |pos: Pos2| {
+            let point = to_document.mul_pos(pos);
+            [point.x, point.y]
+        };
+        if response.drag_started_by(egui::PointerButton::Primary)
+            && !selection.selecting.is_gesturing()
+            && let Some(pos) = response.interact_pointer_pos()
+        {
+            selection.selecting.begin(tool, point_at(pos));
+        }
+        if selection.selecting.is_gesturing()
+            && response.dragged()
+            && let Some(pos) = response.interact_pointer_pos()
+        {
+            selection.selecting.extend(point_at(pos));
         }
     }
 
@@ -400,7 +502,7 @@ impl Canvas {
                     view = view.zoom_around(screen, anchor, zoom);
                 }
             }
-            Tool::Hand | Tool::Zoom | Tool::Brush | Tool::Eraser => {}
+            Tool::Hand | Tool::Zoom | Tool::Brush | Tool::Eraser | Tool::Marquee | Tool::Lasso => {}
         }
         if let Some(pointer) = response.hover_pos() {
             let speed = response

@@ -63,7 +63,21 @@ fn prevent_browser_shortcuts(canvas: &web_sys::HtmlCanvasElement) -> Result<(), 
             let claim = (event.ctrl_key() || event.meta_key())
                 && matches!(
                     event.key().as_str(),
-                    "n" | "N" | "o" | "O" | "s" | "S" | "z" | "Z" | "0" | "1"
+                    "n" | "N"
+                        | "o"
+                        | "O"
+                        | "s"
+                        | "S"
+                        | "z"
+                        | "Z"
+                        | "a"
+                        | "A"
+                        | "d"
+                        | "D"
+                        | "i"
+                        | "I"
+                        | "0"
+                        | "1"
                 );
             if claim {
                 event.prevent_default();

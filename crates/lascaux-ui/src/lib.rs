@@ -1,7 +1,7 @@
 //! Editor window for Lascaux.
 //!
-//! The window shows the current document. Resize, rotate, blur, layer edits, undo, and redo
-//! call [`Session::execute`]. New and Open replace the document and its history.
+//! The window shows the current document. Resize, rotate, blur, layer edits, paint, selection,
+//! undo, and redo call [`Session::execute`]. New and Open replace the document and its history.
 //! The active layer belongs to the window. Choosing a layer leaves the session unchanged.
 //! Open, Save, Save As, and Export reach files through the shell's [`Platform`].
 //! Saving a project does not add a history entry.
@@ -14,6 +14,7 @@ mod options;
 mod painting;
 mod panels;
 mod platform;
+mod selection;
 mod shortcuts;
 mod toolbar;
 
@@ -21,14 +22,15 @@ use std::mem::replace;
 use std::sync::mpsc;
 
 use lascaux_engine::{
-    Command, Document, LayerId, Revision, Rgba, Session, document_from_png, document_from_project,
-    png_bytes, project_bytes,
+    Command, Document, LayerId, Revision, Rgba, SelectionMode, Session, document_from_png,
+    document_from_project, png_bytes, project_bytes,
 };
 
 use canvas::Canvas;
 pub(crate) use dialogs::{Discard, Modal};
 use painting::{BrushSettings, Painting};
 pub use platform::{FileEvent, Platform, ProjectSave, Reply};
+use selection::Selecting;
 
 const UNTITLED: &str = "untitled.png";
 
@@ -52,6 +54,8 @@ struct LascauxApp {
     opacity_draft: Option<f32>,
     brush: BrushSettings,
     painting: Painting,
+    selection_mode: SelectionMode,
+    selecting: Selecting,
     canvas: Canvas,
     file_task: Option<FileTask>,
     modal: Modal,
@@ -87,6 +91,8 @@ impl LascauxApp {
             opacity_draft: None,
             brush: BrushSettings::default(),
             painting: Painting::new(),
+            selection_mode: SelectionMode::Replace,
+            selecting: Selecting::new(),
             canvas: Canvas::new(),
             file_task: None,
             modal: Modal::None,
@@ -117,8 +123,25 @@ impl LascauxApp {
         self.execute(Command::Redo);
     }
 
-    fn execute(&mut self, command: Command) {
+    fn select_all(&mut self) {
+        self.execute(Command::SelectAll);
+    }
+
+    fn deselect(&mut self) {
+        self.execute(Command::Deselect);
+    }
+
+    fn invert_selection(&mut self) {
+        self.execute(Command::InvertSelection);
+    }
+
+    fn cancel_gestures(&mut self) {
         self.painting.cancel();
+        self.selecting.cancel();
+    }
+
+    fn execute(&mut self, command: Command) {
+        self.cancel_gestures();
         match self.session.execute(command) {
             Ok(()) => {
                 self.status.clear();
@@ -152,14 +175,14 @@ impl LascauxApp {
         }
         if self.active != id {
             self.clear_drafts();
-            self.painting.cancel();
+            self.cancel_gestures();
             self.active = id;
         }
     }
 
     fn select_tool(&mut self, tool: canvas::Tool) {
         if self.canvas.tool() != tool {
-            self.painting.cancel();
+            self.cancel_gestures();
         }
         self.canvas.set_tool(tool);
     }
@@ -465,7 +488,7 @@ impl LascauxApp {
         self.session.replace_document(document);
         self.active = top_layer(self.session.document());
         self.clear_drafts();
-        self.painting.cancel();
+        self.cancel_gestures();
         self.saved = self.session.revision();
         if project {
             self.project_name = Some(file_name.clone());
@@ -562,6 +585,9 @@ impl LascauxApp {
             shortcuts::Action::FitOnScreen => self.canvas.fit(),
             shortcuts::Action::ActualSize => self.canvas.actual_size(self.session.document()),
             shortcuts::Action::SelectTool(tool) => self.select_tool(tool),
+            shortcuts::Action::SelectAll => self.select_all(),
+            shortcuts::Action::Deselect => self.deselect(),
+            shortcuts::Action::InvertSelection => self.invert_selection(),
         }
     }
 }
@@ -726,8 +752,8 @@ mod tests {
     use std::rc::Rc;
 
     use lascaux_engine::{
-        Command, Document, DocumentError, EngineError, LayerId, PngError, Rgba, Session,
-        StrokeTool, document_from_png, png_bytes,
+        Command, Document, DocumentError, EngineError, LayerId, PngError, Rgba, Selection,
+        SelectionMode, Session, StrokeTool, document_from_png, png_bytes,
     };
 
     use super::canvas::{Screen, Tool, View, Viewport};
@@ -2337,6 +2363,48 @@ mod tests {
             opacity: app.brush.opacity,
             points,
         }
+    }
+
+    #[test]
+    fn a_selection_keeps_the_unsaved_star() {
+        let (mut app, platform) = app();
+        frame_uploads(&mut app);
+        assert!(!app.unsaved());
+        assert!(!platform.unsaved.get());
+
+        app.execute(Command::SelectAll);
+        frame_uploads(&mut app);
+        assert!(!app.unsaved());
+        assert!(!platform.unsaved.get());
+        assert!(matches!(app.session.selection(), Selection::Active(_)));
+
+        app.undo();
+        frame_uploads(&mut app);
+        assert!(matches!(app.session.selection(), Selection::Inactive));
+        assert!(!app.unsaved());
+        assert!(!platform.unsaved.get());
+
+        app.rotate();
+        frame_uploads(&mut app);
+        assert!(app.unsaved());
+        assert!(platform.unsaved.get());
+
+        app.execute(Command::SelectRectangle {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+            mode: SelectionMode::Replace,
+        });
+        frame_uploads(&mut app);
+        assert!(app.unsaved());
+        assert!(platform.unsaved.get());
+
+        app.undo();
+        frame_uploads(&mut app);
+        assert!(matches!(app.session.selection(), Selection::Inactive));
+        assert!(app.unsaved());
+        assert!(platform.unsaved.get());
     }
 
     #[test]

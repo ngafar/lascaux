@@ -10,6 +10,9 @@ pub(crate) enum Action {
     Undo,
     FitOnScreen,
     ActualSize,
+    SelectAll,
+    Deselect,
+    InvertSelection,
     SelectTool(Tool),
 }
 
@@ -59,6 +62,21 @@ const COMMANDS: &[Binding] = &[
         action: Action::ActualSize,
         shortcut: egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Num1),
     },
+    Binding {
+        action: Action::SelectAll,
+        shortcut: egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::A),
+    },
+    Binding {
+        action: Action::Deselect,
+        shortcut: egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::D),
+    },
+    Binding {
+        action: Action::InvertSelection,
+        shortcut: egui::KeyboardShortcut::new(
+            egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT),
+            egui::Key::I,
+        ),
+    },
 ];
 
 pub(crate) fn shortcut(action: Action) -> Option<egui::KeyboardShortcut> {
@@ -103,6 +121,8 @@ fn consume_bare_tool(input: &mut egui::InputState) -> Option<Action> {
         action = match key {
             egui::Key::B => Some(Action::SelectTool(Tool::Brush)),
             egui::Key::E => Some(Action::SelectTool(Tool::Eraser)),
+            egui::Key::M => Some(Action::SelectTool(Tool::Marquee)),
+            egui::Key::L => Some(Action::SelectTool(Tool::Lasso)),
             egui::Key::H => Some(Action::SelectTool(Tool::Hand)),
             egui::Key::Z => Some(Action::SelectTool(Tool::Zoom)),
             _ => None,
