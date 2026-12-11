@@ -2,11 +2,13 @@
 
 use std::mem::replace;
 
-use lascaux_core::{gaussian_blur, resize, retained_pixel_bytes, rotate_clockwise};
+use lascaux_core::{Opacity, gaussian_blur, resize, retained_pixel_bytes, rotate_clockwise};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-pub use lascaux_core::{Document, DocumentError, PngError, Rgba, document_from_png, png_bytes};
+pub use lascaux_core::{
+    Document, DocumentError, LayerId, PngError, Rgba, document_from_png, png_bytes,
+};
 
 /// Failure from running or parsing a command.
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -24,15 +26,73 @@ pub enum EngineError {
 /// One edit, or a request to undo or redo.
 ///
 /// JSON is one object with a `type` field of `resize`, `rotate`, `gaussian_blur`,
-/// `undo`, or `redo`.
+/// `add_layer`, `delete_layer`, `duplicate_layer`, `rename_layer`, `move_layer`,
+/// `set_layer_visibility`, `set_layer_opacity`, `undo`, or `redo`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Command {
-    Resize { width: u32, height: u32 },
-    Rotate { degrees: f32 },
-    GaussianBlur { radius: f32 },
+    Resize {
+        width: u32,
+        height: u32,
+    },
+    Rotate {
+        degrees: f32,
+    },
+    GaussianBlur {
+        radius: f32,
+    },
+    AddLayer,
+    DeleteLayer {
+        #[serde(with = "layer_id")]
+        id: LayerId,
+    },
+    DuplicateLayer {
+        #[serde(with = "layer_id")]
+        id: LayerId,
+    },
+    RenameLayer {
+        #[serde(with = "layer_id")]
+        id: LayerId,
+        name: String,
+    },
+    MoveLayer {
+        #[serde(with = "layer_id")]
+        id: LayerId,
+        index: u32,
+    },
+    SetLayerVisibility {
+        #[serde(with = "layer_id")]
+        id: LayerId,
+        visible: bool,
+    },
+    SetLayerOpacity {
+        #[serde(with = "layer_id")]
+        id: LayerId,
+        opacity: f32,
+    },
     Undo,
     Redo,
+}
+
+/// Reads and writes [`LayerId`] as the JSON number from [`LayerId::raw`].
+mod layer_id {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use super::LayerId;
+
+    pub fn serialize<S>(id: &LayerId, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        id.raw().serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<LayerId, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        u64::deserialize(deserializer).map(LayerId::from_raw)
+    }
 }
 
 /// Parses one command object.
@@ -50,6 +110,12 @@ pub fn command_from_json(json: &str) -> Result<Command, EngineError> {
         Command::Resize { .. } => &["type", "width", "height"],
         Command::Rotate { .. } => &["type", "degrees"],
         Command::GaussianBlur { .. } => &["type", "radius"],
+        Command::AddLayer => &["type"],
+        Command::DeleteLayer { .. } | Command::DuplicateLayer { .. } => &["type", "id"],
+        Command::RenameLayer { .. } => &["type", "id", "name"],
+        Command::MoveLayer { .. } => &["type", "id", "index"],
+        Command::SetLayerVisibility { .. } => &["type", "id", "visible"],
+        Command::SetLayerOpacity { .. } => &["type", "id", "opacity"],
         Command::Undo | Command::Redo => &["type"],
     };
     if fields.len() != allowed.len() || allowed.iter().any(|key| !fields.contains_key(*key)) {
@@ -157,17 +223,81 @@ impl Session {
     /// Positive degrees turn clockwise. Any other number, including NaN, returns
     /// [`EngineError::InvalidDegrees`].
     ///
+    /// A layer edit checks its arguments, then commits only when the document
+    /// changes. `add_layer` and `duplicate_layer` always change it. The new id
+    /// from a duplicate is the id that [`Document::layer_ids`] gains. The same
+    /// visibility, opacity, name, or index returns `Ok` and keeps the revision.
+    /// [`Opacity::new`] and a move index that does not fit `usize` fail before commit.
+    ///
     /// Undo and redo exchange the current document with the previous or next one.
     /// An empty stack returns [`EngineError::EmptyHistory`].
     /// Undo and redo do not drop states to meet the budget.
     pub fn execute(&mut self, command: Command) -> Result<(), EngineError> {
-        let document = self.document();
         let next = match command {
-            Command::Resize { width, height } => resize(document, width, height)?,
-            Command::Rotate { degrees } => rotate_clockwise(document, quarter_turns(degrees)?),
-            Command::GaussianBlur { radius } => gaussian_blur(document, radius)?,
+            Command::Resize { width, height } => resize(self.document(), width, height)?,
+            Command::Rotate { degrees } => {
+                rotate_clockwise(self.document(), quarter_turns(degrees)?)
+            }
+            Command::GaussianBlur { radius } => gaussian_blur(self.document(), radius)?,
             Command::Undo => return self.undo(),
             Command::Redo => return self.redo(),
+            Command::AddLayer => {
+                let mut next = self.document().clone();
+                next.add_layer();
+                next
+            }
+            Command::DeleteLayer { id } => {
+                let mut next = self.document().clone();
+                next.delete_layer(id)?;
+                next
+            }
+            Command::DuplicateLayer { id } => {
+                let mut next = self.document().clone();
+                next.duplicate_layer(id)?;
+                next
+            }
+            Command::RenameLayer { id, name } => {
+                if self.document().layer_name(id)? == name {
+                    return Ok(());
+                }
+                let mut next = self.document().clone();
+                next.rename_layer(id, &name)?;
+                next
+            }
+            Command::MoveLayer { id, index } => {
+                let index = usize::try_from(index).map_err(|_| DocumentError::LayerIndex)?;
+                let current = self
+                    .document()
+                    .layer_ids()
+                    .position(|layer| layer == id)
+                    .ok_or(DocumentError::MissingLayer)?;
+                if index >= self.document().layer_ids().count() {
+                    return Err(DocumentError::LayerIndex.into());
+                }
+                if current == index {
+                    return Ok(());
+                }
+                let mut next = self.document().clone();
+                next.move_layer(id, index)?;
+                next
+            }
+            Command::SetLayerVisibility { id, visible } => {
+                if self.document().is_visible(id)? == visible {
+                    return Ok(());
+                }
+                let mut next = self.document().clone();
+                next.set_visible(id, visible)?;
+                next
+            }
+            Command::SetLayerOpacity { id, opacity } => {
+                let opacity = Opacity::new(opacity)?;
+                if self.document().opacity(id)? == opacity {
+                    return Ok(());
+                }
+                let mut next = self.document().clone();
+                next.set_opacity(id, opacity)?;
+                next
+            }
         };
         self.commit(next);
         Ok(())

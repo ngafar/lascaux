@@ -1,6 +1,6 @@
 use lascaux_engine::{
-    Command, DEFAULT_HISTORY_BUDGET, Document, DocumentError, EngineError, Revision, Rgba, Session,
-    command_from_json,
+    Command, DEFAULT_HISTORY_BUDGET, Document, DocumentError, EngineError, LayerId, Revision, Rgba,
+    Session, command_from_json, png_bytes,
 };
 
 fn rgba(r: u8, g: u8, b: u8, a: u8) -> Rgba {
@@ -703,4 +703,331 @@ fn history_budget_returns_the_configured_limit() {
 
     let session = Session::new(square());
     assert_eq!(session.history_budget(), DEFAULT_HISTORY_BUDGET);
+}
+
+fn layer_ids(document: &Document) -> Vec<LayerId> {
+    document.layer_ids().collect()
+}
+
+fn only_id(document: &Document) -> LayerId {
+    let mut ids = document.layer_ids();
+    let id = ids.next().unwrap();
+    assert!(ids.next().is_none());
+    id
+}
+
+fn composite_pixel(document: &Document) -> [u8; 4] {
+    let bytes = document.composite_rgba8();
+    [bytes[0], bytes[1], bytes[2], bytes[3]]
+}
+
+#[test]
+fn layer_commands_undo_and_redo() {
+    let mut session = Session::new(square());
+    let bottom = only_id(session.document());
+    let original = colors(session.document());
+
+    session.execute(Command::AddLayer).unwrap();
+    let added = layer_ids(session.document())[1];
+    assert_eq!(layer_ids(session.document()), vec![bottom, added]);
+    session.execute(Command::Undo).unwrap();
+    assert_eq!(layer_ids(session.document()), vec![bottom]);
+    assert_eq!(colors(session.document()), original);
+    session.execute(Command::Redo).unwrap();
+    assert_eq!(layer_ids(session.document()), vec![bottom, added]);
+
+    session
+        .execute(Command::DuplicateLayer { id: bottom })
+        .unwrap();
+    let copy = layer_ids(session.document())
+        .into_iter()
+        .find(|id| *id != bottom && *id != added)
+        .unwrap();
+    assert_eq!(layer_ids(session.document()), vec![bottom, copy, added]);
+    assert_eq!(session.document().layer_name(copy).unwrap(), "Layer 1 copy");
+    assert_eq!(colors_of(session.document(), copy), original);
+    session.execute(Command::Undo).unwrap();
+    assert_eq!(layer_ids(session.document()), vec![bottom, added]);
+    session.execute(Command::Redo).unwrap();
+    assert_eq!(layer_ids(session.document()), vec![bottom, copy, added]);
+    assert_eq!(colors_of(session.document(), copy), original);
+
+    session
+        .execute(Command::RenameLayer {
+            id: copy,
+            name: "Sky".into(),
+        })
+        .unwrap();
+    assert_eq!(session.document().layer_name(copy).unwrap(), "Sky");
+    session.execute(Command::Undo).unwrap();
+    assert_eq!(session.document().layer_name(copy).unwrap(), "Layer 1 copy");
+    session.execute(Command::Redo).unwrap();
+    assert_eq!(session.document().layer_name(copy).unwrap(), "Sky");
+
+    session
+        .execute(Command::MoveLayer { id: copy, index: 0 })
+        .unwrap();
+    assert_eq!(layer_ids(session.document()), vec![copy, bottom, added]);
+    session.execute(Command::Undo).unwrap();
+    assert_eq!(layer_ids(session.document()), vec![bottom, copy, added]);
+    session.execute(Command::Redo).unwrap();
+    assert_eq!(layer_ids(session.document()), vec![copy, bottom, added]);
+
+    session.execute(Command::DeleteLayer { id: added }).unwrap();
+    assert_eq!(layer_ids(session.document()), vec![copy, bottom]);
+    session.execute(Command::Undo).unwrap();
+    assert_eq!(layer_ids(session.document()), vec![copy, bottom, added]);
+    session.execute(Command::Redo).unwrap();
+    assert_eq!(layer_ids(session.document()), vec![copy, bottom]);
+
+    session
+        .execute(Command::SetLayerVisibility {
+            id: copy,
+            visible: false,
+        })
+        .unwrap();
+    assert!(!session.document().is_visible(copy).unwrap());
+    session.execute(Command::Undo).unwrap();
+    assert!(session.document().is_visible(copy).unwrap());
+    session.execute(Command::Redo).unwrap();
+    assert!(!session.document().is_visible(copy).unwrap());
+
+    session
+        .execute(Command::SetLayerOpacity {
+            id: bottom,
+            opacity: 0.25,
+        })
+        .unwrap();
+    assert_eq!(session.document().opacity(bottom).unwrap().value(), 0.25);
+    let faded = session.revision();
+    session
+        .execute(Command::SetLayerOpacity {
+            id: bottom,
+            opacity: 0.25,
+        })
+        .unwrap();
+    assert_eq!(session.revision(), faded);
+    session.execute(Command::Undo).unwrap();
+    assert_eq!(session.document().opacity(bottom).unwrap().value(), 1.0);
+    session.execute(Command::Redo).unwrap();
+    assert_eq!(session.document().opacity(bottom).unwrap().value(), 0.25);
+}
+
+fn colors_of(document: &Document, id: LayerId) -> Vec<Rgba> {
+    let mut colors = Vec::new();
+    for y in 0..document.height() {
+        for x in 0..document.width() {
+            colors.push(document.pixel(id, x, y).unwrap().unwrap());
+        }
+    }
+    colors
+}
+
+#[test]
+fn rejected_layer_edits_leave_document_revision_and_both_stacks() {
+    let mut session = Session::new(square());
+    let id = only_id(session.document());
+    let original = colors(session.document());
+    session
+        .execute(Command::RenameLayer {
+            id,
+            name: "Paint".into(),
+        })
+        .unwrap();
+    let renamed = session.revision();
+    session
+        .execute(Command::SetLayerOpacity { id, opacity: 0.5 })
+        .unwrap();
+    session.execute(Command::Undo).unwrap();
+    assert_eq!(session.revision(), renamed);
+    assert_eq!(session.document().layer_name(id).unwrap(), "Paint");
+    assert_eq!(session.document().opacity(id).unwrap().value(), 1.0);
+
+    let missing = LayerId::from_raw(id.raw() + 9);
+    let failures = [
+        (
+            Command::DeleteLayer { id },
+            EngineError::Document(DocumentError::LastLayer),
+        ),
+        (
+            Command::DeleteLayer { id: missing },
+            EngineError::Document(DocumentError::MissingLayer),
+        ),
+        (
+            Command::RenameLayer {
+                id,
+                name: String::new(),
+            },
+            EngineError::Document(DocumentError::EmptyName),
+        ),
+        (
+            Command::MoveLayer { id, index: 1 },
+            EngineError::Document(DocumentError::LayerIndex),
+        ),
+        (
+            Command::SetLayerOpacity { id, opacity: 1.5 },
+            EngineError::Document(DocumentError::InvalidOpacity),
+        ),
+        (
+            Command::SetLayerOpacity {
+                id,
+                opacity: f32::NAN,
+            },
+            EngineError::Document(DocumentError::InvalidOpacity),
+        ),
+    ];
+    for (command, error) in failures {
+        assert_eq!(session.execute(command).unwrap_err(), error);
+        assert_eq!(session.revision(), renamed);
+        assert_eq!(colors(session.document()), original);
+        assert_eq!(session.document().layer_name(id).unwrap(), "Paint");
+        assert_eq!(session.document().opacity(id).unwrap().value(), 1.0);
+        assert_eq!(session.document().layer_ids().count(), 1);
+    }
+
+    session.execute(Command::Redo).unwrap();
+    assert_eq!(session.document().opacity(id).unwrap().value(), 0.5);
+    session.execute(Command::Undo).unwrap();
+    assert_eq!(session.revision(), renamed);
+    assert_eq!(session.document().layer_name(id).unwrap(), "Paint");
+    session.execute(Command::Undo).unwrap();
+    assert_eq!(session.document().layer_name(id).unwrap(), "Layer 1");
+    assert_eq!(colors(session.document()), original);
+}
+
+#[test]
+fn move_layer_changes_the_composite_and_undo_restores_it() {
+    let mut document = Document::new(1, 1).unwrap();
+    let bottom = only_id(&document);
+    document
+        .set_pixel(bottom, 0, 0, rgba(255, 0, 0, 255))
+        .unwrap();
+    let top = document.add_layer();
+    document.set_pixel(top, 0, 0, rgba(0, 0, 255, 255)).unwrap();
+    let mut session = Session::new(document);
+    assert_eq!(composite_pixel(session.document()), [0, 0, 255, 255]);
+
+    session
+        .execute(Command::MoveLayer { id: top, index: 0 })
+        .unwrap();
+    assert_eq!(layer_ids(session.document()), vec![top, bottom]);
+    assert_eq!(composite_pixel(session.document()), [255, 0, 0, 255]);
+
+    session.execute(Command::Undo).unwrap();
+    assert_eq!(layer_ids(session.document()), vec![bottom, top]);
+    assert_eq!(composite_pixel(session.document()), [0, 0, 255, 255]);
+}
+
+#[test]
+fn layer_edits_without_new_pixels_stay_undoable_at_budget_zero() {
+    let mut session = Session::with_history_budget(square(), 0);
+    let id = only_id(session.document());
+    session
+        .execute(Command::RenameLayer {
+            id,
+            name: "A".into(),
+        })
+        .unwrap();
+    session
+        .execute(Command::RenameLayer {
+            id,
+            name: "B".into(),
+        })
+        .unwrap();
+    session
+        .execute(Command::SetLayerOpacity { id, opacity: 0.25 })
+        .unwrap();
+    session
+        .execute(Command::SetLayerOpacity { id, opacity: 0.5 })
+        .unwrap();
+
+    session.execute(Command::Undo).unwrap();
+    assert_eq!(session.document().opacity(id).unwrap().value(), 0.25);
+    session.execute(Command::Undo).unwrap();
+    assert_eq!(session.document().opacity(id).unwrap().value(), 1.0);
+    assert_eq!(session.document().layer_name(id).unwrap(), "B");
+    session.execute(Command::Undo).unwrap();
+    assert_eq!(session.document().layer_name(id).unwrap(), "A");
+    session.execute(Command::Undo).unwrap();
+    assert_eq!(session.document().layer_name(id).unwrap(), "Layer 1");
+
+    session
+        .execute(Command::Resize {
+            width: 1,
+            height: 1,
+        })
+        .unwrap();
+    assert_eq!(
+        session.execute(Command::Undo).unwrap_err(),
+        EngineError::EmptyHistory
+    );
+    assert_eq!(
+        (session.document().width(), session.document().height()),
+        (1, 1)
+    );
+}
+
+#[test]
+fn command_from_json_round_trips_layer_commands() {
+    let id = LayerId::from_raw(4);
+    let commands = [
+        Command::AddLayer,
+        Command::DeleteLayer { id },
+        Command::DuplicateLayer { id },
+        Command::RenameLayer {
+            id,
+            name: "Sky".into(),
+        },
+        Command::MoveLayer { id, index: 2 },
+        Command::SetLayerVisibility { id, visible: false },
+        Command::SetLayerOpacity { id, opacity: 0.5 },
+    ];
+    for command in commands {
+        let json = serde_json::to_string(&command).unwrap();
+        assert_eq!(command_from_json(&json).unwrap(), command, "{json}");
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        if value.get("id").is_some() {
+            assert!(value["id"].is_number(), "{json}");
+        }
+        if value.get("index").is_some() {
+            assert!(value["index"].is_u64(), "{json}");
+        }
+    }
+    assert!(matches!(
+        command_from_json(r#"{"type":"rename_layer","id":4,"name":"Sky","extra":true}"#),
+        Err(EngineError::InvalidCommand(_))
+    ));
+}
+
+#[test]
+fn hiding_a_layer_exports_the_visible_stack_and_keeps_hidden_pixels() {
+    let mut document = Document::new(1, 1).unwrap();
+    let bottom = only_id(&document);
+    document
+        .set_pixel(bottom, 0, 0, rgba(255, 0, 0, 255))
+        .unwrap();
+    let top = document.add_layer();
+    let blue = rgba(0, 0, 255, 255);
+    document.set_pixel(top, 0, 0, blue).unwrap();
+
+    let mut session = Session::new(document.clone());
+    session
+        .execute(Command::SetLayerVisibility {
+            id: top,
+            visible: false,
+        })
+        .unwrap();
+    let mut other = Session::new(document);
+    other
+        .execute(Command::SetLayerVisibility {
+            id: top,
+            visible: false,
+        })
+        .unwrap();
+    assert_eq!(
+        png_bytes(session.document()).unwrap(),
+        png_bytes(other.document()).unwrap()
+    );
+    assert_eq!(session.document().pixel(top, 0, 0).unwrap(), Some(blue));
+    assert_eq!(composite_pixel(session.document()), [255, 0, 0, 255]);
 }
