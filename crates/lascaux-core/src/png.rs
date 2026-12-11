@@ -182,6 +182,7 @@ fn size_error(error: DocumentError) -> PngError {
         DocumentError::TooManyPixels => PngError::TooManyPixels,
         DocumentError::InvalidOpacity
         | DocumentError::InvalidRadius
+        | DocumentError::ExcessiveBlur
         | DocumentError::MissingLayer
         | DocumentError::OutsideCanvas
         | DocumentError::LastLayer

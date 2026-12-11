@@ -383,3 +383,76 @@ fn gaussian_blur_rejects_a_bad_radius() {
         assert_eq!(doc.height(), 2);
     }
 }
+
+#[test]
+fn gaussian_blur_rejects_an_extreme_finite_radius_without_changing_pixels() {
+    let written = px(9, 8, 7, 6);
+    let mut doc = Document::new(2, 2).unwrap();
+    let id = doc.layer_ids().next().unwrap();
+    doc.set_pixel(id, 0, 1, written).unwrap();
+    doc.set_opacity(id, Opacity::new(0.5).unwrap()).unwrap();
+
+    for radius in [65_537.0, 1.0e20, f32::MAX] {
+        let error = gaussian_blur(&doc, radius).unwrap_err();
+        assert_eq!(error, DocumentError::ExcessiveBlur, "radius {radius}");
+        assert_eq!(doc.pixel(id, 0, 1).unwrap(), Some(written));
+        assert_eq!(doc.opacity(id).unwrap().value(), 0.5);
+        assert_eq!(doc.width(), 2);
+        assert_eq!(doc.height(), 2);
+    }
+}
+
+#[test]
+fn gaussian_blur_rejects_when_pixels_or_layers_make_the_work_too_large() {
+    let mut small = Document::new(64, 64).unwrap();
+    let small_id = small.layer_ids().next().unwrap();
+    small
+        .set_pixel(small_id, 32, 32, px(255, 0, 0, 255))
+        .unwrap();
+    let blurred = gaussian_blur(&small, 32.0).unwrap();
+    assert_ne!(
+        blurred.pixel(small_id, 32, 32).unwrap(),
+        Some(px(255, 0, 0, 255))
+    );
+    assert_eq!(
+        small.pixel(small_id, 32, 32).unwrap(),
+        Some(px(255, 0, 0, 255))
+    );
+    assert_eq!(
+        small.pixel(small_id, 31, 32).unwrap(),
+        Some(Rgba::TRANSPARENT)
+    );
+
+    let wide = Document::new(2048, 2048).unwrap();
+    let wide_id = wide.layer_ids().next().unwrap();
+    assert_eq!(
+        gaussian_blur(&wide, 32.0).unwrap_err(),
+        DocumentError::ExcessiveBlur
+    );
+    assert_eq!(wide.pixel(wide_id, 0, 0).unwrap(), Some(Rgba::TRANSPARENT));
+
+    let mut stacked = Document::new(64, 64).unwrap();
+    let bottom = stacked.layer_ids().next().unwrap();
+    stacked.set_pixel(bottom, 1, 1, px(4, 5, 6, 7)).unwrap();
+    for _ in 0..511 {
+        stacked.add_layer();
+    }
+    assert_eq!(stacked.layer_ids().count(), 512);
+    assert_eq!(
+        gaussian_blur(&stacked, 32.0).unwrap_err(),
+        DocumentError::ExcessiveBlur
+    );
+    assert_eq!(stacked.pixel(bottom, 1, 1).unwrap(), Some(px(4, 5, 6, 7)));
+}
+
+#[test]
+fn gaussian_blur_runs_the_largest_supported_radius_on_a_small_canvas() {
+    let mut doc = Document::new(2, 2).unwrap();
+    let id = doc.layer_ids().next().unwrap();
+    doc.set_pixel(id, 0, 0, px(255, 0, 0, 255)).unwrap();
+    let blurred = gaussian_blur(&doc, 65_536.0).unwrap();
+    assert_eq!(blurred.width(), 2);
+    assert_eq!(blurred.height(), 2);
+    assert_eq!(doc.pixel(id, 0, 0).unwrap(), Some(px(255, 0, 0, 255)));
+    assert!(blurred.pixel(id, 1, 1).unwrap().unwrap().r > 0);
+}

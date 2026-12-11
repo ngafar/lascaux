@@ -17,6 +17,8 @@ pub enum DocumentError {
     InvalidOpacity,
     #[error("blur radius must be finite and at least 0.0")]
     InvalidRadius,
+    #[error("blur is too large to run")]
+    ExcessiveBlur,
     #[error("layer id is not in this document")]
     MissingLayer,
     #[error("coordinate is outside the canvas")]
@@ -517,11 +519,19 @@ pub fn rotate_clockwise(document: &Document, quarter_turns: u32) -> Document {
     })
 }
 
+const MAX_BLUR_RADIUS: f32 = 65_536.0;
+const MAX_BLUR_SAMPLES: u64 = 256_000_000;
+const BLUR_PASSES: u64 = 2;
+
 /// Returns a new document with every layer blurred by a Gaussian of `radius` pixels.
 ///
 /// `NaN`, infinities, and negative values return [`DocumentError::InvalidRadius`].
+/// A radius above 65_536, or more than 256_000_000 kernel samples across both
+/// passes and every layer, returns [`DocumentError::ExcessiveBlur`] before a
+/// buffer is allocated.
 /// Radius 0 keeps the pixels. A positive radius uses `sigma = radius / 3`
-/// and a normalized kernel. Samples past the edge repeat the edge pixel.
+/// and a normalized kernel of `ceil(radius)` pixels on each side. Samples past
+/// the edge repeat the edge pixel.
 /// Each channel is rounded to the nearest `u8` and clamped to 0 through 255.
 /// Layer ids, names, visibility, opacity, and stack order stay the same.
 /// The input document is unchanged.
@@ -532,6 +542,7 @@ pub fn gaussian_blur(document: &Document, radius: f32) -> Result<Document, Docum
     if radius == 0.0 {
         return Ok(document.clone());
     }
+    ensure_blur_budget(document, radius)?;
     let weights = gaussian_weights(radius);
     let width = document.width.get();
     let height = document.height.get();
@@ -644,10 +655,27 @@ fn rotate_pixels(src: &[Rgba], src_width: u32, src_height: u32, turns: u32) -> V
     dst
 }
 
+fn ensure_blur_budget(document: &Document, radius: f32) -> Result<(), DocumentError> {
+    if radius > MAX_BLUR_RADIUS {
+        return Err(DocumentError::ExcessiveBlur);
+    }
+    let half = radius.ceil() as u64;
+    let taps = half * 2 + 1;
+    let layers = u64::try_from(document.layers.len()).map_err(|_| DocumentError::ExcessiveBlur)?;
+    let samples = u64::from(document.width.get())
+        .checked_mul(u64::from(document.height.get()))
+        .and_then(|pixels| pixels.checked_mul(layers))
+        .and_then(|pixels| pixels.checked_mul(taps))
+        .and_then(|pixels| pixels.checked_mul(BLUR_PASSES))
+        .ok_or(DocumentError::ExcessiveBlur)?;
+    if samples > MAX_BLUR_SAMPLES {
+        return Err(DocumentError::ExcessiveBlur);
+    }
+    Ok(())
+}
+
 fn gaussian_weights(radius: f32) -> Vec<f32> {
-    // Cap the support so a huge finite radius cannot allocate an unbounded kernel.
-    const MAX_HALF: f32 = 65_536.0;
-    let half = radius.ceil().min(MAX_HALF) as usize;
+    let half = radius.ceil() as usize;
     let sigma = radius / 3.0;
     let two_sigma_sq = 2.0 * sigma * sigma;
     let mut weights = Vec::with_capacity(half * 2 + 1);
