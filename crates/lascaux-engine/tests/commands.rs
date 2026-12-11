@@ -251,6 +251,44 @@ fn invalid_degrees_and_radius_leave_document_and_history() {
 }
 
 #[test]
+fn an_excessive_blur_leaves_document_and_history() {
+    let mut session = Session::new(square());
+    session
+        .execute(Command::Resize {
+            width: 3,
+            height: 5,
+        })
+        .unwrap();
+    let wide = colors(session.document());
+    let revision = session.revision();
+
+    for radius in [65_537.0, 1.0e20, f32::MAX] {
+        assert_eq!(
+            session
+                .execute(Command::GaussianBlur { radius })
+                .unwrap_err(),
+            EngineError::Document(DocumentError::ExcessiveBlur),
+            "radius {radius}"
+        );
+        assert_eq!(session.revision(), revision);
+        assert_eq!(colors(session.document()), wide);
+        assert_eq!(
+            (session.document().width(), session.document().height()),
+            (3, 5)
+        );
+    }
+
+    session.execute(Command::Undo).unwrap();
+    assert_eq!(
+        (session.document().width(), session.document().height()),
+        (2, 2)
+    );
+    session.execute(Command::Redo).unwrap();
+    assert_eq!(colors(session.document()), wide);
+    assert_eq!(session.revision(), revision);
+}
+
+#[test]
 fn resize_after_undo_discards_redo() {
     let mut session = Session::new(square());
     let original = colors(session.document());

@@ -17,6 +17,8 @@ pub enum DocumentError {
     InvalidOpacity,
     #[error("blur radius must be finite and at least 0.0")]
     InvalidRadius,
+    #[error("blur is too large to run")]
+    ExcessiveBlur,
     #[error("layer id is not in this document")]
     MissingLayer,
     #[error("coordinate is outside the canvas")]

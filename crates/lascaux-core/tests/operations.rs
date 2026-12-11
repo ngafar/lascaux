@@ -383,3 +383,21 @@ fn gaussian_blur_rejects_a_bad_radius() {
         assert_eq!(doc.height(), 2);
     }
 }
+
+#[test]
+fn gaussian_blur_rejects_an_extreme_finite_radius_without_changing_pixels() {
+    let written = px(9, 8, 7, 6);
+    let mut doc = Document::new(2, 2).unwrap();
+    let id = doc.layer_ids().next().unwrap();
+    doc.set_pixel(id, 0, 1, written).unwrap();
+    doc.set_opacity(id, Opacity::new(0.5).unwrap()).unwrap();
+
+    for radius in [65_537.0, 1.0e20, f32::MAX] {
+        let error = gaussian_blur(&doc, radius).unwrap_err();
+        assert_eq!(error, DocumentError::ExcessiveBlur, "radius {radius}");
+        assert_eq!(doc.pixel(id, 0, 1).unwrap(), Some(written));
+        assert_eq!(doc.opacity(id).unwrap().value(), 0.5);
+        assert_eq!(doc.width(), 2);
+        assert_eq!(doc.height(), 2);
+    }
+}
