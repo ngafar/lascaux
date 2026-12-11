@@ -7,9 +7,10 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use lascaux_engine::{
-    Command, EngineError, PngError, Session, command_from_json, document_from_png, png_bytes,
+    Command, Document, EngineError, PngError, Session, command_from_json, document_from_png,
+    png_bytes,
 };
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -76,6 +77,11 @@ enum CliCommand {
     Run {
         workflow: PathBuf,
     },
+    Layers {
+        input: PathBuf,
+        #[arg(long)]
+        command: Vec<String>,
+    },
 }
 
 struct Workflow {
@@ -121,6 +127,7 @@ fn run() -> Result<(), CliError> {
             edit_png(&input, vec![command], &output)
         }
         CliCommand::Run { workflow } => run_workflow(&workflow),
+        CliCommand::Layers { input, command } => list_layers(&input, command),
     }
 }
 
@@ -168,6 +175,37 @@ fn required_str<'a>(fields: &'a Map<String, Value>, key: &str) -> Result<&'a str
         .get(key)
         .and_then(Value::as_str)
         .ok_or_else(|| CliError::Workflow(format!("{key} must be a string")))
+}
+
+fn list_layers(input: &Path, commands: Vec<String>) -> Result<(), CliError> {
+    let mut parsed = Vec::with_capacity(commands.len());
+    for command in commands {
+        parsed.push(command_from_json(&command)?);
+    }
+    let bytes = fs::read(input).map_err(|source| CliError::Read {
+        path: input.to_path_buf(),
+        source,
+    })?;
+    let mut session = Session::new(document_from_png(&bytes)?);
+    for command in parsed {
+        session.execute(command)?;
+    }
+    println!("{}", layer_listing(session.document())?);
+    Ok(())
+}
+
+fn layer_listing(document: &Document) -> Result<String, CliError> {
+    let mut layers = Vec::new();
+    for (index, id) in document.layer_ids().enumerate() {
+        layers.push(json!({
+            "id": id.raw(),
+            "name": document.layer_name(id).map_err(EngineError::from)?,
+            "visible": document.is_visible(id).map_err(EngineError::from)?,
+            "opacity": document.opacity(id).map_err(EngineError::from)?.value(),
+            "index": index,
+        }));
+    }
+    Ok(serde_json::to_string(&json!({ "layers": layers })).expect("layer listing is json"))
 }
 
 fn edit_png(input: &Path, commands: Vec<Command>, output: &Path) -> Result<(), CliError> {
