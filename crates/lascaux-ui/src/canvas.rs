@@ -171,6 +171,8 @@ pub(crate) struct Canvas {
 
 struct DocumentTexture {
     revision: Revision,
+    /// `handle` shows a stroke preview, not the pixels of `revision`.
+    preview: bool,
     handle: egui::TextureHandle,
 }
 
@@ -262,9 +264,14 @@ impl Canvas {
             ..egui::TextureOptions::NEAREST
         };
         let texture = match &mut self.texture {
-            Some(texture) if preview.is_none() && texture.revision == revision => texture,
+            Some(texture)
+                if preview.is_none() && !texture.preview && texture.revision == revision =>
+            {
+                texture
+            }
             Some(texture) => {
                 texture.handle.set(document_image(shown), options);
+                texture.preview = preview.is_some();
                 if preview.is_none() {
                     texture.revision = revision;
                 }
@@ -272,12 +279,34 @@ impl Canvas {
             }
             None => self.texture.insert(DocumentTexture {
                 revision,
+                preview: preview.is_some(),
                 handle: ui
                     .ctx()
                     .load_texture("document", document_image(shown), options),
             }),
         };
         let texture = texture.handle.id();
+
+        let document_rect = view
+            .document_to_screen(screen)
+            .mul_rect(Rect::from_min_size(Pos2::ZERO, size));
+        let visible = document_rect.intersect(rect);
+        if visible.is_positive() {
+            let from = visible.min - document_rect.min;
+            let to = visible.max - document_rect.min;
+            let painter = ui.painter_at(rect);
+            let checkerboard = self
+                .checkerboard
+                .get_or_insert_with(|| checkerboard(ui.ctx()));
+            let tile = CHECKER_CELL_POINTS * CHECKER_TEXELS as f32;
+            let cells = Rect::from_min_max((from / tile).to_pos2(), (to / tile).to_pos2());
+            painter.image(checkerboard.id(), visible, cells, egui::Color32::WHITE);
+            let uv = Rect::from_min_max(
+                (from / document_rect.size()).to_pos2(),
+                (to / document_rect.size()).to_pos2(),
+            );
+            painter.image(texture, visible, uv, egui::Color32::WHITE);
+        }
 
         if response.hovered() || response.dragged() {
             match tool {
@@ -300,27 +329,6 @@ impl Canvas {
                 Tool::Zoom if alt => ui.ctx().set_cursor_icon(egui::CursorIcon::ZoomOut),
                 Tool::Zoom => ui.ctx().set_cursor_icon(egui::CursorIcon::ZoomIn),
             }
-        }
-
-        let document_rect = view
-            .document_to_screen(screen)
-            .mul_rect(Rect::from_min_size(Pos2::ZERO, size));
-        let visible = document_rect.intersect(rect);
-        if visible.is_positive() {
-            let from = visible.min - document_rect.min;
-            let to = visible.max - document_rect.min;
-            let painter = ui.painter_at(rect);
-            let checkerboard = self
-                .checkerboard
-                .get_or_insert_with(|| checkerboard(ui.ctx()));
-            let tile = CHECKER_CELL_POINTS * CHECKER_TEXELS as f32;
-            let cells = Rect::from_min_max((from / tile).to_pos2(), (to / tile).to_pos2());
-            painter.image(checkerboard.id(), visible, cells, egui::Color32::WHITE);
-            let uv = Rect::from_min_max(
-                (from / document_rect.size()).to_pos2(),
-                (to / document_rect.size()).to_pos2(),
-            );
-            painter.image(texture, visible, uv, egui::Color32::WHITE);
         }
 
         CanvasOutput {

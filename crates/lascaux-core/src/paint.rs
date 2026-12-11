@@ -23,6 +23,15 @@ pub struct Stroke {
     pub points: Vec<[f32; 2]>,
 }
 
+/// Largest brush diameter, in document pixels.
+const MAX_DIAMETER: f32 = 8_192.0;
+/// Largest accepted sample list. A longer list is rejected before rasterization.
+const MAX_POINTS: usize = 100_000;
+/// Interpolated dab positions, including repeated samples.
+const MAX_STAMPS: usize = 250_000;
+/// Pixel visits while testing stamps. Overlapping stamps count again.
+const MAX_STAMP_VISITS: u64 = 256_000_000;
+
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum PaintError {
     #[error(transparent)]
@@ -35,6 +44,8 @@ pub enum PaintError {
     InvalidPoint,
     #[error("brush stroke needs a color")]
     MissingColor,
+    #[error("stroke is too large to paint")]
+    ExcessiveStroke,
 }
 
 /// Paints `stroke` onto its layer and returns the new document.
@@ -46,12 +57,21 @@ pub enum PaintError {
 /// Brush uses source-over. Eraser scales pixel alpha by `1 - opacity` and
 /// clears the pixel when the alpha lands on 0.
 /// The input document is unchanged. Other layers keep their buffers.
+/// A brush wider than 8192 pixels, more than 100_000 samples, non-finite
+/// geometry, or too much stamp work returns [`PaintError::ExcessiveStroke`]
+/// before any pixel buffer is allocated.
 pub fn paint_stroke(document: &Document, stroke: &Stroke) -> Result<Option<Document>, PaintError> {
     if !(stroke.diameter.is_finite() && stroke.diameter > 0.0) {
         return Err(PaintError::InvalidSize);
     }
+    if stroke.diameter > MAX_DIAMETER {
+        return Err(PaintError::ExcessiveStroke);
+    }
     if stroke.points.is_empty() {
         return Err(PaintError::EmptyStroke);
+    }
+    if stroke.points.len() > MAX_POINTS {
+        return Err(PaintError::ExcessiveStroke);
     }
     if stroke
         .points
@@ -71,17 +91,20 @@ pub fn paint_stroke(document: &Document, stroke: &Stroke) -> Result<Option<Docum
     let width = document.width();
     let height = document.height();
     let radius = stroke.diameter * 0.5;
-    let centers = stamp_centers(&stroke.points, width, height, radius);
+    let centers = stamp_centers(&stroke.points, width, height, radius)?;
     let Some((origin_x, origin_y, span_x, span_y)) = dirty_rect(width, height, radius, &centers)
     else {
         return Ok(None);
     };
 
+    let cells = span_x
+        .checked_mul(span_y)
+        .ok_or(PaintError::ExcessiveStroke)?;
     let mut mask = Mask {
         origin_x,
         origin_y,
         span_x,
-        covered: vec![false; span_x * span_y],
+        covered: vec![false; cells],
     };
     for center in &centers {
         stamp(width, height, radius, *center, &mut mask);
@@ -140,40 +163,112 @@ fn erase(pixel: Rgba, opacity: f32) -> Rgba {
     }
 }
 
-fn stamp_centers(points: &[[f32; 2]], width: u32, height: u32, radius: f32) -> Vec<[f32; 2]> {
+struct PlannedStamps {
+    centers: Vec<[f32; 2]>,
+    visits: u64,
+}
+
+fn stamp_centers(
+    points: &[[f32; 2]],
+    width: u32,
+    height: u32,
+    radius: f32,
+) -> Result<Vec<[f32; 2]>, PaintError> {
     let step = stamp_step(radius);
     let margin = clip_margin(radius);
-    let mut centers = Vec::new();
+    let mut planned = PlannedStamps {
+        centers: Vec::new(),
+        visits: 0,
+    };
     if points.len() == 1 {
-        if stamp_bounds(width, height, radius, points[0]).is_some() {
-            centers.push(points[0]);
-        }
-        return centers;
+        push_center(&mut planned, width, height, radius, points[0])?;
+        return Ok(planned.centers);
     }
     for pair in points.windows(2) {
-        let Some((start, end)) =
-            clip_segment(pair[0], pair[1], width as f32, height as f32, margin)
+        let Clipped::Segment { start, end } =
+            clip_segment(pair[0], pair[1], width as f32, height as f32, margin)?
         else {
             continue;
         };
-        push_segment(&mut centers, start, end, step);
+        push_segment(&mut planned, width, height, radius, start, end, step)?;
     }
-    centers
+    Ok(planned.centers)
 }
 
-fn push_segment(centers: &mut Vec<[f32; 2]>, start: [f32; 2], end: [f32; 2], step: f32) {
+fn push_center(
+    planned: &mut PlannedStamps,
+    width: u32,
+    height: u32,
+    radius: f32,
+    center: [f32; 2],
+) -> Result<(), PaintError> {
+    if !center[0].is_finite() || !center[1].is_finite() {
+        return Err(PaintError::ExcessiveStroke);
+    }
+    if planned.centers.len() >= MAX_STAMPS {
+        return Err(PaintError::ExcessiveStroke);
+    }
+    if let Some(bounds) = stamp_bounds(width, height, radius, center) {
+        let area = u64::from(bounds.x1 - bounds.x0) * u64::from(bounds.y1 - bounds.y0);
+        planned.visits = planned
+            .visits
+            .checked_add(area)
+            .ok_or(PaintError::ExcessiveStroke)?;
+        if planned.visits > MAX_STAMP_VISITS {
+            return Err(PaintError::ExcessiveStroke);
+        }
+    }
+    planned.centers.push(center);
+    Ok(())
+}
+
+fn push_segment(
+    planned: &mut PlannedStamps,
+    width: u32,
+    height: u32,
+    radius: f32,
+    start: [f32; 2],
+    end: [f32; 2],
+    step: f32,
+) -> Result<(), PaintError> {
     let delta_x = end[0] - start[0];
     let delta_y = end[1] - start[1];
-    let length = (delta_x * delta_x + delta_y * delta_y).sqrt();
-    centers.push(start);
-    if length == 0.0 {
-        return;
+    if !delta_x.is_finite() || !delta_y.is_finite() {
+        return Err(PaintError::ExcessiveStroke);
     }
-    let steps = (length / step).ceil().max(1.0) as usize;
+    let length_sq = delta_x * delta_x + delta_y * delta_y;
+    if !length_sq.is_finite() {
+        return Err(PaintError::ExcessiveStroke);
+    }
+    let length = length_sq.sqrt();
+    push_center(planned, width, height, radius, start)?;
+    if length == 0.0 {
+        return Ok(());
+    }
+    let steps_f = (length / step).ceil().max(1.0);
+    if !steps_f.is_finite() || steps_f > MAX_STAMPS as f32 {
+        return Err(PaintError::ExcessiveStroke);
+    }
+    let steps = steps_f as usize;
     for index in 1..=steps {
         let t = index as f32 / steps as f32;
-        centers.push([start[0] + delta_x * t, start[1] + delta_y * t]);
+        if !t.is_finite() {
+            return Err(PaintError::ExcessiveStroke);
+        }
+        push_center(
+            planned,
+            width,
+            height,
+            radius,
+            [start[0] + delta_x * t, start[1] + delta_y * t],
+        )?;
     }
+    Ok(())
+}
+
+enum Clipped {
+    Outside,
+    Segment { start: [f32; 2], end: [f32; 2] },
 }
 
 fn clip_segment(
@@ -182,9 +277,12 @@ fn clip_segment(
     width: f32,
     height: f32,
     margin: f32,
-) -> Option<([f32; 2], [f32; 2])> {
+) -> Result<Clipped, PaintError> {
     let delta_x = to[0] - from[0];
     let delta_y = to[1] - from[1];
+    if !delta_x.is_finite() || !delta_y.is_finite() {
+        return Err(PaintError::ExcessiveStroke);
+    }
     let mut enter = 0.0;
     let mut exit = 1.0;
     let edges = [
@@ -194,34 +292,48 @@ fn clip_segment(
         (delta_y, height + margin - from[1]),
     ];
     for (direction, distance) in edges {
-        if !clip_edge(direction, distance, &mut enter, &mut exit) {
-            return None;
+        if !clip_edge(direction, distance, &mut enter, &mut exit)? {
+            return Ok(Clipped::Outside);
         }
     }
-    Some((
-        [from[0] + enter * delta_x, from[1] + enter * delta_y],
-        [from[0] + exit * delta_x, from[1] + exit * delta_y],
-    ))
+    let start = [from[0] + enter * delta_x, from[1] + enter * delta_y];
+    let end = [from[0] + exit * delta_x, from[1] + exit * delta_y];
+    if !start[0].is_finite() || !start[1].is_finite() || !end[0].is_finite() || !end[1].is_finite()
+    {
+        return Err(PaintError::ExcessiveStroke);
+    }
+    Ok(Clipped::Segment { start, end })
 }
 
-fn clip_edge(direction: f32, distance: f32, enter: &mut f32, exit: &mut f32) -> bool {
+fn clip_edge(
+    direction: f32,
+    distance: f32,
+    enter: &mut f32,
+    exit: &mut f32,
+) -> Result<bool, PaintError> {
+    if !direction.is_finite() || !distance.is_finite() {
+        return Err(PaintError::ExcessiveStroke);
+    }
     if direction == 0.0 {
-        return distance >= 0.0;
+        return Ok(distance >= 0.0);
     }
     let t = distance / direction;
+    if !t.is_finite() {
+        return Err(PaintError::ExcessiveStroke);
+    }
     if direction < 0.0 {
         if t > *exit {
-            return false;
+            return Ok(false);
         }
         if t > *enter {
             *enter = t;
         }
     } else if t < *enter {
-        return false;
+        return Ok(false);
     } else if t < *exit {
         *exit = t;
     }
-    true
+    Ok(true)
 }
 
 fn dirty_rect(

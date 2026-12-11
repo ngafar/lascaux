@@ -2449,4 +2449,40 @@ mod tests {
             .unwrap();
         assert_eq!(current(&app), snapshot(expected.document()));
     }
+
+    #[test]
+    fn cancelling_a_stroke_restores_the_committed_texture() {
+        let (mut app, _platform) = placed_app();
+        press(&mut app, egui::Key::B, egui::Modifiers::NONE);
+        let original = document_pixels(app.session.document());
+        let revision = app.session.revision();
+        let before = current(&app);
+        let center = placement(&app).1.rect.center();
+        let to = center + egui::vec2(140.0, -36.0);
+
+        send(&mut app, vec![egui::Event::PointerMoved(center)]);
+        send(&mut app, vec![button(center, true)]);
+        let preview = send(&mut app, vec![egui::Event::PointerMoved(to)]);
+        assert_ne!(preview, vec![original.clone()]);
+        assert!(!preview.is_empty(), "the stroke paints the preview texture");
+        assert_eq!(app.session.revision(), revision);
+        assert_eq!(current(&app), before);
+
+        let restored = send(
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::H,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert_eq!(app.canvas.tool(), Tool::Hand);
+        assert!(!app.painting.is_drawing());
+        assert_eq!(restored, vec![original]);
+        assert_eq!(app.session.revision(), revision);
+        assert_eq!(current(&app), before);
+        assert_eq!(frame_uploads(&mut app), []);
+    }
 }

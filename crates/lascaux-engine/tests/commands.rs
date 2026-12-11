@@ -1242,3 +1242,37 @@ fn paint_stroke_json_round_trips_and_rejects_a_brush_without_color() {
     );
     assert_eq!(session.revision(), revision);
 }
+
+#[test]
+fn an_excessive_stroke_does_not_change_history() {
+    let mut session = Session::new(Document::new(4, 1).unwrap());
+    let id = only_id(session.document());
+    let revision = session.revision();
+    let pixels = png_bytes(session.document()).unwrap();
+
+    let mut huge = paint(id, StrokeTool::Brush, vec![[0.5, 0.5]]);
+    let Command::PaintStroke { size, .. } = &mut huge else {
+        panic!("paint");
+    };
+    *size = 9_000.0;
+    assert_eq!(
+        session.execute(huge).unwrap_err(),
+        EngineError::Paint(PaintError::ExcessiveStroke)
+    );
+
+    let mut many = paint(id, StrokeTool::Brush, vec![[0.5, 0.5]; 100_001]);
+    let Command::PaintStroke { size, .. } = &mut many else {
+        panic!("paint");
+    };
+    *size = 4.0;
+    assert_eq!(
+        session.execute(many).unwrap_err(),
+        EngineError::Paint(PaintError::ExcessiveStroke)
+    );
+    assert_eq!(session.revision(), revision);
+    assert_eq!(png_bytes(session.document()).unwrap(), pixels);
+    assert_eq!(
+        session.execute(Command::Undo).unwrap_err(),
+        EngineError::EmptyHistory
+    );
+}

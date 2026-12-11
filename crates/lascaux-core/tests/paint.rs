@@ -191,3 +191,61 @@ fn invalid_strokes_fail_before_changing_pixels() {
     );
     assert_pixel(&document, id, 0, 0, Rgba::TRANSPARENT);
 }
+
+#[test]
+fn an_excessive_stroke_fails_before_changing_pixels() {
+    let (document, id) = solid(4, 1, Rgba::TRANSPARENT);
+    let mut huge = stroke(id, StrokeTool::Brush, vec![[0.5, 0.5]]);
+    huge.diameter = 8_193.0;
+    assert_eq!(
+        paint_stroke(&document, &huge).unwrap_err(),
+        PaintError::ExcessiveStroke
+    );
+
+    let mut many = stroke(id, StrokeTool::Brush, vec![[0.5, 0.5]; 100_001]);
+    many.diameter = 4.0;
+    assert_eq!(
+        paint_stroke(&document, &many).unwrap_err(),
+        PaintError::ExcessiveStroke
+    );
+
+    let overflow = stroke(
+        id,
+        StrokeTool::Brush,
+        vec![[f32::MAX, 0.5], [f32::MIN, 0.5]],
+    );
+    assert_eq!(
+        paint_stroke(&document, &overflow).unwrap_err(),
+        PaintError::ExcessiveStroke
+    );
+
+    let wide = Document::new(200_000, 1).unwrap();
+    let wide_id = wide.layer_ids().next().unwrap();
+    let long = stroke(
+        wide_id,
+        StrokeTool::Brush,
+        vec![[0.5, 0.5], [199_999.5, 0.5]],
+    );
+    assert_eq!(
+        paint_stroke(&wide, &long).unwrap_err(),
+        PaintError::ExcessiveStroke
+    );
+
+    let canvas = Document::new(256, 256).unwrap();
+    let canvas_id = canvas.layer_ids().next().unwrap();
+    let mut heavy = stroke(canvas_id, StrokeTool::Brush, vec![[10.0, 10.0]; 4_000]);
+    heavy.diameter = 8_192.0;
+    assert_eq!(
+        paint_stroke(&canvas, &heavy).unwrap_err(),
+        PaintError::ExcessiveStroke
+    );
+
+    let mut covered = stroke(canvas_id, StrokeTool::Brush, vec![[10.0, 10.0]]);
+    covered.diameter = 8_192.0;
+    let painted = paint_stroke(&canvas, &covered).unwrap().unwrap();
+    assert_pixel(&painted, canvas_id, 0, 0, px(255, 0, 0, 255));
+    assert_pixel(&painted, canvas_id, 255, 255, px(255, 0, 0, 255));
+    assert_pixel(&document, id, 0, 0, Rgba::TRANSPARENT);
+    assert_pixel(&wide, wide_id, 0, 0, Rgba::TRANSPARENT);
+    assert_pixel(&canvas, canvas_id, 10, 10, Rgba::TRANSPARENT);
+}
