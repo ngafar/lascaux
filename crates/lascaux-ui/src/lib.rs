@@ -1,11 +1,13 @@
 //! Editor window for Lascaux.
 //!
-//! The window shows the current document. Resize, rotate, blur, undo, and redo
+//! The window shows the current document. Resize, rotate, blur, layer edits, undo, and redo
 //! call [`Session::execute`]. New and Open replace the document and its history.
+//! The active layer belongs to the window. Choosing a layer leaves the session unchanged.
 //! Open and Export reach files through the shell's [`Platform`].
 
 mod canvas;
 mod dialogs;
+mod layers;
 mod menu;
 mod options;
 mod panels;
@@ -16,7 +18,9 @@ mod toolbar;
 use std::mem::replace;
 use std::sync::mpsc;
 
-use lascaux_engine::{Command, Document, Revision, Rgba, Session, document_from_png, png_bytes};
+use lascaux_engine::{
+    Command, Document, LayerId, Revision, Rgba, Session, document_from_png, png_bytes,
+};
 
 use canvas::Canvas;
 pub(crate) use dialogs::{Discard, Modal};
@@ -32,6 +36,12 @@ struct LascauxApp {
     /// Revision last opened, created, or exported. Any other revision is unsaved.
     saved: Revision,
     status: String,
+    /// Layer the window is editing. Not stored in the document.
+    active: LayerId,
+    /// Name typed for [`Self::active`], kept until Enter or until the field loses focus.
+    name_draft: Option<String>,
+    /// Opacity slider value while it is being edited. The document changes on release.
+    opacity_draft: Option<f32>,
     canvas: Canvas,
     file_task: Option<FileTask>,
     modal: Modal,
@@ -51,6 +61,7 @@ impl LascauxApp {
     fn new(platform: Box<dyn Platform>, ctx: egui::Context) -> Self {
         let session = Session::new(startup_document());
         let saved = session.revision();
+        let active = top_layer(session.document());
         let (sender, events) = mpsc::channel();
         Self {
             session,
@@ -58,6 +69,9 @@ impl LascauxApp {
             file_name: UNTITLED.to_string(),
             saved,
             status: String::new(),
+            active,
+            name_draft: None,
+            opacity_draft: None,
             canvas: Canvas::new(),
             file_task: None,
             modal: Modal::None,
@@ -90,9 +104,132 @@ impl LascauxApp {
 
     fn execute(&mut self, command: Command) {
         match self.session.execute(command) {
-            Ok(()) => self.status.clear(),
+            Ok(()) => {
+                self.status.clear();
+                self.ensure_active();
+            }
             Err(error) => self.status = error.to_string(),
         }
+    }
+
+    fn ensure_active(&mut self) {
+        if self
+            .session
+            .document()
+            .layer_ids()
+            .any(|id| id == self.active)
+        {
+            return;
+        }
+        self.active = top_layer(self.session.document());
+        self.clear_drafts();
+    }
+
+    fn clear_drafts(&mut self) {
+        self.name_draft = None;
+        self.opacity_draft = None;
+    }
+
+    fn select_layer(&mut self, id: LayerId) {
+        if !self.session.document().layer_ids().any(|layer| layer == id) {
+            return;
+        }
+        if self.active != id {
+            self.clear_drafts();
+            self.active = id;
+        }
+    }
+
+    fn add_layer(&mut self) {
+        let before: Vec<LayerId> = self.session.document().layer_ids().collect();
+        self.clear_drafts();
+        self.execute(Command::AddLayer);
+        let Some(added) = self
+            .session
+            .document()
+            .layer_ids()
+            .find(|id| !before.contains(id))
+        else {
+            return;
+        };
+        self.active = added;
+    }
+
+    fn duplicate_layer(&mut self) {
+        let source = self.active;
+        let before: Vec<LayerId> = self.session.document().layer_ids().collect();
+        self.clear_drafts();
+        self.execute(Command::DuplicateLayer { id: source });
+        let Some(added) = self
+            .session
+            .document()
+            .layer_ids()
+            .find(|id| !before.contains(id))
+        else {
+            return;
+        };
+        self.active = added;
+    }
+
+    fn delete_layer(&mut self) {
+        let id = self.active;
+        let ids: Vec<LayerId> = self.session.document().layer_ids().collect();
+        let successor = ids.iter().position(|layer| *layer == id).and_then(|index| {
+            ids.get(index + 1).copied().or_else(|| {
+                index
+                    .checked_sub(1)
+                    .and_then(|below| ids.get(below).copied())
+            })
+        });
+        self.clear_drafts();
+        self.execute(Command::DeleteLayer { id });
+        if self.session.document().layer_ids().any(|layer| layer == id) {
+            return;
+        }
+        if let Some(successor) = successor {
+            self.active = successor;
+        }
+    }
+
+    fn rename_layer(&mut self, id: LayerId, name: String) {
+        let Ok(current) = self.session.document().layer_name(id) else {
+            return;
+        };
+        if name == current {
+            self.clear_drafts();
+            return;
+        }
+        self.clear_drafts();
+        self.execute(Command::RenameLayer { id, name });
+    }
+
+    fn move_layer(&mut self, id: LayerId, delta: i32) {
+        let ids: Vec<LayerId> = self.session.document().layer_ids().collect();
+        let Some(index) = ids.iter().position(|layer| *layer == id) else {
+            return;
+        };
+        let Ok(delta) = isize::try_from(delta) else {
+            return;
+        };
+        let Some(target) = index.checked_add_signed(delta) else {
+            return;
+        };
+        if target >= ids.len() {
+            return;
+        }
+        let Ok(index) = u32::try_from(target) else {
+            return;
+        };
+        self.execute(Command::MoveLayer { id, index });
+    }
+
+    fn set_layer_visible(&mut self, id: LayerId, visible: bool) {
+        self.execute(Command::SetLayerVisibility { id, visible });
+    }
+
+    fn set_layer_opacity(&mut self, opacity: f32) {
+        let id = self.active;
+        self.execute(Command::SetLayerOpacity { id, opacity });
     }
 
     fn new_document(&mut self) {
@@ -244,6 +381,8 @@ impl LascauxApp {
 
     fn install(&mut self, document: Document, file_name: String) {
         self.session.replace_document(document);
+        self.active = top_layer(self.session.document());
+        self.clear_drafts();
         self.saved = self.session.revision();
         self.file_name = file_name;
         self.status.clear();
@@ -394,6 +533,10 @@ fn app_creator(platform: Box<dyn Platform>) -> eframe::AppCreator<'static> {
     })
 }
 
+fn top_layer(document: &Document) -> LayerId {
+    document.layer_ids().last().expect("a document has a layer")
+}
+
 fn startup_document() -> Document {
     let mut document = Document::new(4, 4).expect("4 by 4 canvas");
     let id = document.layer_ids().next().expect("one layer");
@@ -442,7 +585,8 @@ mod tests {
     use std::rc::Rc;
 
     use lascaux_engine::{
-        Command, Document, EngineError, PngError, Rgba, Session, document_from_png, png_bytes,
+        Command, Document, DocumentError, EngineError, LayerId, PngError, Rgba, Session,
+        document_from_png, png_bytes,
     };
 
     use super::canvas::{Screen, Tool, View, Viewport};
@@ -1478,5 +1622,254 @@ mod tests {
             egui::vec2(700.0, 420.0),
         );
         assert_eq!(placement(&app).0.zoom(), fixed);
+    }
+
+    fn red_under_blue() -> Document {
+        let mut document = Document::new(1, 1).unwrap();
+        let bottom = document.layer_ids().next().unwrap();
+        document
+            .set_pixel(
+                bottom,
+                0,
+                0,
+                Rgba {
+                    r: 255,
+                    g: 0,
+                    b: 0,
+                    a: 255,
+                },
+            )
+            .unwrap();
+        let top = document.add_layer();
+        document
+            .set_pixel(
+                top,
+                0,
+                0,
+                Rgba {
+                    r: 0,
+                    g: 0,
+                    b: 255,
+                    a: 255,
+                },
+            )
+            .unwrap();
+        document
+    }
+
+    #[test]
+    fn add_layer_selects_the_new_layer_and_undo_restores_one() {
+        let (mut app, _platform) = app();
+        let before = app.session.document().layer_ids().count();
+        let revision = app.session.revision();
+        app.add_layer();
+        assert_eq!(app.session.document().layer_ids().count(), before + 1);
+        assert_eq!(
+            app.active,
+            app.session.document().layer_ids().last().unwrap()
+        );
+        assert_ne!(app.session.revision(), revision);
+        app.undo();
+        assert_eq!(app.session.document().layer_ids().count(), before);
+        assert!(
+            app.session
+                .document()
+                .layer_ids()
+                .any(|id| id == app.active)
+        );
+    }
+
+    #[test]
+    fn duplicate_layer_copies_pixels_and_undo_restores_the_stack() {
+        let (mut app, _platform) = app();
+        let source = app.active;
+        let pixel = app.session.document().pixel(source, 0, 0).unwrap();
+        let before: Vec<_> = app.session.document().layer_ids().collect();
+        app.duplicate_layer();
+        let copy = app.active;
+        assert_ne!(copy, source);
+        assert_eq!(app.session.document().pixel(copy, 0, 0).unwrap(), pixel);
+        let mut expected = before.clone();
+        let index = expected.iter().position(|id| *id == source).unwrap();
+        expected.insert(index + 1, copy);
+        assert_eq!(
+            app.session.document().layer_ids().collect::<Vec<_>>(),
+            expected
+        );
+        app.undo();
+        assert_eq!(
+            app.session.document().layer_ids().collect::<Vec<_>>(),
+            before
+        );
+        assert!(
+            app.session
+                .document()
+                .layer_ids()
+                .any(|id| id == app.active)
+        );
+    }
+
+    #[test]
+    fn rename_layer_undo_and_empty_name() {
+        let (mut app, _platform) = app();
+        let id = app.active;
+        app.rename_layer(id, "Sky".into());
+        assert_eq!(app.session.document().layer_name(id).unwrap(), "Sky");
+        app.undo();
+        assert_eq!(app.session.document().layer_name(id).unwrap(), "Layer 1");
+        app.redo();
+        let revision = app.session.revision();
+        app.rename_layer(id, String::new());
+        assert_eq!(app.session.document().layer_name(id).unwrap(), "Sky");
+        assert_eq!(app.session.revision(), revision);
+        assert_eq!(app.status, DocumentError::EmptyName.to_string());
+    }
+
+    #[test]
+    fn move_layer_changes_order_and_the_composite() {
+        let (mut app, _platform) = app();
+        app.install(red_under_blue(), "colors.png".into());
+        let top = app.active;
+        let bottom = app.session.document().layer_ids().next().unwrap();
+        let blue = app.session.document().composite_rgba8();
+        assert_eq!(&blue[..4], &[0, 0, 255, 255]);
+        app.move_layer(top, -1);
+        assert_eq!(
+            app.session.document().layer_ids().collect::<Vec<_>>(),
+            vec![top, bottom]
+        );
+        assert_eq!(
+            &app.session.document().composite_rgba8()[..4],
+            &[255, 0, 0, 255]
+        );
+        app.undo();
+        assert_eq!(app.session.document().composite_rgba8(), blue);
+    }
+
+    #[test]
+    fn hiding_and_opacity_change_the_composite_and_undo_restores_it() {
+        let (mut app, _platform) = app();
+        let start = app.session.document().composite_rgba8();
+        app.set_layer_visible(app.active, false);
+        assert_ne!(app.session.document().composite_rgba8(), start);
+        app.undo();
+        assert_eq!(app.session.document().composite_rgba8(), start);
+        app.set_layer_opacity(0.4);
+        assert_ne!(app.session.document().composite_rgba8(), start);
+        app.undo();
+        assert_eq!(app.session.document().composite_rgba8(), start);
+    }
+
+    #[test]
+    fn select_layer_leaves_the_session_and_opacity_uploads_once() {
+        let (mut app, _platform) = app();
+        frame_uploads(&mut app);
+        let start = current(&app);
+        app.rotate();
+        app.add_layer();
+        let added = app.active;
+        frame_uploads(&mut app);
+        app.undo();
+        frame_uploads(&mut app);
+
+        let revision = app.session.revision();
+        let unsaved = app.unsaved();
+        let active = app.active;
+        app.select_layer(active);
+        app.select_layer(LayerId::from_raw(u64::MAX));
+        assert_eq!(app.active, active);
+        assert_eq!(app.session.revision(), revision);
+        assert_eq!(app.unsaved(), unsaved);
+        assert_eq!(frame_uploads(&mut app), []);
+
+        app.undo();
+        assert_eq!(current(&app), start);
+        app.redo();
+        app.redo();
+        assert_eq!(app.session.document().layer_ids().last().unwrap(), added);
+
+        let before = app.session.document().composite_rgba8();
+        app.set_layer_opacity(0.4);
+        assert_ne!(app.session.document().composite_rgba8(), before);
+        assert_eq!(
+            frame_uploads(&mut app),
+            [document_pixels(app.session.document())]
+        );
+        assert_eq!(frame_uploads(&mut app), []);
+    }
+
+    #[test]
+    fn delete_selects_the_survivor_and_the_last_layer_stays() {
+        let (mut stacked, _platform) = app();
+        stacked.install(red_under_blue(), "colors.png".into());
+        let survivor = stacked.session.document().layer_ids().next().unwrap();
+        stacked.delete_layer();
+        assert_eq!(
+            stacked.session.document().layer_ids().collect::<Vec<_>>(),
+            vec![survivor]
+        );
+        assert_eq!(stacked.active, survivor);
+
+        let (mut app, _platform) = app();
+        let id = app.active;
+        let revision = app.session.revision();
+        app.delete_layer();
+        assert_eq!(app.status, DocumentError::LastLayer.to_string());
+        assert_eq!(
+            app.session.document().layer_ids().collect::<Vec<_>>(),
+            vec![id]
+        );
+        assert_eq!(app.active, id);
+        assert_eq!(app.session.revision(), revision);
+    }
+
+    #[test]
+    fn new_and_open_select_a_layer_in_the_installed_document() {
+        let (mut app, platform) = app();
+        app.add_layer();
+        app.new_document();
+        set_new_size(&mut app, "5", "2");
+        app.create_document();
+        app.confirm_discard();
+        assert!(
+            app.session
+                .document()
+                .layer_ids()
+                .any(|id| id == app.active)
+        );
+        assert_eq!(app.session.document().layer_ids().count(), 1);
+
+        app.add_layer();
+        open_with(&mut app, &platform, opened("photo.png", photo_png()));
+        app.confirm_discard();
+        assert!(
+            app.session
+                .document()
+                .layer_ids()
+                .any(|id| id == app.active)
+        );
+        assert_eq!(app.session.document().layer_ids().count(), 1);
+    }
+
+    #[test]
+    fn a_long_layer_name_keeps_the_canvas_where_it_was() {
+        let (mut app, _platform) = placed_app();
+        app.rename_layer(app.active, "W".repeat(80));
+        app.add_layer();
+        app.rename_layer(app.active, "M".repeat(80));
+        frame_uploads(&mut app);
+        frame_uploads(&mut app);
+        app.canvas.actual_size(app.session.document());
+        frame_uploads(&mut app);
+        let middle = placement(&app).1.rect.center();
+        assert_near(document_point(&app, middle), egui::pos2(150.0, 100.0));
+    }
+
+    #[test]
+    fn layers_panel_builds_with_two_layers() {
+        let (mut app, _platform) = app();
+        app.add_layer();
+        let _uploads = frame_uploads(&mut app);
+        assert_eq!(app.session.document().layer_ids().count(), 2);
     }
 }

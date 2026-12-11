@@ -5,13 +5,15 @@ use super::canvas::{Canvas, View, zoom_percent};
 
 const RGBA8: &str = "8-bit RGBA";
 
-pub(crate) fn properties(ui: &mut egui::Ui, app: &LascauxApp) {
+pub(crate) fn properties(ui: &mut egui::Ui, app: &mut LascauxApp) {
     ui.take_available_width();
     let marker = if app.unsaved() { "*" } else { "" };
     ui.label(format!("{}{marker}", app.file_name));
     let document = app.session.document();
     ui.label(format!("{} × {}", document.width(), document.height()));
     ui.label(RGBA8);
+    ui.separator();
+    super::layers::show(ui, app);
 }
 
 pub(crate) fn center(ui: &mut egui::Ui, app: &mut LascauxApp) {
