@@ -10,10 +10,24 @@ pub(crate) fn show(app: &mut LascauxApp, ui: &mut egui::Ui) {
         ui.label(match tool {
             Tool::Hand => "Hand",
             Tool::Zoom => "Zoom",
+            Tool::Brush => "Brush",
+            Tool::Eraser => "Eraser",
         });
         if tool == Tool::Zoom {
             fit = ui.button("Fit on Screen").clicked();
             actual = ui.button("Actual Size").clicked();
+        }
+        if matches!(tool, Tool::Brush | Tool::Eraser) {
+            ui.spacing_mut().slider_width = 72.0;
+            ui.add(egui::Slider::new(&mut app.brush.size, 1.0..=128.0).text("Size"));
+            ui.add(
+                egui::Slider::new(&mut app.brush.opacity, 0.0..=1.0)
+                    .text("Opacity")
+                    .max_decimals(2),
+            );
+            if tool == Tool::Brush {
+                ui.color_edit_button_srgb(&mut app.brush.color);
+            }
         }
     });
     if fit {

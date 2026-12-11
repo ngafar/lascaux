@@ -1,7 +1,6 @@
-use lascaux_engine::{Document, Revision};
-
 use super::LascauxApp;
-use super::canvas::{Canvas, View, zoom_percent};
+use super::canvas::{CanvasOutput, PaintInput, View, zoom_percent};
+use super::painting::BrushSettings;
 
 const RGBA8: &str = "8-bit RGBA";
 
@@ -21,13 +20,14 @@ pub(crate) fn center(ui: &mut egui::Ui, app: &mut LascauxApp) {
     let line = ui.text_style_height(&egui::TextStyle::Body);
     let (canvas_rect, status_rect) = available.split_top_bottom_at_y(available.bottom() - line);
     let revision = app.session.revision();
-    let view = paint_canvas(
-        ui,
-        canvas_rect,
-        &mut app.canvas,
-        app.session.document(),
-        revision,
-    );
+    let active = app.active;
+    let enabled = matches!(app.modal, super::Modal::None);
+    let settings = app.brush;
+    let CanvasOutput { view, stroke } =
+        paint_canvas(ui, canvas_rect, app, revision, active, enabled, &settings);
+    if let Some(command) = stroke {
+        app.execute(command);
+    }
     let (width, height) = {
         let document = app.session.document();
         (document.width(), document.height())
@@ -38,12 +38,30 @@ pub(crate) fn center(ui: &mut egui::Ui, app: &mut LascauxApp) {
 fn paint_canvas(
     ui: &mut egui::Ui,
     rect: egui::Rect,
-    canvas: &mut Canvas,
-    document: &Document,
-    revision: Revision,
-) -> Option<View> {
+    app: &mut LascauxApp,
+    revision: lascaux_engine::Revision,
+    active: lascaux_engine::LayerId,
+    enabled: bool,
+    settings: &BrushSettings,
+) -> CanvasOutput {
+    let super::LascauxApp {
+        session,
+        canvas,
+        painting,
+        ..
+    } = app;
     ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-        canvas.show(ui, document, revision)
+        canvas.show(
+            ui,
+            session.document(),
+            revision,
+            PaintInput {
+                active,
+                settings,
+                painting,
+                enabled,
+            },
+        )
     })
     .inner
 }

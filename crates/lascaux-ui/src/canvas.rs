@@ -1,6 +1,20 @@
 use egui::emath::TSTransform;
 use egui::{Pos2, Rect, Vec2};
-use lascaux_engine::{Document, Revision};
+use lascaux_engine::{Document, LayerId, Revision};
+
+use crate::painting::{BrushSettings, Painting, preview_command};
+
+pub(crate) struct PaintInput<'a> {
+    pub active: LayerId,
+    pub settings: &'a BrushSettings,
+    pub painting: &'a mut Painting,
+    pub enabled: bool,
+}
+
+pub(crate) struct CanvasOutput {
+    pub view: Option<View>,
+    pub stroke: Option<lascaux_engine::Command>,
+}
 
 const MIN_DEVICE_PIXELS_PER_DOCUMENT_PIXEL: f32 = 0.01;
 const MAX_DEVICE_PIXELS_PER_DOCUMENT_PIXEL: f32 = 128.0;
@@ -143,6 +157,8 @@ pub(crate) enum Tool {
     #[default]
     Hand,
     Zoom,
+    Brush,
+    Eraser,
 }
 
 pub(crate) struct Canvas {
@@ -197,35 +213,19 @@ impl Canvas {
         ui: &mut egui::Ui,
         document: &Document,
         revision: Revision,
-    ) -> Option<View> {
+        mut paint: PaintInput<'_>,
+    ) -> CanvasOutput {
         let (width, height) = (document.width(), document.height());
         let max_side = ui.ctx().input(|input| input.max_texture_side);
         if width as usize > max_side || height as usize > max_side {
             self.texture = None;
+            paint.painting.cancel();
             ui.label("The document is too large to draw.");
-            return None;
+            return CanvasOutput {
+                view: None,
+                stroke: None,
+            };
         }
-
-        let options = egui::TextureOptions {
-            magnification: egui::TextureFilter::Nearest,
-            minification: egui::TextureFilter::Linear,
-            ..egui::TextureOptions::NEAREST
-        };
-        let texture = match &mut self.texture {
-            Some(texture) if texture.revision == revision => texture,
-            Some(texture) => {
-                texture.handle.set(document_image(document), options);
-                texture.revision = revision;
-                texture
-            }
-            None => self.texture.insert(DocumentTexture {
-                revision,
-                handle: ui
-                    .ctx()
-                    .load_texture("document", document_image(document), options),
-            }),
-        };
-        let texture = texture.handle.id();
 
         let rect = ui.available_rect_before_wrap();
         let screen = Screen {
@@ -236,26 +236,70 @@ impl Canvas {
 
         let (space, alt) =
             ui.input(|input| (input.key_down(egui::Key::Space), input.modifiers.alt));
-        let tool = if space && !ui.ctx().egui_wants_keyboard_input() {
+        let space_hand = space && !ui.ctx().egui_wants_keyboard_input();
+        let tool = if space_hand && !paint.painting.is_drawing() {
             Tool::Hand
         } else {
             self.tool
         };
         let sense = match tool {
-            Tool::Hand => egui::Sense::drag(),
+            Tool::Hand | Tool::Brush | Tool::Eraser => egui::Sense::drag(),
             Tool::Zoom => egui::Sense::click(),
         };
         let response = ui.allocate_rect(rect, sense);
         let size = document_size(document);
         let view = self.navigate(&response, tool, alt, screen, size);
+        let stroke = self.track_stroke(&response, tool, &view, screen, &mut paint);
 
-        if response.hovered() {
-            ui.ctx().set_cursor_icon(match tool {
-                Tool::Hand if response.dragged() => egui::CursorIcon::Grabbing,
-                Tool::Hand => egui::CursorIcon::Grab,
-                Tool::Zoom if alt => egui::CursorIcon::ZoomOut,
-                Tool::Zoom => egui::CursorIcon::ZoomIn,
-            });
+        let preview = stroke
+            .as_ref()
+            .and_then(|command| preview_command(document, command))
+            .or_else(|| paint.painting.preview(document));
+        let shown = preview.as_ref().unwrap_or(document);
+        let options = egui::TextureOptions {
+            magnification: egui::TextureFilter::Nearest,
+            minification: egui::TextureFilter::Linear,
+            ..egui::TextureOptions::NEAREST
+        };
+        let texture = match &mut self.texture {
+            Some(texture) if preview.is_none() && texture.revision == revision => texture,
+            Some(texture) => {
+                texture.handle.set(document_image(shown), options);
+                if preview.is_none() {
+                    texture.revision = revision;
+                }
+                texture
+            }
+            None => self.texture.insert(DocumentTexture {
+                revision,
+                handle: ui
+                    .ctx()
+                    .load_texture("document", document_image(shown), options),
+            }),
+        };
+        let texture = texture.handle.id();
+
+        if response.hovered() || response.dragged() {
+            match tool {
+                Tool::Brush | Tool::Eraser => {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::None);
+                    if let Some(pos) = response.hover_pos().or(response.interact_pointer_pos()) {
+                        let radius = paint.painting.diameter(*paint.settings) * 0.5 * view.zoom()
+                            / screen.pixels_per_point;
+                        ui.painter().circle_stroke(
+                            pos,
+                            radius.max(0.5),
+                            egui::Stroke::new(1.0, egui::Color32::WHITE),
+                        );
+                    }
+                }
+                Tool::Hand if response.dragged() => {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                }
+                Tool::Hand => ui.ctx().set_cursor_icon(egui::CursorIcon::Grab),
+                Tool::Zoom if alt => ui.ctx().set_cursor_icon(egui::CursorIcon::ZoomOut),
+                Tool::Zoom => ui.ctx().set_cursor_icon(egui::CursorIcon::ZoomIn),
+            }
         }
 
         let document_rect = view
@@ -279,7 +323,49 @@ impl Canvas {
             painter.image(texture, visible, uv, egui::Color32::WHITE);
         }
 
-        Some(view)
+        CanvasOutput {
+            view: Some(view),
+            stroke,
+        }
+    }
+
+    fn track_stroke(
+        &self,
+        response: &egui::Response,
+        tool: Tool,
+        view: &View,
+        screen: Screen,
+        paint: &mut PaintInput<'_>,
+    ) -> Option<lascaux_engine::Command> {
+        if !paint.enabled {
+            paint.painting.cancel();
+            return None;
+        }
+        let to_document = view.screen_to_document(screen);
+        let point_at = |pos: Pos2| {
+            let point = to_document.mul_pos(pos);
+            [point.x, point.y]
+        };
+        if response.drag_started_by(egui::PointerButton::Primary)
+            && matches!(tool, Tool::Brush | Tool::Eraser)
+            && !paint.painting.is_drawing()
+            && let Some(pos) = response.interact_pointer_pos()
+        {
+            paint
+                .painting
+                .begin(paint.active, tool, *paint.settings, point_at(pos));
+        }
+        if paint.painting.is_drawing()
+            && response.dragged()
+            && let Some(pos) = response.interact_pointer_pos()
+        {
+            paint.painting.extend(point_at(pos));
+        }
+        if response.drag_stopped_by(egui::PointerButton::Primary) {
+            paint.painting.end()
+        } else {
+            None
+        }
     }
 
     fn navigate(
@@ -306,7 +392,7 @@ impl Canvas {
                     view = view.zoom_around(screen, anchor, zoom);
                 }
             }
-            Tool::Hand | Tool::Zoom => {}
+            Tool::Hand | Tool::Zoom | Tool::Brush | Tool::Eraser => {}
         }
         if let Some(pointer) = response.hover_pos() {
             let speed = response
