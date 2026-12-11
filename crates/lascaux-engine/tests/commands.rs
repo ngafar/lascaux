@@ -1,6 +1,7 @@
 use lascaux_engine::{
     Command, DEFAULT_HISTORY_BUDGET, Document, DocumentError, EngineError, LayerId, PaintError,
-    Revision, Rgba, Session, StrokeTool, command_from_json, png_bytes,
+    Revision, Rgba, Selection, SelectionError, SelectionMode, Session, Stroke, StrokeTool,
+    command_from_json, paint_stroke, png_bytes,
 };
 
 fn rgba(r: u8, g: u8, b: u8, a: u8) -> Rgba {
@@ -1313,4 +1314,363 @@ fn an_excessive_stroke_does_not_change_history() {
         session.execute(Command::Undo).unwrap_err(),
         EngineError::EmptyHistory
     );
+}
+
+fn select_rect(x: i32, y: i32, width: u32, height: u32) -> Command {
+    Command::SelectRectangle {
+        x,
+        y,
+        width,
+        height,
+        mode: SelectionMode::Replace,
+    }
+}
+
+fn active_samples(session: &Session) -> Vec<u8> {
+    match session.selection() {
+        Selection::Active(mask) => mask.samples().to_vec(),
+        Selection::Inactive => panic!("selection is inactive"),
+    }
+}
+
+#[test]
+fn a_selection_keeps_the_revision_and_undo_restores_it_with_later_pixels() {
+    let mut session = Session::new(Document::new(3, 2).unwrap());
+    let id = only_id(session.document());
+    let revision = session.revision();
+    let pixels = png_bytes(session.document()).unwrap();
+
+    session.execute(select_rect(0, 0, 2, 1)).unwrap();
+    assert_eq!(session.revision(), revision);
+    assert_eq!(png_bytes(session.document()).unwrap(), pixels);
+    let selected = session.selection().clone();
+    assert_eq!(active_samples(&session)[..2], [255, 255]);
+    assert!(
+        active_samples(&session)[2..]
+            .iter()
+            .all(|sample| *sample == 0)
+    );
+
+    session
+        .execute(paint(id, StrokeTool::Brush, vec![[0.5, 0.5], [2.5, 0.5]]))
+        .unwrap();
+    assert_ne!(session.revision(), revision);
+    assert_eq!(
+        session.document().pixel(id, 0, 0).unwrap(),
+        Some(rgba(0, 0, 255, 255))
+    );
+    assert_eq!(
+        session.document().pixel(id, 2, 0).unwrap(),
+        Some(Rgba::TRANSPARENT)
+    );
+    assert_eq!(session.selection(), &selected);
+
+    session.execute(Command::Undo).unwrap();
+    assert_eq!(session.revision(), revision);
+    assert_eq!(png_bytes(session.document()).unwrap(), pixels);
+    assert_eq!(session.selection(), &selected);
+
+    session.execute(Command::Undo).unwrap();
+    assert!(matches!(session.selection(), Selection::Inactive));
+    assert_eq!(session.revision(), revision);
+
+    session.execute(Command::Redo).unwrap();
+    assert_eq!(session.selection(), &selected);
+    assert_eq!(png_bytes(session.document()).unwrap(), pixels);
+    session.execute(Command::Redo).unwrap();
+    assert_eq!(
+        session.document().pixel(id, 0, 0).unwrap(),
+        Some(rgba(0, 0, 255, 255))
+    );
+    assert_eq!(session.selection(), &selected);
+}
+
+#[test]
+fn an_empty_active_selection_blocks_paint_and_inactive_paint_matches_no_mask() {
+    let mut blocked = Session::new(Document::new(2, 2).unwrap());
+    let id = only_id(blocked.document());
+    let revision = blocked.revision();
+    let pixels = png_bytes(blocked.document()).unwrap();
+    blocked.execute(select_rect(20, 20, 1, 1)).unwrap();
+    assert!(active_samples(&blocked).iter().all(|sample| *sample == 0));
+    blocked
+        .execute(paint(id, StrokeTool::Brush, vec![[0.5, 0.5]]))
+        .unwrap();
+    assert_eq!(blocked.revision(), revision);
+    assert_eq!(png_bytes(blocked.document()).unwrap(), pixels);
+
+    let source = Document::new(3, 1).unwrap();
+    let id = only_id(&source);
+    let command = paint(id, StrokeTool::Brush, vec![[0.5, 0.5], [2.5, 0.5]]);
+    let mut open = Session::new(source.clone());
+    open.execute(command.clone()).unwrap();
+    let Command::PaintStroke {
+        tool,
+        color,
+        size,
+        opacity,
+        points,
+        ..
+    } = command
+    else {
+        panic!("paint");
+    };
+    let direct = paint_stroke(
+        &source,
+        &Stroke {
+            layer: id,
+            tool,
+            color: color.unwrap(),
+            diameter: size,
+            opacity,
+            points,
+        },
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(colors(open.document()), colors(&direct));
+    assert!(matches!(open.selection(), Selection::Inactive));
+}
+
+#[test]
+fn resize_and_rotate_90_clear_the_selection_and_undo_restores_both() {
+    let mut session = Session::new(Document::new(3, 2).unwrap());
+    session.execute(select_rect(0, 0, 2, 1)).unwrap();
+    let selected = session.selection().clone();
+
+    session
+        .execute(Command::Resize {
+            width: 4,
+            height: 2,
+        })
+        .unwrap();
+    assert!(matches!(session.selection(), Selection::Inactive));
+    assert_eq!(
+        (session.document().width(), session.document().height()),
+        (4, 2)
+    );
+    session.execute(Command::Undo).unwrap();
+    assert_eq!(session.selection(), &selected);
+    assert_eq!(
+        (session.document().width(), session.document().height()),
+        (3, 2)
+    );
+
+    session.execute(Command::Rotate { degrees: 90.0 }).unwrap();
+    assert!(matches!(session.selection(), Selection::Inactive));
+    assert_eq!(
+        (session.document().width(), session.document().height()),
+        (2, 3)
+    );
+    session.execute(Command::Undo).unwrap();
+    assert_eq!(session.selection(), &selected);
+    assert_eq!(
+        (session.document().width(), session.document().height()),
+        (3, 2)
+    );
+}
+
+#[test]
+fn rotate_180_blur_and_same_size_edits_keep_the_selection() {
+    let mut session = Session::new(Document::new(3, 2).unwrap());
+    session.execute(select_rect(1, 0, 1, 2)).unwrap();
+    let selected = session.selection().clone();
+
+    session.execute(Command::Rotate { degrees: 180.0 }).unwrap();
+    assert_eq!(session.selection(), &selected);
+    session
+        .execute(Command::GaussianBlur { radius: 1.0 })
+        .unwrap();
+    assert_eq!(session.selection(), &selected);
+    session
+        .execute(Command::Resize {
+            width: 3,
+            height: 2,
+        })
+        .unwrap();
+    assert_eq!(session.selection(), &selected);
+    session.execute(Command::AddLayer).unwrap();
+    assert_eq!(session.selection(), &selected);
+}
+
+#[test]
+fn replace_document_clears_the_selection_and_undo() {
+    let mut session = Session::new(Document::new(2, 2).unwrap());
+    session.execute(select_rect(0, 0, 1, 1)).unwrap();
+    session.replace_document(Document::new(1, 1).unwrap());
+    assert!(matches!(session.selection(), Selection::Inactive));
+    assert_eq!(
+        session.execute(Command::Undo).unwrap_err(),
+        EngineError::EmptyHistory
+    );
+    assert_eq!(session.document().width(), 1);
+}
+
+#[test]
+fn a_bad_polygon_leaves_history_empty() {
+    let mut session = Session::new(Document::new(2, 2).unwrap());
+    let revision = session.revision();
+    let pixels = png_bytes(session.document()).unwrap();
+    assert_eq!(
+        session
+            .execute(Command::SelectPolygon {
+                points: vec![[0.0, 0.0], [1.0, 1.0]],
+                mode: SelectionMode::Replace,
+            })
+            .unwrap_err(),
+        EngineError::Selection(SelectionError::Empty)
+    );
+    assert_eq!(
+        session
+            .execute(Command::SelectPolygon {
+                points: vec![[0.0, 0.0], [1.0, 0.0], [f32::NAN, 1.0]],
+                mode: SelectionMode::Add,
+            })
+            .unwrap_err(),
+        EngineError::Selection(SelectionError::Invalid)
+    );
+    assert_eq!(
+        session
+            .execute(Command::SelectPolygon {
+                points: vec![[0.0, 0.0]; 100_001],
+                mode: SelectionMode::Intersect,
+            })
+            .unwrap_err(),
+        EngineError::Selection(SelectionError::Excessive)
+    );
+    assert!(matches!(session.selection(), Selection::Inactive));
+    assert_eq!(session.revision(), revision);
+    assert_eq!(png_bytes(session.document()).unwrap(), pixels);
+    assert_eq!(
+        session.execute(Command::Undo).unwrap_err(),
+        EngineError::EmptyHistory
+    );
+
+    session.execute(select_rect(0, 0, 1, 1)).unwrap();
+    let selected = session.selection().clone();
+    assert!(
+        session
+            .execute(Command::SelectPolygon {
+                points: vec![[0.0, 0.0]],
+                mode: SelectionMode::Replace,
+            })
+            .is_err()
+    );
+    assert_eq!(session.selection(), &selected);
+    assert_eq!(session.revision(), revision);
+    session.execute(Command::Undo).unwrap();
+    assert!(matches!(session.selection(), Selection::Inactive));
+    assert_eq!(
+        session.execute(Command::Undo).unwrap_err(),
+        EngineError::EmptyHistory
+    );
+}
+
+#[test]
+fn a_repeated_selection_does_not_become_an_undo_step() {
+    let mut session = Session::new(Document::new(2, 2).unwrap());
+    let revision = session.revision();
+    let command = select_rect(0, 0, 2, 2);
+    session.execute(command.clone()).unwrap();
+    session.execute(command).unwrap();
+    session.execute(Command::SelectAll).unwrap();
+    session.execute(Command::Deselect).unwrap();
+    assert!(matches!(session.selection(), Selection::Inactive));
+    session.execute(Command::Undo).unwrap();
+    assert_eq!(
+        active_samples(&session),
+        vec![255; 4],
+        "deselect is the only new step after the repeated selects"
+    );
+    session.execute(Command::Undo).unwrap();
+    assert!(matches!(session.selection(), Selection::Inactive));
+    assert_eq!(
+        session.execute(Command::Undo).unwrap_err(),
+        EngineError::EmptyHistory
+    );
+    assert_eq!(session.revision(), revision);
+
+    session.execute(Command::InvertSelection).unwrap();
+    session.execute(Command::Deselect).unwrap();
+    assert_eq!(
+        session.execute(Command::Undo).unwrap_err(),
+        EngineError::EmptyHistory
+    );
+}
+
+#[test]
+fn history_budget_zero_drops_a_previous_active_mask() {
+    let mut session = Session::with_history_budget(Document::new(2, 2).unwrap(), 0);
+    let revision = session.revision();
+    session.execute(select_rect(0, 0, 1, 1)).unwrap();
+    assert_eq!(session.revision(), revision);
+    session.execute(Command::Undo).unwrap();
+    assert!(matches!(session.selection(), Selection::Inactive));
+    session.execute(Command::Redo).unwrap();
+    assert!(matches!(session.selection(), Selection::Active(_)));
+
+    session.execute(select_rect(1, 0, 1, 1)).unwrap();
+    assert_eq!(session.revision(), revision);
+    assert_eq!(
+        session.execute(Command::Undo).unwrap_err(),
+        EngineError::EmptyHistory
+    );
+    assert_eq!(active_samples(&session)[1], 255);
+}
+
+#[test]
+fn a_shared_selection_mask_counts_once_toward_the_history_budget() {
+    let mut session = Session::with_history_budget(Document::new(1, 1).unwrap(), 4);
+    let id = only_id(session.document());
+    session.execute(select_rect(0, 0, 1, 1)).unwrap();
+    session
+        .execute(paint(id, StrokeTool::Brush, vec![[0.5, 0.5]]))
+        .unwrap();
+    session.execute(Command::Undo).unwrap();
+    assert!(matches!(session.selection(), Selection::Active(_)));
+    assert_eq!(
+        session.document().pixel(id, 0, 0).unwrap(),
+        Some(Rgba::TRANSPARENT)
+    );
+    session.execute(Command::Undo).unwrap();
+    assert!(matches!(session.selection(), Selection::Inactive));
+}
+
+#[test]
+fn selection_commands_round_trip_and_reject_unknown_fields() {
+    let rectangle = Command::SelectRectangle {
+        x: -1,
+        y: 2,
+        width: 3,
+        height: 4,
+        mode: SelectionMode::Subtract,
+    };
+    let polygon = Command::SelectPolygon {
+        points: vec![[0.0, 0.0], [1.5, 0.0], [0.5, 2.0]],
+        mode: SelectionMode::Intersect,
+    };
+    for command in [
+        rectangle,
+        polygon,
+        Command::SelectAll,
+        Command::Deselect,
+        Command::InvertSelection,
+    ] {
+        let json = serde_json::to_string(&command).unwrap();
+        assert_eq!(command_from_json(&json).unwrap(), command, "{json}");
+    }
+    for json in [
+        r#"{"type":"select_rectangle","x":0,"y":0,"width":1,"height":1}"#,
+        r#"{"type":"select_rectangle","x":0,"y":0,"width":1,"height":1,"mode":"xor"}"#,
+        r#"{"type":"select_rectangle","x":0,"y":0,"width":1,"height":1,"mode":"replace","feather":1}"#,
+        r#"{"type":"select_all","mode":"replace"}"#,
+        r#"{"type":"deselect","x":0}"#,
+        r#"{"type":"invert_selection","mode":"replace"}"#,
+    ] {
+        assert!(
+            matches!(command_from_json(json), Err(EngineError::InvalidCommand(_))),
+            "{json}"
+        );
+    }
 }

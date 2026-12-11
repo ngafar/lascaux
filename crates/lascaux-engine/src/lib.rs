@@ -2,14 +2,17 @@
 
 use std::mem::replace;
 
-use lascaux_core::{Opacity, gaussian_blur, resize, retained_pixel_bytes, rotate_clockwise};
+use lascaux_core::{
+    Opacity, combine, full as full_mask, gaussian_blur, invert, polygon, rectangle, resize,
+    retained_mask_bytes, retained_pixel_bytes, rotate_clockwise,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use lascaux_core::{
-    Document, DocumentError, LayerId, PaintError, PngError, ProjectError, Rgba, Stroke, StrokeTool,
-    document_from_png, document_from_project, paint_stroke, png_bytes, png_preserves_layers,
-    project_bytes,
+    CoverageMask, Document, DocumentError, LayerId, PaintError, PngError, ProjectError, Rgba,
+    Selection, SelectionError, SelectionMode, Stroke, StrokeTool, document_from_png,
+    document_from_project, paint_stroke, png_bytes, png_preserves_layers, project_bytes,
 };
 
 /// Failure from running or parsing a command.
@@ -25,13 +28,16 @@ pub enum EngineError {
     InvalidCommand(String),
     #[error(transparent)]
     Paint(#[from] PaintError),
+    #[error(transparent)]
+    Selection(#[from] SelectionError),
 }
 
 /// One edit, or a request to undo or redo.
 ///
 /// JSON is one object with a `type` field of `resize`, `rotate`, `gaussian_blur`,
 /// `add_layer`, `delete_layer`, `duplicate_layer`, `rename_layer`, `move_layer`,
-/// `set_layer_visibility`, `set_layer_opacity`, `paint_stroke`, `undo`, or `redo`.
+/// `set_layer_visibility`, `set_layer_opacity`, `paint_stroke`, `select_rectangle`,
+/// `select_polygon`, `select_all`, `deselect`, `invert_selection`, `undo`, or `redo`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Command {
@@ -87,6 +93,23 @@ pub enum Command {
         opacity: f32,
         points: Vec<[f32; 2]>,
     },
+    /// `mode` is `replace`, `add`, `subtract`, or `intersect`.
+    SelectRectangle {
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        mode: SelectionMode,
+    },
+    /// `points` are `[x, y]` document coordinates. The path closes from the last
+    /// point to the first. `mode` is `replace`, `add`, `subtract`, or `intersect`.
+    SelectPolygon {
+        points: Vec<[f32; 2]>,
+        mode: SelectionMode,
+    },
+    SelectAll,
+    Deselect,
+    InvertSelection,
     Undo,
     Redo,
 }
@@ -172,6 +195,9 @@ pub fn command_from_json(json: &str) -> Result<Command, EngineError> {
             tool: StrokeTool::Eraser,
             ..
         } => &["type", "id", "tool", "size", "opacity", "points"],
+        Command::SelectRectangle { .. } => &["type", "x", "y", "width", "height", "mode"],
+        Command::SelectPolygon { .. } => &["type", "points", "mode"],
+        Command::SelectAll | Command::Deselect | Command::InvertSelection => &["type"],
         Command::Undo | Command::Redo => &["type"],
     };
     if fields.len() != allowed.len() || allowed.iter().any(|key| !fields.contains_key(*key)) {
@@ -186,9 +212,10 @@ fn invalid_command(error: serde_json::Error) -> EngineError {
     EngineError::InvalidCommand(error.to_string())
 }
 
-/// One state of a session's document.
+/// One revision of a session's document.
 ///
-/// Two equal revisions from one session name the same document.
+/// Two equal revisions from one session name the same document. They do not
+/// name the selection. A selection-only edit keeps the revision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Revision(u64);
 
@@ -196,15 +223,17 @@ pub struct Revision(u64);
 struct State {
     document: Document,
     revision: Revision,
+    selection: Selection,
 }
 
 /// Default history budget for [`Session::new`].
 pub const DEFAULT_HISTORY_BUDGET: u64 = 512 * 1024 * 1024;
 
-/// A document plus the undo stack and the redo stack.
+/// A document, its selection, and the undo and redo stacks.
 ///
-/// The history budget limits pixel bytes those stacks hold.
-/// Buffers the current document still shares do not count.
+/// The history budget limits bytes those stacks hold. Pixel bytes the current
+/// document still shares do not count. Mask bytes the current selection still
+/// shares do not count. An inactive selection holds no mask bytes.
 #[derive(Debug)]
 pub struct Session {
     current: State,
@@ -215,22 +244,23 @@ pub struct Session {
 }
 
 impl Session {
-    /// Starts a session whose undo and redo stacks are empty.
+    /// Starts a session whose selection is inactive and whose undo and redo stacks are empty.
     ///
     /// The history budget is [`DEFAULT_HISTORY_BUDGET`].
     pub fn new(document: Document) -> Self {
         Self::with_history_budget(document, DEFAULT_HISTORY_BUDGET)
     }
 
-    /// Starts a session whose undo and redo stacks are empty.
+    /// Starts a session whose selection is inactive and whose undo and redo stacks are empty.
     ///
-    /// A new edit drops the oldest undo states once retained pixel bytes pass
+    /// A new edit drops the oldest undo states once retained bytes pass
     /// `history_budget`.
     pub fn with_history_budget(document: Document, history_budget: u64) -> Self {
         Self {
             current: State {
                 document,
                 revision: Revision(0),
+                selection: Selection::Inactive,
             },
             undo: Vec::new(),
             redo: Vec::new(),
@@ -239,7 +269,7 @@ impl Session {
         }
     }
 
-    /// Returns the history budget in pixel bytes.
+    /// Returns the history budget in bytes.
     pub fn history_budget(&self) -> u64 {
         self.history_budget
     }
@@ -251,29 +281,50 @@ impl Session {
 
     /// Returns the revision of the current document.
     ///
-    /// A successful edit gives a revision this session never returned before.
-    /// Undo and redo return the revision the restored document had.
-    /// A failed command keeps the revision.
+    /// A successful document edit gives a revision this session never returned
+    /// before. A selection-only edit keeps the revision. Undo and redo return the
+    /// revision stored with the restored document. A failed command keeps the
+    /// revision.
     pub fn revision(&self) -> Revision {
         self.current.revision
     }
 
-    /// Makes `document` current with empty undo and redo stacks and a revision
-    /// this session never returned before.
+    /// Returns the current selection.
+    pub fn selection(&self) -> &Selection {
+        &self.current.selection
+    }
+
+    /// Makes `document` current, clears the selection, and clears both stacks.
+    ///
+    /// The revision is one this session never returned before.
     pub fn replace_document(&mut self, document: Document) {
         self.current = self.fresh(document);
         self.undo.clear();
         self.redo.clear();
     }
 
-    /// Applies `command` to the current document.
+    /// Applies `command` to the current document and selection.
     ///
-    /// Success stores the previous document on the undo stack and clears the
-    /// redo stack. Failure leaves the document and both stacks unchanged.
+    /// A document edit stores the previous state on the undo stack, clears the
+    /// redo stack, and gives the document a revision this session never returned
+    /// before. The new state keeps the current selection when the width and
+    /// height stay the same. A different width or height stores [`Selection::Inactive`]
+    /// on the new state. The previous state's selection stays, so undo restores
+    /// that selection with the previous document.
+    ///
+    /// A selection edit stores the previous state and installs the new selection.
+    /// It keeps the current document and the current revision, and it does not
+    /// mint a revision. The same selection returns `Ok` and pushes nothing.
+    ///
+    /// Failure leaves the document, the selection, the revision, and both stacks
+    /// unchanged.
     ///
     /// Success then drops the oldest undo states until the rest fit the history
-    /// budget. A byte total that overflows `u64` does not fit. The edit stays
-    /// applied when the newest undo state is dropped.
+    /// budget. Retained bytes are document pixel bytes not shared with the
+    /// current document, plus mask bytes not shared with the current selection.
+    /// An inactive selection is 0 mask bytes. A shared buffer counts once. A byte
+    /// total that overflows `u64` does not fit. The edit stays applied when the
+    /// newest undo state is dropped.
     ///
     /// Rotate accepts a finite multiple of 90 degrees, including negatives and 360.
     /// Positive degrees turn clockwise. Any other number, including NaN, returns
@@ -285,11 +336,19 @@ impl Session {
     /// visibility, opacity, name, or index returns `Ok` and keeps the revision.
     /// [`Opacity::new`] and a move index that does not fit `usize` fail before commit.
     ///
-    /// `paint_stroke` targets one layer. A brush needs a color. A stroke that
-    /// changes no pixel returns `Ok` and keeps the revision. Invalid size,
-    /// opacity, or points fail before commit.
+    /// `paint_stroke` targets one layer. A brush needs a color. The active
+    /// selection gates the stroke, including a mask of all zeros. An inactive
+    /// selection does not. A stroke that changes no pixel returns `Ok` and keeps
+    /// the revision. Invalid size, opacity, or points fail before commit.
     ///
-    /// Undo and redo exchange the current document with the previous or next one.
+    /// `select_rectangle` and `select_polygon` combine a new mask with the
+    /// current selection. `select_all` installs a mask of all 255. `deselect`
+    /// installs [`Selection::Inactive`]. `invert_selection` inverts an active
+    /// mask. Inverting or deselecting an inactive selection, and selecting all
+    /// when the mask is already full, return `Ok` and push nothing.
+    ///
+    /// Undo and redo exchange the current state with the previous or next one,
+    /// including the selection and the revision.
     /// An empty stack returns [`EngineError::EmptyHistory`].
     /// Undo and redo do not drop states to meet the budget.
     ///
@@ -305,6 +364,48 @@ impl Session {
             Command::GaussianBlur { radius } => gaussian_blur(self.document(), radius)?,
             Command::Undo => return self.undo(),
             Command::Redo => return self.redo(),
+            Command::SelectRectangle {
+                x,
+                y,
+                width,
+                height,
+                mode,
+            } => {
+                let mask = rectangle(
+                    self.document().width(),
+                    self.document().height(),
+                    x,
+                    y,
+                    width,
+                    height,
+                )?;
+                let selection = combine(self.selection(), mode, &mask);
+                self.commit_selection(selection);
+                return Ok(());
+            }
+            Command::SelectPolygon { points, mode } => {
+                let mask = polygon(self.document().width(), self.document().height(), &points)?;
+                let selection = combine(self.selection(), mode, &mask);
+                self.commit_selection(selection);
+                return Ok(());
+            }
+            Command::SelectAll => {
+                let mask = full_mask(self.document().width(), self.document().height());
+                self.commit_selection(Selection::Active(mask));
+                return Ok(());
+            }
+            Command::Deselect => {
+                self.commit_selection(Selection::Inactive);
+                return Ok(());
+            }
+            Command::InvertSelection => {
+                let inverted = match self.selection() {
+                    Selection::Inactive => return Ok(()),
+                    Selection::Active(mask) => invert(mask),
+                };
+                self.commit_selection(Selection::Active(inverted));
+                return Ok(());
+            }
             Command::AddLayer => {
                 let mut next = self.document().clone();
                 next.add_layer();
@@ -382,7 +483,14 @@ impl Session {
                     opacity,
                     points,
                 };
-                match paint_stroke(self.document(), &stroke)? {
+                let painted = {
+                    let coverage = match &self.current.selection {
+                        Selection::Inactive => None,
+                        Selection::Active(mask) => Some(mask),
+                    };
+                    paint_stroke(self.document(), &stroke, coverage)?
+                };
+                match painted {
                     Some(document) => document,
                     None => return Ok(()),
                 }
@@ -395,11 +503,43 @@ impl Session {
     fn fresh(&mut self, document: Document) -> State {
         let revision = Revision(self.next_revision);
         self.next_revision += 1;
-        State { document, revision }
+        State {
+            document,
+            revision,
+            selection: Selection::Inactive,
+        }
     }
 
     fn commit(&mut self, next: Document) {
-        let next = self.fresh(next);
+        let selection = if next.width() == self.current.document.width()
+            && next.height() == self.current.document.height()
+        {
+            self.current.selection.clone()
+        } else {
+            Selection::Inactive
+        };
+        let revision = Revision(self.next_revision);
+        self.next_revision += 1;
+        self.push_state(State {
+            document: next,
+            revision,
+            selection,
+        });
+    }
+
+    fn commit_selection(&mut self, selection: Selection) {
+        if selection == self.current.selection {
+            return;
+        }
+        let next = State {
+            document: self.current.document.clone(),
+            revision: self.current.revision,
+            selection,
+        };
+        self.push_state(next);
+    }
+
+    fn push_state(&mut self, next: State) {
         let mut previous = replace(&mut self.current, next);
         share_high_water(&mut self.current.document, &mut previous.document);
         self.undo.push(previous);
@@ -410,16 +550,27 @@ impl Session {
     }
 
     fn retained_fits_budget(&self) -> bool {
-        let retained: Vec<_> = self
+        let documents: Vec<_> = self
             .undo
             .iter()
             .chain(self.redo.iter())
             .map(|state| &state.document)
             .collect();
-        match retained_pixel_bytes(&self.current.document, &retained) {
-            Some(bytes) => bytes <= self.history_budget,
-            None => false,
-        }
+        let selections: Vec<_> = self
+            .undo
+            .iter()
+            .chain(self.redo.iter())
+            .map(|state| &state.selection)
+            .collect();
+        let Some(pixels) = retained_pixel_bytes(&self.current.document, &documents) else {
+            return false;
+        };
+        let Some(masks) = retained_mask_bytes(&self.current.selection, &selections) else {
+            return false;
+        };
+        pixels
+            .checked_add(masks)
+            .is_some_and(|bytes| bytes <= self.history_budget)
     }
 
     fn undo(&mut self) -> Result<(), EngineError> {
