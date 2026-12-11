@@ -11,6 +11,7 @@ mod dialogs;
 mod layers;
 mod menu;
 mod options;
+mod painting;
 mod panels;
 mod platform;
 mod shortcuts;
@@ -26,6 +27,7 @@ use lascaux_engine::{
 
 use canvas::Canvas;
 pub(crate) use dialogs::{Discard, Modal};
+use painting::{BrushSettings, Painting};
 pub use platform::{FileEvent, Platform, ProjectSave, Reply};
 
 const UNTITLED: &str = "untitled.png";
@@ -48,6 +50,8 @@ struct LascauxApp {
     name_draft: Option<String>,
     /// Opacity slider value while it is being edited. The document changes on release.
     opacity_draft: Option<f32>,
+    brush: BrushSettings,
+    painting: Painting,
     canvas: Canvas,
     file_task: Option<FileTask>,
     modal: Modal,
@@ -81,6 +85,8 @@ impl LascauxApp {
             active,
             name_draft: None,
             opacity_draft: None,
+            brush: BrushSettings::default(),
+            painting: Painting::new(),
             canvas: Canvas::new(),
             file_task: None,
             modal: Modal::None,
@@ -112,6 +118,7 @@ impl LascauxApp {
     }
 
     fn execute(&mut self, command: Command) {
+        self.painting.cancel();
         match self.session.execute(command) {
             Ok(()) => {
                 self.status.clear();
@@ -145,8 +152,16 @@ impl LascauxApp {
         }
         if self.active != id {
             self.clear_drafts();
+            self.painting.cancel();
             self.active = id;
         }
+    }
+
+    fn select_tool(&mut self, tool: canvas::Tool) {
+        if self.canvas.tool() != tool {
+            self.painting.cancel();
+        }
+        self.canvas.set_tool(tool);
     }
 
     fn add_layer(&mut self) {
@@ -450,6 +465,7 @@ impl LascauxApp {
         self.session.replace_document(document);
         self.active = top_layer(self.session.document());
         self.clear_drafts();
+        self.painting.cancel();
         self.saved = self.session.revision();
         if project {
             self.project_name = Some(file_name.clone());
@@ -545,7 +561,7 @@ impl LascauxApp {
             shortcuts::Action::Redo => self.redo(),
             shortcuts::Action::FitOnScreen => self.canvas.fit(),
             shortcuts::Action::ActualSize => self.canvas.actual_size(self.session.document()),
-            shortcuts::Action::SelectTool(tool) => self.canvas.set_tool(tool),
+            shortcuts::Action::SelectTool(tool) => self.select_tool(tool),
         }
     }
 }
@@ -711,7 +727,7 @@ mod tests {
 
     use lascaux_engine::{
         Command, Document, DocumentError, EngineError, LayerId, PngError, Rgba, Session,
-        document_from_png, png_bytes,
+        StrokeTool, document_from_png, png_bytes,
     };
 
     use super::canvas::{Screen, Tool, View, Viewport};
@@ -2294,5 +2310,179 @@ mod tests {
         app.add_layer();
         let _uploads = frame_uploads(&mut app);
         assert_eq!(app.session.document().layer_ids().count(), 2);
+    }
+
+    fn screen_to_doc(app: &LascauxApp, pos: egui::Pos2) -> [f32; 2] {
+        let (view, screen) = placement(app);
+        let point = view.screen_to_document(screen).mul_pos(pos);
+        [point.x, point.y]
+    }
+
+    fn stroke_screen(app: &mut LascauxApp, from: egui::Pos2, to: egui::Pos2) {
+        send(app, vec![egui::Event::PointerMoved(from)]);
+        send(app, vec![button(from, true)]);
+        send(app, vec![egui::Event::PointerMoved(to)]);
+        send(app, vec![button(to, false)]);
+    }
+
+    fn paint_command(app: &LascauxApp, tool: StrokeTool, points: Vec<[f32; 2]>) -> Command {
+        Command::PaintStroke {
+            id: app.active,
+            tool,
+            color: match tool {
+                StrokeTool::Brush => Some(app.brush.color),
+                StrokeTool::Eraser => None,
+            },
+            size: app.brush.size,
+            opacity: app.brush.opacity,
+            points,
+        }
+    }
+
+    #[test]
+    fn brush_and_eraser_shortcuts_select_those_tools() {
+        let (mut app, _platform) = placed_app();
+        press(&mut app, egui::Key::B, egui::Modifiers::NONE);
+        assert_eq!(app.canvas.tool(), Tool::Brush);
+        press(&mut app, egui::Key::E, egui::Modifiers::NONE);
+        assert_eq!(app.canvas.tool(), Tool::Eraser);
+        press(&mut app, egui::Key::H, egui::Modifiers::NONE);
+        press(&mut app, egui::Key::B, egui::Modifiers::SHIFT);
+        assert_eq!(app.canvas.tool(), Tool::Hand);
+        press(&mut app, egui::Key::E, egui::Modifiers::COMMAND);
+        assert_eq!(app.canvas.tool(), Tool::Hand);
+    }
+
+    #[test]
+    fn a_stroke_waits_for_pointer_up_then_matches_one_command() {
+        let (mut app, _platform) = placed_app();
+        press(&mut app, egui::Key::B, egui::Modifiers::NONE);
+        let (_, screen) = placement(&app);
+        let from = screen.rect.center();
+        let to = from + egui::vec2(140.0, -36.0);
+        let points = vec![screen_to_doc(&app, from), screen_to_doc(&app, to)];
+        let source = app.session.document().clone();
+        let before = current(&app);
+        let revision = app.session.revision();
+
+        send(&mut app, vec![egui::Event::PointerMoved(from)]);
+        send(&mut app, vec![button(from, true)]);
+        assert_eq!(app.session.revision(), revision);
+        assert_eq!(current(&app), before);
+        let preview = send(&mut app, vec![egui::Event::PointerMoved(to)]);
+        assert!(!preview.is_empty(), "the stroke previews before it commits");
+        assert_eq!(app.session.revision(), revision);
+        assert_eq!(current(&app), before);
+
+        send(&mut app, vec![button(to, false)]);
+        assert_ne!(app.session.revision(), revision);
+        assert_ne!(current(&app), before);
+        let mut expected = Session::new(source);
+        expected
+            .execute(paint_command(&app, StrokeTool::Brush, points))
+            .unwrap();
+        assert_eq!(current(&app), snapshot(expected.document()));
+
+        app.undo();
+        assert_eq!(current(&app), before);
+        app.redo();
+        assert_eq!(current(&app), snapshot(expected.document()));
+        app.undo();
+        app.undo();
+        assert_eq!(app.status, EngineError::EmptyHistory.to_string());
+    }
+
+    #[test]
+    fn eraser_and_brush_leave_the_unselected_layer() {
+        let (mut app, _platform) = app();
+        app.install(red_under_blue(), "colors.png".into(), false);
+        frame_uploads(&mut app);
+        let bottom = app.session.document().layer_ids().next().unwrap();
+        let top = app.active;
+        assert_ne!(bottom, top);
+        press(&mut app, egui::Key::B, egui::Modifiers::NONE);
+        let center = placement(&app).1.rect.center();
+        let before_top = app.session.document().pixel(top, 0, 0).unwrap();
+        stroke_screen(&mut app, center, center);
+        assert_eq!(
+            app.session.document().pixel(bottom, 0, 0).unwrap(),
+            Some(Rgba {
+                r: 255,
+                g: 0,
+                b: 0,
+                a: 255,
+            })
+        );
+        assert_ne!(app.session.document().pixel(top, 0, 0).unwrap(), before_top);
+        let painted = app.session.revision();
+        let painted_pixel = app.session.document().pixel(top, 0, 0).unwrap();
+        press(&mut app, egui::Key::E, egui::Modifiers::NONE);
+        let center = placement(&app).1.rect.center();
+        stroke_screen(&mut app, center, center);
+        assert_eq!(
+            app.session.document().pixel(top, 0, 0).unwrap(),
+            Some(Rgba::TRANSPARENT)
+        );
+        app.undo();
+        assert_eq!(app.session.revision(), painted);
+        assert_eq!(
+            app.session.document().pixel(top, 0, 0).unwrap(),
+            painted_pixel
+        );
+    }
+
+    #[test]
+    fn a_zoomed_stroke_uses_document_coordinates() {
+        let (mut app, _platform) = placed_app();
+        press(&mut app, egui::Key::B, egui::Modifiers::NONE);
+        let anchor = placement(&app).1.rect.center();
+        pinch(&mut app, anchor, 3.0);
+        assert!(placement(&app).0.zoom() > 2.0);
+        let from = anchor + egui::vec2(-24.0, 18.0);
+        let to = anchor + egui::vec2(48.0, -12.0);
+        let points = vec![screen_to_doc(&app, from), screen_to_doc(&app, to)];
+        let source = app.session.document().clone();
+        stroke_screen(&mut app, from, to);
+        let mut expected = Session::new(source);
+        expected
+            .execute(paint_command(&app, StrokeTool::Brush, points))
+            .unwrap();
+        assert_eq!(current(&app), snapshot(expected.document()));
+    }
+
+    #[test]
+    fn cancelling_a_stroke_restores_the_committed_texture() {
+        let (mut app, _platform) = placed_app();
+        press(&mut app, egui::Key::B, egui::Modifiers::NONE);
+        let original = document_pixels(app.session.document());
+        let revision = app.session.revision();
+        let before = current(&app);
+        let center = placement(&app).1.rect.center();
+        let to = center + egui::vec2(140.0, -36.0);
+
+        send(&mut app, vec![egui::Event::PointerMoved(center)]);
+        send(&mut app, vec![button(center, true)]);
+        let preview = send(&mut app, vec![egui::Event::PointerMoved(to)]);
+        assert_ne!(preview, vec![original.clone()]);
+        assert!(!preview.is_empty(), "the stroke paints the preview texture");
+        assert_eq!(app.session.revision(), revision);
+        assert_eq!(current(&app), before);
+
+        let restored = send(
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::H,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert_eq!(app.canvas.tool(), Tool::Hand);
+        assert!(!app.painting.is_drawing());
+        assert_eq!(restored, vec![original]);
+        assert_eq!(app.session.revision(), revision);
+        assert_eq!(current(&app), before);
+        assert_eq!(frame_uploads(&mut app), []);
     }
 }

@@ -1,6 +1,6 @@
 use lascaux_engine::{
-    Command, DEFAULT_HISTORY_BUDGET, Document, DocumentError, EngineError, LayerId, Revision, Rgba,
-    Session, command_from_json, png_bytes,
+    Command, DEFAULT_HISTORY_BUDGET, Document, DocumentError, EngineError, LayerId, PaintError,
+    Revision, Rgba, Session, StrokeTool, command_from_json, png_bytes,
 };
 
 fn rgba(r: u8, g: u8, b: u8, a: u8) -> Rgba {
@@ -1093,4 +1093,186 @@ fn other_id(document: &Document, known: LayerId) -> LayerId {
         .into_iter()
         .find(|id| *id != known)
         .unwrap()
+}
+
+fn paint(id: LayerId, tool: StrokeTool, points: Vec<[f32; 2]>) -> Command {
+    Command::PaintStroke {
+        id,
+        tool,
+        color: match tool {
+            StrokeTool::Brush => Some([0, 0, 255]),
+            StrokeTool::Eraser => None,
+        },
+        size: 1.0,
+        opacity: 1.0,
+        points,
+    }
+}
+
+#[test]
+fn one_stroke_is_one_undo_and_leaves_the_other_layer() {
+    let mut document = Document::new(5, 1).unwrap();
+    let bottom = only_id(&document);
+    let kept = rgba(9, 9, 9, 255);
+    for x in 0..5 {
+        document.set_pixel(bottom, x, 0, kept).unwrap();
+    }
+    let top = document.add_layer();
+    let mut session = Session::new(document);
+    let before = session.revision();
+
+    session
+        .execute(paint(top, StrokeTool::Brush, vec![[0.5, 0.5], [4.5, 0.5]]))
+        .unwrap();
+    assert_ne!(session.revision(), before);
+    for x in 0..5 {
+        assert_eq!(
+            session.document().pixel(top, x, 0).unwrap(),
+            Some(rgba(0, 0, 255, 255)),
+            "{x}"
+        );
+        assert_eq!(session.document().pixel(bottom, x, 0).unwrap(), Some(kept));
+    }
+
+    session.execute(Command::Undo).unwrap();
+    assert_eq!(session.revision(), before);
+    assert_eq!(
+        session.document().pixel(top, 2, 0).unwrap(),
+        Some(Rgba::TRANSPARENT)
+    );
+    session.execute(Command::Redo).unwrap();
+    assert_eq!(
+        session.document().pixel(top, 2, 0).unwrap(),
+        Some(rgba(0, 0, 255, 255))
+    );
+
+    let painted = session.revision();
+    session
+        .execute(paint(top, StrokeTool::Eraser, vec![[2.5, 0.5]]))
+        .unwrap();
+    assert_eq!(
+        session.document().pixel(top, 2, 0).unwrap(),
+        Some(Rgba::TRANSPARENT)
+    );
+    assert_eq!(
+        session.document().pixel(top, 0, 0).unwrap(),
+        Some(rgba(0, 0, 255, 255))
+    );
+    session.execute(Command::Undo).unwrap();
+    assert_eq!(session.revision(), painted);
+}
+
+#[test]
+fn a_stroke_that_changes_nothing_keeps_the_revision() {
+    let mut session = Session::new(Document::new(2, 2).unwrap());
+    let id = only_id(session.document());
+    let revision = session.revision();
+    let mut clear = paint(id, StrokeTool::Brush, vec![[0.5, 0.5]]);
+    let Command::PaintStroke { opacity, .. } = &mut clear else {
+        panic!("paint");
+    };
+    *opacity = 0.0;
+    session.execute(clear).unwrap();
+    assert_eq!(session.revision(), revision);
+    session.execute(Command::Undo).unwrap_err();
+
+    let outside = paint(id, StrokeTool::Brush, vec![[-8.0, -8.0]]);
+    session.execute(outside).unwrap();
+    assert_eq!(session.revision(), revision);
+}
+
+#[test]
+fn paint_stroke_json_round_trips_and_rejects_a_brush_without_color() {
+    let id = LayerId::from_raw(3);
+    let brush = Command::PaintStroke {
+        id,
+        tool: StrokeTool::Brush,
+        color: Some([8, 16, 32]),
+        size: 3.5,
+        opacity: 0.5,
+        points: vec![[0.5, 1.0], [2.0, 1.5]],
+    };
+    let eraser = Command::PaintStroke {
+        id,
+        tool: StrokeTool::Eraser,
+        color: None,
+        size: 2.0,
+        opacity: 1.0,
+        points: vec![[1.0, 1.0]],
+    };
+    for command in [brush, eraser] {
+        let json = serde_json::to_string(&command).unwrap();
+        assert_eq!(command_from_json(&json).unwrap(), command, "{json}");
+    }
+    assert!(matches!(
+        command_from_json(
+            r#"{"type":"paint_stroke","id":3,"tool":"brush","size":1,"opacity":1,"points":[[0.5,0.5]]}"#
+        ),
+        Err(EngineError::InvalidCommand(_))
+    ));
+    assert!(matches!(
+        command_from_json(
+            r#"{"type":"paint_stroke","id":3,"tool":"eraser","color":[0,0,0],"size":1,"opacity":1,"points":[[0.5,0.5]]}"#
+        ),
+        Err(EngineError::InvalidCommand(_))
+    ));
+    let mut session = Session::new(Document::new(1, 1).unwrap());
+    let revision = session.revision();
+    let missing = Command::PaintStroke {
+        id,
+        tool: StrokeTool::Brush,
+        color: None,
+        size: 1.0,
+        opacity: 1.0,
+        points: vec![[0.5, 0.5]],
+    };
+    assert_eq!(
+        session.execute(missing).unwrap_err(),
+        EngineError::Paint(PaintError::MissingColor)
+    );
+    assert_eq!(
+        session
+            .execute(paint(
+                LayerId::from_raw(99),
+                StrokeTool::Brush,
+                vec![[0.5, 0.5]]
+            ))
+            .unwrap_err(),
+        EngineError::Paint(PaintError::Document(DocumentError::MissingLayer))
+    );
+    assert_eq!(session.revision(), revision);
+}
+
+#[test]
+fn an_excessive_stroke_does_not_change_history() {
+    let mut session = Session::new(Document::new(4, 1).unwrap());
+    let id = only_id(session.document());
+    let revision = session.revision();
+    let pixels = png_bytes(session.document()).unwrap();
+
+    let mut huge = paint(id, StrokeTool::Brush, vec![[0.5, 0.5]]);
+    let Command::PaintStroke { size, .. } = &mut huge else {
+        panic!("paint");
+    };
+    *size = 9_000.0;
+    assert_eq!(
+        session.execute(huge).unwrap_err(),
+        EngineError::Paint(PaintError::ExcessiveStroke)
+    );
+
+    let mut many = paint(id, StrokeTool::Brush, vec![[0.5, 0.5]; 100_001]);
+    let Command::PaintStroke { size, .. } = &mut many else {
+        panic!("paint");
+    };
+    *size = 4.0;
+    assert_eq!(
+        session.execute(many).unwrap_err(),
+        EngineError::Paint(PaintError::ExcessiveStroke)
+    );
+    assert_eq!(session.revision(), revision);
+    assert_eq!(png_bytes(session.document()).unwrap(), pixels);
+    assert_eq!(
+        session.execute(Command::Undo).unwrap_err(),
+        EngineError::EmptyHistory
+    );
 }

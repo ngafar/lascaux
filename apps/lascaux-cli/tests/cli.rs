@@ -227,6 +227,94 @@ fn resize_zero_width_does_not_create_output() {
 }
 
 #[test]
+fn paint_stroke_json_matches_session_png() {
+    let scratch = Scratch::new("paint-stroke");
+    let source = write_sample(scratch.path());
+    let id = Session::new(document_from_png(&source).unwrap())
+        .document()
+        .layer_ids()
+        .next()
+        .unwrap()
+        .raw();
+    let command = format!(
+        r#"{{"type":"paint_stroke","id":{id},"tool":"brush","color":[0,128,255],"size":1,"opacity":1,"points":[[0.5,0.5],[1.5,0.5]]}}"#
+    );
+    assert_matches(
+        scratch.path(),
+        &source,
+        &["execute", "in.png", "--command", &command, "-o", "out.png"],
+        &[Edit::PaintStroke {
+            id: lascaux_engine::LayerId::from_raw(id),
+            tool: lascaux_engine::StrokeTool::Brush,
+            color: Some([0, 128, 255]),
+            size: 1.0,
+            opacity: 1.0,
+            points: vec![[0.5, 0.5], [1.5, 0.5]],
+        }],
+    );
+}
+
+#[test]
+fn a_painted_stroke_reopens_from_lascaux_with_the_same_pixels() {
+    let scratch = Scratch::new("paint-project");
+    let source = write_sample(scratch.path());
+    let mut probe = Session::new(document_from_png(&source).unwrap());
+    let bottom = probe.document().layer_ids().next().unwrap();
+    probe.execute(Edit::AddLayer).unwrap();
+    let top = probe.document().layer_ids().last().unwrap();
+    let workflow = serde_json::json!({
+        "input": "in.png",
+        "commands": [
+            { "type": "add_layer" },
+            {
+                "type": "paint_stroke",
+                "id": top.raw(),
+                "tool": "brush",
+                "color": [0, 128, 255],
+                "size": 1.0,
+                "opacity": 1.0,
+                "points": [[0.5, 0.5], [1.5, 0.5]]
+            }
+        ],
+        "output": "painted.lascaux"
+    });
+    fs::write(
+        scratch.path().join("workflow.json"),
+        serde_json::to_string(&workflow).unwrap(),
+    )
+    .unwrap();
+    let saved = lascaux(scratch.path(), &["run", "workflow.json"]);
+    assert_ok(&saved);
+
+    let mut session = Session::new(document_from_png(&source).unwrap());
+    session.execute(Edit::AddLayer).unwrap();
+    session
+        .execute(Edit::PaintStroke {
+            id: top,
+            tool: lascaux_engine::StrokeTool::Brush,
+            color: Some([0, 128, 255]),
+            size: 1.0,
+            opacity: 1.0,
+            points: vec![[0.5, 0.5], [1.5, 0.5]],
+        })
+        .unwrap();
+    let reopened = open_saved(&scratch.path().join("painted.lascaux"));
+    assert_same_document(session.document(), &reopened);
+    for y in 0..2 {
+        for x in 0..2 {
+            assert_eq!(
+                reopened.pixel(bottom, x, y).unwrap(),
+                document_from_png(&source)
+                    .unwrap()
+                    .pixel(bottom, x, y)
+                    .unwrap()
+            );
+        }
+    }
+    assert_ne!(reopened.pixel(top, 0, 0).unwrap(), Some(Rgba::TRANSPARENT));
+}
+
+#[test]
 fn layer_command_png_matches_session_png() {
     let scratch = Scratch::new("layer-execute");
     let source = write_sample(scratch.path());

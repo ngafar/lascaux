@@ -7,6 +7,12 @@ pub(crate) fn show(app: &mut LascauxApp, ui: &mut egui::Ui) {
     let tool = app.canvas.tool();
     let mut picked = None;
     ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
+        if button(ui, tool == Tool::Brush, "Brush (B)", Tool::Brush) {
+            picked = Some(Tool::Brush);
+        }
+        if button(ui, tool == Tool::Eraser, "Eraser (E)", Tool::Eraser) {
+            picked = Some(Tool::Eraser);
+        }
         if button(ui, tool == Tool::Hand, "Hand (H)", Tool::Hand) {
             picked = Some(Tool::Hand);
         }
@@ -15,7 +21,7 @@ pub(crate) fn show(app: &mut LascauxApp, ui: &mut egui::Ui) {
         }
     });
     if let Some(tool) = picked {
-        app.canvas.set_tool(tool);
+        app.select_tool(tool);
     }
 }
 
@@ -37,6 +43,13 @@ fn stroke_icon(ui: &egui::Ui, rect: egui::Rect, tool: Tool) {
     let stroke = egui::Stroke::new(1.0, ui.visuals().text_color());
     let painter = ui.painter();
     match tool {
+        Tool::Brush => {
+            painter.circle_filled(p(8.0, 8.0), 4.5, ui.visuals().text_color());
+        }
+        Tool::Eraser => {
+            painter.line_segment([p(3.0, 11.0), p(13.0, 5.0)], stroke);
+            painter.line_segment([p(3.0, 5.0), p(13.0, 11.0)], stroke);
+        }
         Tool::Zoom => {
             painter.circle_stroke(p(6.0, 6.0), 4.0, stroke);
             painter.line_segment([p(9.0, 9.0), p(14.0, 14.0)], stroke);

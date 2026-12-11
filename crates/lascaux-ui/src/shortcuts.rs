@@ -101,6 +101,8 @@ fn consume_bare_tool(input: &mut egui::InputState) -> Option<Action> {
             return true;
         }
         action = match key {
+            egui::Key::B => Some(Action::SelectTool(Tool::Brush)),
+            egui::Key::E => Some(Action::SelectTool(Tool::Eraser)),
             egui::Key::H => Some(Action::SelectTool(Tool::Hand)),
             egui::Key::Z => Some(Action::SelectTool(Tool::Zoom)),
             _ => None,

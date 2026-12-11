@@ -378,6 +378,18 @@ impl Document {
         })
     }
 
+    pub(crate) fn edit_layer_pixels(
+        &self,
+        id: LayerId,
+        edit: impl FnOnce(&mut [Rgba]),
+    ) -> Result<Self, DocumentError> {
+        let index = self.layer_index(id)?;
+        let mut next = self.clone();
+        let pixels = Arc::make_mut(&mut next.layers[index].pixels);
+        edit(pixels.as_mut_slice());
+        Ok(next)
+    }
+
     fn allocate_id(&mut self) -> LayerId {
         let id = LayerId(self.next_id);
         self.next_id += 1;
@@ -715,7 +727,7 @@ fn from_channels(channels: [f32; 4]) -> Rgba {
     }
 }
 
-fn round_channel(value: f32) -> u8 {
+pub(crate) fn round_channel(value: f32) -> u8 {
     let rounded = value.round();
     if rounded <= 0.0 {
         0
@@ -744,7 +756,7 @@ fn pixel_offset(width: u32, x: u32, y: u32) -> usize {
 ///
 /// `out_a = src_a + dst_a * (1 - src_a)`
 /// `out_c = (src_c * src_a + dst_c * dst_a * (1 - src_a)) / out_a`
-fn source_over(dst: Rgba, src: Rgba, opacity: f32) -> Rgba {
+pub(crate) fn source_over(dst: Rgba, src: Rgba, opacity: f32) -> Rgba {
     if opacity == 0.0 || src.a == 0 {
         return dst;
     }
