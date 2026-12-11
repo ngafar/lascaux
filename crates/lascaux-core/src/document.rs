@@ -82,6 +82,31 @@ impl LayerId {
     }
 }
 
+pub(crate) struct StoredLayer {
+    pub id: LayerId,
+    pub name: String,
+    pub visible: bool,
+    pub opacity: Opacity,
+    pub pixels: Vec<Rgba>,
+}
+
+pub(crate) struct StoredLayerRef<'a> {
+    pub id: LayerId,
+    pub name: &'a str,
+    pub visible: bool,
+    pub opacity: Opacity,
+    pub pixels: &'a [Rgba],
+}
+
+pub(crate) enum StoredDocumentError {
+    Canvas,
+    Empty,
+    DuplicateId,
+    IdNotBelowHighWater,
+    EmptyName,
+    PixelCount,
+}
+
 #[derive(Clone, Debug)]
 struct Layer {
     id: LayerId,
@@ -286,6 +311,71 @@ impl Document {
         };
         Arc::make_mut(&mut self.layers[layer].pixels)[index] = pixel;
         Ok(())
+    }
+
+    /// Every stored layer id is below this value. Undo and redo keep the higher mark.
+    pub fn next_layer_id(&self) -> u64 {
+        self.next_id
+    }
+
+    pub fn raise_next_layer_id(&mut self, next_id: u64) {
+        if next_id > self.next_id {
+            self.next_id = next_id;
+        }
+    }
+
+    /// `layers` is ordered from bottom to top.
+    pub(crate) fn from_stored(
+        width: u32,
+        height: u32,
+        next_id: u64,
+        layers: Vec<StoredLayer>,
+    ) -> Result<Self, StoredDocumentError> {
+        let (width, height, len) =
+            canvas(width, height).map_err(|_| StoredDocumentError::Canvas)?;
+        if layers.is_empty() {
+            return Err(StoredDocumentError::Empty);
+        }
+        let mut seen = HashSet::new();
+        for layer in &layers {
+            if !seen.insert(layer.id) {
+                return Err(StoredDocumentError::DuplicateId);
+            }
+            if layer.id.raw() >= next_id {
+                return Err(StoredDocumentError::IdNotBelowHighWater);
+            }
+            if layer.name.is_empty() {
+                return Err(StoredDocumentError::EmptyName);
+            }
+            if layer.pixels.len() != len {
+                return Err(StoredDocumentError::PixelCount);
+            }
+        }
+        Ok(Self {
+            width,
+            height,
+            next_id,
+            layers: layers
+                .into_iter()
+                .map(|layer| Layer {
+                    id: layer.id,
+                    name: layer.name,
+                    visible: layer.visible,
+                    opacity: layer.opacity,
+                    pixels: Arc::new(layer.pixels),
+                })
+                .collect(),
+        })
+    }
+
+    pub(crate) fn stored_layers(&self) -> impl Iterator<Item = StoredLayerRef<'_>> + '_ {
+        self.layers.iter().map(|layer| StoredLayerRef {
+            id: layer.id,
+            name: layer.name.as_str(),
+            visible: layer.visible,
+            opacity: layer.opacity,
+            pixels: layer.pixels.as_slice(),
+        })
     }
 
     fn allocate_id(&mut self) -> LayerId {

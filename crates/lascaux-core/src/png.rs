@@ -79,6 +79,60 @@ pub fn png_preserves_layers(document: &Document) -> bool {
         && document.opacity(id) == Ok(Opacity::OPAQUE)
 }
 
+pub(crate) fn encode_rgba_png(
+    width: u32,
+    height: u32,
+    pixels: &[Rgba],
+) -> Result<Vec<u8>, PngError> {
+    let len = checked_len(width, height)?;
+    if pixels.len() != len {
+        return Err(PngError::MalformedBytes);
+    }
+    let mut bytes = Vec::with_capacity(len * 4);
+    for pixel in pixels {
+        bytes.extend_from_slice(&[pixel.r, pixel.g, pixel.b, pixel.a]);
+    }
+    let mut png = Vec::new();
+    PngEncoder::new(&mut png)
+        .write_image(&bytes, width, height, ExtendedColorType::Rgba8)
+        .map_err(|_| PngError::MalformedBytes)?;
+    Ok(png)
+}
+
+/// RGB, grayscale, and palette images are rejected so a missing alpha channel
+/// cannot become opaque pixels.
+pub(crate) fn decode_rgba_png(bytes: &[u8]) -> Result<(u32, u32, Vec<Rgba>), PngError> {
+    let (declared_width, declared_height) = declared_size(bytes)?;
+    checked_len(declared_width, declared_height)?;
+
+    let decoder = PngDecoder::new(Cursor::new(bytes)).map_err(|_| PngError::MalformedBytes)?;
+    if decoder.color_type() != image::ColorType::Rgba8 {
+        return Err(PngError::MalformedBytes);
+    }
+    let (width, height) = decoder.dimensions();
+    let len = checked_len(width, height)?;
+    let image = DynamicImage::from_decoder(decoder).map_err(|_| PngError::MalformedBytes)?;
+    let rgba = image.into_rgba8();
+    if rgba.width() != width || rgba.height() != height {
+        return Err(PngError::MalformedBytes);
+    }
+    let raw = rgba.into_raw();
+    let (chunks, rest) = raw.as_chunks::<4>();
+    if !rest.is_empty() || chunks.len() != len {
+        return Err(PngError::MalformedBytes);
+    }
+    let pixels = chunks
+        .iter()
+        .map(|chunk| Rgba {
+            r: chunk[0],
+            g: chunk[1],
+            b: chunk[2],
+            a: chunk[3],
+        })
+        .collect();
+    Ok((width, height, pixels))
+}
+
 /// Exports the document canvas as 8-bit RGBA PNG bytes.
 ///
 /// Layers composite from bottom to top.

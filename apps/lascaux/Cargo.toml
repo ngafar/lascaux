@@ -11,6 +11,7 @@ lascaux-ui = { path = "../../crates/lascaux-ui" }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 pollster = "1"
 rfd = "0.18"
+tempfile = "3.23"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 js-sys = "0.3.107"
@@ -21,11 +22,15 @@ web-sys = { version = "0.3.107", features = [
     "Blob",
     "BlobPropertyBag",
     "Document",
+    "DomException",
     "Element",
     "Event",
     "EventTarget",
     "File",
     "FileList",
+    "FileSystemFileHandle",
+    "FileSystemHandle",
+    "FileSystemWritableFileStream",
     "HtmlAnchorElement",
     "HtmlCanvasElement",
     "HtmlElement",

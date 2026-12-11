@@ -1,15 +1,33 @@
 use std::sync::mpsc;
 
+/// The shell keeps the real path or browser file handle. The window only
+/// supplies the name to suggest.
+pub enum ProjectSave {
+    /// Overwrite the shell's current project, or ask when it has none.
+    Save { suggested_name: String },
+    /// Always ask for a new file.
+    SaveAs { suggested_name: String },
+}
+
 /// File access the desktop or browser shell supplies.
 ///
 /// Each request receives one [`Reply`]. The shell answers it once, from any thread.
 pub trait Platform {
-    /// Asks the user for a PNG file and answers with [`FileEvent::Opened`].
-    fn open_png(&self, reply: Reply);
+    /// Asks the user for a PNG or `.lascaux` file and answers with [`FileEvent::Opened`].
+    fn open_file(&self, reply: Reply);
 
     /// Saves `bytes` under a name the user picks, suggesting `file_name`, and
-    /// answers with [`FileEvent::Exported`].
+    /// answers with [`FileEvent::Exported`] when the bytes are stored.
+    /// A download that only started answers with [`FileEvent::DownloadStarted`].
     fn export_png(&self, file_name: String, bytes: Vec<u8>, reply: Reply);
+
+    /// [`FileEvent::ProjectSaved`] means the bytes were stored.
+    /// [`FileEvent::DownloadStarted`] means a download started and the file may not exist.
+    fn save_project(&self, save: ProjectSave, bytes: Vec<u8>, reply: Reply);
+
+    /// `bound` is true when the window installed a `.lascaux` file from the last open.
+    /// `bound` is false when the window installed a PNG or a new document.
+    fn bind_opened_project(&self, bound: bool);
 
     /// The browser shell warns before the tab closes while this is true.
     fn set_unsaved(&self, _unsaved: bool) {}
@@ -19,6 +37,8 @@ pub trait Platform {
 pub enum FileEvent {
     Opened { file_name: String, bytes: Vec<u8> },
     Exported { file_name: String },
+    ProjectSaved { file_name: String },
+    DownloadStarted { file_name: String },
     Cancelled,
     Failed(String),
 }

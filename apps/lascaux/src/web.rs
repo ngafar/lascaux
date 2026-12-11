@@ -1,13 +1,12 @@
 //! Browser entry for the same editor window.
 //!
 //! [`WebHandle`] owns the runner. [`HANDLE`] keeps that owner alive after
-//! [`WebHandle::start`] returns. [`WebPlatform`] opens PNG files with a file
-//! input and exports them as downloads.
+//! [`WebHandle::start`] returns.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use lascaux_ui::{FileEvent, Platform, Reply, WebRunner};
+use lascaux_ui::{FileEvent, Platform, ProjectSave, Reply, WebRunner};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::prelude::wasm_bindgen;
 use wasm_bindgen::{JsCast as _, JsValue};
@@ -62,7 +61,10 @@ fn prevent_browser_shortcuts(canvas: &web_sys::HtmlCanvasElement) -> Result<(), 
     let listener =
         Closure::<dyn FnMut(web_sys::KeyboardEvent)>::new(|event: web_sys::KeyboardEvent| {
             let claim = (event.ctrl_key() || event.meta_key())
-                && matches!(event.key().as_str(), "n" | "N" | "0" | "1");
+                && matches!(
+                    event.key().as_str(),
+                    "n" | "N" | "o" | "O" | "s" | "S" | "z" | "Z" | "0" | "1"
+                );
             if claim {
                 event.prevent_default();
             }
@@ -85,6 +87,9 @@ fn canvas() -> web_sys::HtmlCanvasElement {
 /// Browser file access. The page warns before it closes while edits are unsaved.
 struct WebPlatform {
     unsaved: Rc<Cell<bool>>,
+    /// Writable handle from a confirmed project save. Opening a file through
+    /// the file input does not produce one.
+    project: Rc<RefCell<Option<web_sys::FileSystemFileHandle>>>,
 }
 
 impl WebPlatform {
@@ -106,12 +111,15 @@ impl WebPlatform {
         window()?
             .add_event_listener_with_callback("beforeunload", warn.as_ref().unchecked_ref())?;
         warn.forget();
-        Ok(Self { unsaved })
+        Ok(Self {
+            unsaved,
+            project: Rc::new(RefCell::new(None)),
+        })
     }
 }
 
 impl Platform for WebPlatform {
-    fn open_png(&self, reply: Reply) {
+    fn open_file(&self, reply: Reply) {
         let input = match file_input() {
             Ok(input) => input,
             Err(error) => {
@@ -141,18 +149,210 @@ impl Platform for WebPlatform {
     }
 
     fn export_png(&self, file_name: String, bytes: Vec<u8>, reply: Reply) {
-        let event = match download(&file_name, &bytes) {
-            Ok(()) => FileEvent::Exported { file_name },
-            Err(error) => FileEvent::Failed(format!(
-                "could not export {file_name}: {}",
-                describe(&error)
-            )),
+        spawn_local(async move {
+            let event =
+                match store_with_picker(&file_name, &bytes, "PNG image", ".png", "image/png").await
+                {
+                    PickerStore::Stored(_) => FileEvent::Exported { file_name },
+                    PickerStore::Cancelled => FileEvent::Cancelled,
+                    PickerStore::Download => download_started(file_name, &bytes, "image/png"),
+                    PickerStore::Failed(error) => FileEvent::Failed(format!(
+                        "could not export {file_name}: {}",
+                        describe(&error)
+                    )),
+                };
+            reply.send(event);
+        });
+    }
+
+    fn save_project(&self, save: ProjectSave, bytes: Vec<u8>, reply: Reply) {
+        let suggested = match &save {
+            ProjectSave::Save { suggested_name } | ProjectSave::SaveAs { suggested_name } => {
+                suggested_name.clone()
+            }
         };
-        reply.send(event);
+        let overwrite = matches!(save, ProjectSave::Save { .. });
+        let project = Rc::clone(&self.project);
+        let existing = if overwrite {
+            project.borrow().clone()
+        } else {
+            None
+        };
+        spawn_local(async move {
+            if let Some(handle) = existing {
+                let name = handle_name(&handle);
+                let event = match write_handle(&handle, &bytes).await {
+                    Ok(()) => FileEvent::ProjectSaved { file_name: name },
+                    Err(error) if is_abort(&error) => FileEvent::Cancelled,
+                    Err(error) => {
+                        FileEvent::Failed(format!("could not save {name}: {}", describe(&error)))
+                    }
+                };
+                reply.send(event);
+                return;
+            }
+            let event = match store_with_picker(
+                &suggested,
+                &bytes,
+                "Lascaux project",
+                ".lascaux",
+                "application/zip",
+            )
+            .await
+            {
+                PickerStore::Stored(handle) => {
+                    let file_name = handle_name(&handle);
+                    *project.borrow_mut() = Some(handle);
+                    FileEvent::ProjectSaved { file_name }
+                }
+                PickerStore::Cancelled => FileEvent::Cancelled,
+                PickerStore::Download => download_started(suggested, &bytes, "application/zip"),
+                PickerStore::Failed(error) => {
+                    FileEvent::Failed(format!("could not save {suggested}: {}", describe(&error)))
+                }
+            };
+            reply.send(event);
+        });
+    }
+
+    fn bind_opened_project(&self, _bound: bool) {
+        // The file input does not grant a writable handle, so the next Save asks again.
+        *self.project.borrow_mut() = None;
     }
 
     fn set_unsaved(&self, unsaved: bool) {
         self.unsaved.set(unsaved);
+    }
+}
+
+enum PickerStore {
+    Stored(web_sys::FileSystemFileHandle),
+    Cancelled,
+    Download,
+    Failed(JsValue),
+}
+
+async fn store_with_picker(
+    file_name: &str,
+    bytes: &[u8],
+    description: &str,
+    extension: &str,
+    mime: &str,
+) -> PickerStore {
+    if !picker_available() {
+        return PickerStore::Download;
+    }
+    match pick_and_write(file_name, bytes, description, extension, mime).await {
+        Ok(handle) => PickerStore::Stored(handle),
+        Err(error) if is_abort(&error) => PickerStore::Cancelled,
+        Err(error) if fallback_download(&error) => PickerStore::Download,
+        Err(error) => PickerStore::Failed(error),
+    }
+}
+
+fn picker_available() -> bool {
+    web_sys::window()
+        .and_then(|window| {
+            js_sys::Reflect::get(&window, &JsValue::from_str("showSaveFilePicker")).ok()
+        })
+        .is_some_and(|value| value.is_function())
+}
+
+async fn pick_and_write(
+    file_name: &str,
+    bytes: &[u8],
+    description: &str,
+    extension: &str,
+    mime: &str,
+) -> Result<web_sys::FileSystemFileHandle, JsValue> {
+    let window = window()?;
+    let picker = js_sys::Reflect::get(&window, &JsValue::from_str("showSaveFilePicker"))?;
+    let picker: js_sys::Function = picker.dyn_into()?;
+    let options = picker_options(file_name, description, extension, mime)?;
+    let promise = picker
+        .call1(&window, &options)?
+        .dyn_into::<js_sys::Promise>()?;
+    let handle: web_sys::FileSystemFileHandle = JsFuture::from(promise).await?.dyn_into()?;
+    write_handle(&handle, bytes).await?;
+    Ok(handle)
+}
+
+fn picker_options(
+    file_name: &str,
+    description: &str,
+    extension: &str,
+    mime: &str,
+) -> Result<JsValue, JsValue> {
+    let accept = js_sys::Object::new();
+    let extensions = js_sys::Array::of1(&JsValue::from_str(extension));
+    js_sys::Reflect::set(&accept, &JsValue::from_str(mime), &extensions)?;
+    let kind = js_sys::Object::new();
+    js_sys::Reflect::set(
+        &kind,
+        &JsValue::from_str("description"),
+        &JsValue::from_str(description),
+    )?;
+    js_sys::Reflect::set(&kind, &JsValue::from_str("accept"), &accept)?;
+    let options = js_sys::Object::new();
+    js_sys::Reflect::set(
+        &options,
+        &JsValue::from_str("suggestedName"),
+        &JsValue::from_str(file_name),
+    )?;
+    js_sys::Reflect::set(
+        &options,
+        &JsValue::from_str("types"),
+        &js_sys::Array::of1(&kind),
+    )?;
+    Ok(options.into())
+}
+
+async fn write_handle(handle: &web_sys::FileSystemFileHandle, bytes: &[u8]) -> Result<(), JsValue> {
+    let writable = JsFuture::from(handle.create_writable()).await?;
+    let write = js_sys::Reflect::get(&writable, &JsValue::from_str("write"))?
+        .dyn_into::<js_sys::Function>()?;
+    let data = js_sys::Uint8Array::from(bytes);
+    let wrote = write
+        .call1(&writable, &data)?
+        .dyn_into::<js_sys::Promise>()?;
+    JsFuture::from(wrote).await?;
+    let close = js_sys::Reflect::get(&writable, &JsValue::from_str("close"))?
+        .dyn_into::<js_sys::Function>()?;
+    let closed = close.call0(&writable)?.dyn_into::<js_sys::Promise>()?;
+    JsFuture::from(closed).await?;
+    Ok(())
+}
+
+fn handle_name(handle: &web_sys::FileSystemFileHandle) -> String {
+    let base: &web_sys::FileSystemHandle = handle.unchecked_ref();
+    base.name()
+}
+
+fn is_abort(error: &JsValue) -> bool {
+    error_name(error) == "AbortError"
+}
+
+fn fallback_download(error: &JsValue) -> bool {
+    matches!(
+        error_name(error).as_str(),
+        "SecurityError" | "NotSupportedError" | "TypeError"
+    )
+}
+
+fn error_name(error: &JsValue) -> String {
+    js_sys::Reflect::get(error, &JsValue::from_str("name"))
+        .ok()
+        .and_then(|value| value.as_string())
+        .unwrap_or_default()
+}
+
+fn download_started(file_name: String, bytes: &[u8], mime: &str) -> FileEvent {
+    match download(&file_name, bytes, mime) {
+        Ok(()) => FileEvent::DownloadStarted { file_name },
+        Err(error) => FileEvent::Failed(format!(
+            "could not download {file_name}: {}",
+            describe(&error)
+        )),
     }
 }
 
@@ -166,12 +366,11 @@ fn document() -> Result<web_sys::Document, JsValue> {
         .ok_or_else(|| JsValue::from_str("no document"))
 }
 
-/// A hidden `<input type=file>` for PNG files, attached to the page body.
 fn file_input() -> Result<web_sys::HtmlInputElement, JsValue> {
     let document = document()?;
     let input: web_sys::HtmlInputElement = document.create_element("input")?.unchecked_into();
     input.set_type("file");
-    input.set_accept(".png,image/png");
+    input.set_accept(".png,.lascaux,image/png");
     input.set_hidden(true);
     let body = document
         .body()
@@ -194,11 +393,11 @@ async fn read(file: web_sys::File, reply: Reply) {
     reply.send(event);
 }
 
-/// Starts a browser download of `bytes` as a PNG named `file_name`.
-fn download(file_name: &str, bytes: &[u8]) -> Result<(), JsValue> {
+/// The download starting is not confirmation that the user kept the file.
+fn download(file_name: &str, bytes: &[u8], mime: &str) -> Result<(), JsValue> {
     let parts = js_sys::Array::of1(&js_sys::Uint8Array::from(bytes));
     let options = web_sys::BlobPropertyBag::new();
-    options.set_type("image/png");
+    options.set_type(mime);
     let blob = web_sys::Blob::new_with_u8_array_sequence_and_options(&parts, &options)?;
     let url = web_sys::Url::create_object_url_with_blob(&blob)?;
     let anchor: web_sys::HtmlAnchorElement = document()?.create_element("a")?.unchecked_into();

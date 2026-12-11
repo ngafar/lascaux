@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use lascaux_core::{
-    Document, DocumentError, LayerId, PngError, Rgba, document_from_png, png_bytes,
-    png_preserves_layers,
+    Document, DocumentError, LayerId, PngError, ProjectError, Rgba, document_from_png,
+    document_from_project, png_bytes, png_preserves_layers, project_bytes,
 };
 
 /// Failure from running or parsing a command.
@@ -233,6 +233,10 @@ impl Session {
     /// Undo and redo exchange the current document with the previous or next one.
     /// An empty stack returns [`EngineError::EmptyHistory`].
     /// Undo and redo do not drop states to meet the budget.
+    ///
+    /// Layer ids are not reused after undo. The session keeps the higher
+    /// `next_layer_id` from the documents it swaps. [`Session::replace_document`]
+    /// starts from the new document's own mark.
     pub fn execute(&mut self, command: Command) -> Result<(), EngineError> {
         let next = match command {
             Command::Resize { width, height } => resize(self.document(), width, height)?,
@@ -312,7 +316,9 @@ impl Session {
 
     fn commit(&mut self, next: Document) {
         let next = self.fresh(next);
-        self.undo.push(replace(&mut self.current, next));
+        let mut previous = replace(&mut self.current, next);
+        share_high_water(&mut self.current.document, &mut previous.document);
+        self.undo.push(previous);
         self.redo.clear();
         while !self.undo.is_empty() && !self.retained_fits_budget() {
             self.undo.remove(0);
@@ -333,20 +339,28 @@ impl Session {
     }
 
     fn undo(&mut self) -> Result<(), EngineError> {
-        let Some(previous) = self.undo.pop() else {
+        let Some(mut previous) = self.undo.pop() else {
             return Err(EngineError::EmptyHistory);
         };
+        share_high_water(&mut self.current.document, &mut previous.document);
         self.redo.push(replace(&mut self.current, previous));
         Ok(())
     }
 
     fn redo(&mut self) -> Result<(), EngineError> {
-        let Some(next) = self.redo.pop() else {
+        let Some(mut next) = self.redo.pop() else {
             return Err(EngineError::EmptyHistory);
         };
+        share_high_water(&mut self.current.document, &mut next.document);
         self.undo.push(replace(&mut self.current, next));
         Ok(())
     }
+}
+
+fn share_high_water(left: &mut Document, right: &mut Document) {
+    let high = left.next_layer_id().max(right.next_layer_id());
+    left.raise_next_layer_id(high);
+    right.raise_next_layer_id(high);
 }
 
 fn quarter_turns(degrees: f32) -> Result<u32, EngineError> {

@@ -23,6 +23,7 @@ pub(crate) enum Discard {
     Replace {
         document: Document,
         file_name: String,
+        project: bool,
     },
     Close,
 }

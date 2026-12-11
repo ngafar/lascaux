@@ -3,7 +3,8 @@
 //! The window shows the current document. Resize, rotate, blur, layer edits, undo, and redo
 //! call [`Session::execute`]. New and Open replace the document and its history.
 //! The active layer belongs to the window. Choosing a layer leaves the session unchanged.
-//! Open and Export reach files through the shell's [`Platform`].
+//! Open, Save, Save As, and Export reach files through the shell's [`Platform`].
+//! Saving a project does not add a history entry.
 
 mod canvas;
 mod dialogs;
@@ -19,23 +20,26 @@ use std::mem::replace;
 use std::sync::mpsc;
 
 use lascaux_engine::{
-    Command, Document, LayerId, Revision, Rgba, Session, document_from_png, png_bytes,
-    png_preserves_layers,
+    Command, Document, LayerId, Revision, Rgba, Session, document_from_png, document_from_project,
+    png_bytes, project_bytes,
 };
 
 use canvas::Canvas;
 pub(crate) use dialogs::{Discard, Modal};
-pub use platform::{FileEvent, Platform, Reply};
+pub use platform::{FileEvent, Platform, ProjectSave, Reply};
 
 const UNTITLED: &str = "untitled.png";
 
 struct LascauxApp {
     session: Session,
     platform: Box<dyn Platform>,
-    /// Suggested name for the next export.
+    /// Name shown in the window. A project name when one is open, otherwise the PNG name.
     file_name: String,
-    /// Revision last opened or created, or last exported when that PNG restores the layers.
-    /// Any other revision is unsaved.
+    export_name: String,
+    /// File name of the open project, when the last confirmed project save or open set one.
+    project_name: Option<String>,
+    /// Revision last opened, created, or written by a confirmed project save.
+    /// Export does not change it. Any other revision is unsaved.
     saved: Revision,
     status: String,
     /// Layer the window is editing. Not stored in the document.
@@ -56,11 +60,8 @@ struct LascauxApp {
 /// The platform request whose [`Reply`] has not arrived. At most one at a time.
 enum FileTask {
     Opening,
-    Exporting {
-        revision: Revision,
-        /// Opening the exported PNG restores the layers that were current.
-        preserves_layers: bool,
-    },
+    Exporting,
+    Saving { revision: Revision },
 }
 
 impl LascauxApp {
@@ -73,6 +74,8 @@ impl LascauxApp {
             session,
             platform,
             file_name: UNTITLED.to_string(),
+            export_name: UNTITLED.to_string(),
+            project_name: None,
             saved,
             status: String::new(),
             active,
@@ -263,7 +266,7 @@ impl LascauxApp {
             }
         };
         match Document::new(width, height) {
-            Ok(document) => self.offer(document, UNTITLED.to_string()),
+            Ok(document) => self.offer(document, UNTITLED.to_string(), false),
             Err(error) => self.status = error.to_string(),
         }
     }
@@ -323,20 +326,35 @@ impl LascauxApp {
 
     fn open(&mut self) {
         self.file_task = Some(FileTask::Opening);
-        self.platform.open_png(self.reply());
+        self.platform.open_file(self.reply());
+    }
+
+    fn save(&mut self, save_as: bool) {
+        match project_bytes(self.session.document()) {
+            Ok(bytes) => {
+                let revision = self.session.revision();
+                let suggested_name = self
+                    .project_name
+                    .clone()
+                    .unwrap_or_else(|| lascaux_name_for(&self.export_name));
+                self.file_task = Some(FileTask::Saving { revision });
+                let save = if save_as {
+                    ProjectSave::SaveAs { suggested_name }
+                } else {
+                    ProjectSave::Save { suggested_name }
+                };
+                self.platform.save_project(save, bytes, self.reply());
+            }
+            Err(error) => self.status = error.to_string(),
+        }
     }
 
     fn export(&mut self) {
         match png_bytes(self.session.document()) {
             Ok(bytes) => {
-                let revision = self.session.revision();
-                let preserves_layers = png_preserves_layers(self.session.document());
-                self.file_task = Some(FileTask::Exporting {
-                    revision,
-                    preserves_layers,
-                });
+                self.file_task = Some(FileTask::Exporting);
                 self.platform
-                    .export_png(self.file_name.clone(), bytes, self.reply());
+                    .export_png(self.export_name.clone(), bytes, self.reply());
             }
             Err(error) => self.status = error.to_string(),
         }
@@ -362,49 +380,88 @@ impl LascauxApp {
         };
         match (task, event) {
             (FileTask::Opening, FileEvent::Opened { file_name, bytes }) => {
-                match document_from_png(&bytes) {
-                    Ok(document) => self.offer(document, file_name),
-                    Err(error) => self.status = format!("could not open {file_name}: {error}"),
+                self.open_bytes(file_name, &bytes);
+            }
+            (FileTask::Exporting, FileEvent::Exported { file_name }) => {
+                self.export_name = file_name.clone();
+                if self.project_name.is_none() {
+                    self.file_name = file_name;
                 }
             }
-            (
-                FileTask::Exporting {
-                    revision,
-                    preserves_layers,
-                },
-                FileEvent::Exported { file_name },
-            ) => {
-                if preserves_layers {
-                    self.saved = revision;
+            (FileTask::Saving { revision }, FileEvent::ProjectSaved { file_name }) => {
+                self.saved = revision;
+                if self.session.revision() == revision {
+                    self.status.clear();
+                } else {
+                    self.status = format!("saved {file_name}. Newer edits are still unsaved.");
                 }
+                if self.export_name == UNTITLED {
+                    self.export_name = png_name_for(&file_name);
+                }
+                self.project_name = Some(file_name.clone());
                 self.file_name = file_name;
+            }
+            (_, FileEvent::DownloadStarted { file_name }) => {
+                self.status = format!(
+                    "{file_name} was downloaded. The document stays unsaved until that file is kept."
+                );
             }
             (_, FileEvent::Failed(message)) => self.status = message,
             _ => {}
         }
     }
 
+    fn open_bytes(&mut self, file_name: String, bytes: &[u8]) {
+        if is_png(bytes) {
+            match document_from_png(bytes) {
+                Ok(document) => self.offer(document, file_name, false),
+                Err(error) => self.status = format!("could not open {file_name}: {error}"),
+            }
+            return;
+        }
+        if is_zip(bytes) || has_extension(&file_name, "lascaux") {
+            match document_from_project(bytes) {
+                Ok(document) => self.offer(document, file_name, true),
+                Err(error) => self.status = format!("could not open {file_name}: {error}"),
+            }
+            return;
+        }
+        match document_from_png(bytes) {
+            Ok(document) => self.offer(document, file_name, false),
+            Err(error) => self.status = format!("could not open {file_name}: {error}"),
+        }
+    }
+
     /// Installs `document`, or asks first when that would discard unsaved edits.
-    fn offer(&mut self, document: Document, file_name: String) {
+    fn offer(&mut self, document: Document, file_name: String, project: bool) {
         if self.unsaved() {
             self.modal = Modal::ConfirmDiscard(Discard::Replace {
                 document,
                 file_name,
+                project,
             });
         } else {
             self.modal = Modal::None;
-            self.install(document, file_name);
+            self.install(document, file_name, project);
         }
     }
 
-    fn install(&mut self, document: Document, file_name: String) {
+    fn install(&mut self, document: Document, file_name: String, project: bool) {
         self.session.replace_document(document);
         self.active = top_layer(self.session.document());
         self.clear_drafts();
         self.saved = self.session.revision();
+        if project {
+            self.project_name = Some(file_name.clone());
+            self.export_name = png_name_for(&file_name);
+        } else {
+            self.project_name = None;
+            self.export_name = file_name.clone();
+        }
         self.file_name = file_name;
         self.status.clear();
         self.canvas.fit();
+        self.platform.bind_opened_project(project);
     }
 
     fn confirm_discard(&mut self) {
@@ -415,7 +472,8 @@ impl LascauxApp {
             Discard::Replace {
                 document,
                 file_name,
-            } => self.install(document, file_name),
+                project,
+            } => self.install(document, file_name, project),
             Discard::Close => {
                 self.close_confirmed = true;
                 self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -477,7 +535,12 @@ impl LascauxApp {
         match action {
             shortcuts::Action::NewDocument if self.file_menu_enabled() => self.new_document(),
             shortcuts::Action::Open if self.file_menu_enabled() => self.open(),
-            shortcuts::Action::NewDocument | shortcuts::Action::Open => {}
+            shortcuts::Action::Save if self.file_menu_enabled() => self.save(false),
+            shortcuts::Action::SaveAs if self.file_menu_enabled() => self.save(true),
+            shortcuts::Action::NewDocument
+            | shortcuts::Action::Open
+            | shortcuts::Action::Save
+            | shortcuts::Action::SaveAs => {}
             shortcuts::Action::Undo => self.undo(),
             shortcuts::Action::Redo => self.redo(),
             shortcuts::Action::FitOnScreen => self.canvas.fit(),
@@ -597,6 +660,50 @@ fn startup_document() -> Document {
     document
 }
 
+fn is_png(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+}
+
+fn is_zip(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"PK\x03\x04")
+        || bytes.starts_with(b"PK\x05\x06")
+        || bytes.starts_with(b"PK\x07\x08")
+}
+
+fn png_name_for(project_name: &str) -> String {
+    let stem = strip_extension(project_name, "lascaux");
+    if stem.is_empty() {
+        UNTITLED.to_string()
+    } else {
+        format!("{stem}.png")
+    }
+}
+
+fn lascaux_name_for(export_name: &str) -> String {
+    let stem = strip_extension(export_name, "png");
+    if stem.is_empty() {
+        "untitled.lascaux".to_string()
+    } else {
+        format!("{stem}.lascaux")
+    }
+}
+
+fn strip_extension<'a>(name: &'a str, extension: &str) -> &'a str {
+    let Some((stem, ext)) = name.rsplit_once('.') else {
+        return name;
+    };
+    if ext.eq_ignore_ascii_case(extension) && !stem.is_empty() {
+        stem
+    } else {
+        name
+    }
+}
+
+fn has_extension(name: &str, extension: &str) -> bool {
+    name.rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case(extension))
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};
@@ -608,12 +715,17 @@ mod tests {
     };
 
     use super::canvas::{Screen, Tool, View, Viewport};
-    use super::{Discard, FileEvent, LascauxApp, Modal, Platform, Reply};
+    use super::{Discard, FileEvent, LascauxApp, Modal, Platform, ProjectSave, Reply};
 
     enum Request {
         Open(Reply),
         Export {
             file_name: String,
+            bytes: Vec<u8>,
+            reply: Reply,
+        },
+        Save {
+            save: ProjectSave,
             bytes: Vec<u8>,
             reply: Reply,
         },
@@ -627,7 +739,7 @@ mod tests {
     }
 
     impl Platform for FakePlatform {
-        fn open_png(&self, reply: Reply) {
+        fn open_file(&self, reply: Reply) {
             self.requests.borrow_mut().push(Request::Open(reply));
         }
 
@@ -638,6 +750,14 @@ mod tests {
                 reply,
             });
         }
+
+        fn save_project(&self, save: ProjectSave, bytes: Vec<u8>, reply: Reply) {
+            self.requests
+                .borrow_mut()
+                .push(Request::Save { save, bytes, reply });
+        }
+
+        fn bind_opened_project(&self, _bound: bool) {}
 
         fn set_unsaved(&self, unsaved: bool) {
             self.unsaved.set(unsaved);
@@ -813,7 +933,11 @@ mod tests {
 
     fn placed_app() -> (LascauxApp, FakePlatform) {
         let (mut app, platform) = app();
-        app.install(Document::new(300, 200).unwrap(), "wide.png".to_string());
+        app.install(
+            Document::new(300, 200).unwrap(),
+            "wide.png".to_string(),
+            false,
+        );
         frame_uploads(&mut app);
         (app, platform)
     }
@@ -975,11 +1099,11 @@ mod tests {
             snapshot(expected.document())
         );
         assert_ne!(snapshot(expected.document()), snapshot(&photo()));
-        assert!(!app.unsaved());
+        assert!(app.unsaved());
         assert_eq!(app.file_name, "photo-blur.png");
         assert!(app.status.is_empty());
         frame_uploads(&mut app);
-        assert!(!platform.unsaved.get());
+        assert!(platform.unsaved.get());
     }
 
     #[test]
@@ -1169,12 +1293,14 @@ mod tests {
     }
 
     #[test]
-    fn export_of_unpreserved_layers_stays_unsaved_and_close_still_asks() {
+    fn export_never_marks_the_document_saved() {
         let (mut flat, platform) = app();
         flat.rotate();
         confirm_export(&mut flat, &platform, "flat.png");
-        assert!(!flat.unsaved());
+        assert!(flat.unsaved());
         assert_eq!(flat.file_name, "flat.png");
+        flat.undo();
+        assert!(!flat.unsaved());
 
         let (mut stacked, platform) = app();
         stacked.add_layer();
@@ -1222,6 +1348,229 @@ mod tests {
             file_name: file_name.to_string(),
         });
         app.receive_file_events();
+    }
+
+    fn take_save(platform: &FakePlatform) -> (ProjectSave, Vec<u8>, Reply) {
+        match platform.requests.borrow_mut().pop() {
+            Some(Request::Save { save, bytes, reply }) => (save, bytes, reply),
+            _ => panic!("expected a project save"),
+        }
+    }
+
+    fn layered_document() -> Document {
+        let mut document = Document::new(1, 1).unwrap();
+        let bottom = document.layer_ids().next().unwrap();
+        document
+            .set_pixel(
+                bottom,
+                0,
+                0,
+                Rgba {
+                    r: 12,
+                    g: 34,
+                    b: 56,
+                    a: 0,
+                },
+            )
+            .unwrap();
+        document.rename_layer(bottom, "Under").unwrap();
+        document.set_visible(bottom, false).unwrap();
+        let top = document.add_layer();
+        document.rename_layer(top, "Over").unwrap();
+        document
+            .set_pixel(
+                top,
+                0,
+                0,
+                Rgba {
+                    r: 9,
+                    g: 8,
+                    b: 7,
+                    a: 255,
+                },
+            )
+            .unwrap();
+        let mut session = Session::new(document);
+        session
+            .execute(Command::SetLayerOpacity {
+                id: top,
+                opacity: 0.4,
+            })
+            .unwrap();
+        session.document().clone()
+    }
+
+    #[test]
+    fn save_confirms_only_the_revision_that_was_written() {
+        let (mut app, platform) = app();
+        app.install(layered_document(), "artwork.png".into(), false);
+        let before = app.session.revision();
+        app.save(false);
+        let (save, bytes, reply) = take_save(&platform);
+        assert!(matches!(save, ProjectSave::Save { .. }));
+        assert_eq!(app.session.revision(), before);
+        assert!(!app.file_menu_enabled());
+
+        app.add_layer();
+        let during = app.session.revision();
+        reply.send(FileEvent::ProjectSaved {
+            file_name: "artwork.lascaux".into(),
+        });
+        app.receive_file_events();
+        assert_eq!(app.session.revision(), during);
+        assert!(app.unsaved());
+        assert_eq!(app.file_name, "artwork.lascaux");
+        assert_eq!(app.session.document().layer_ids().count(), 3);
+        let opened = lascaux_engine::document_from_project(&bytes).unwrap();
+        assert_eq!(opened.layer_ids().count(), 2);
+        assert!(app.file_menu_enabled());
+
+        app.undo();
+        app.save(true);
+        let (_, bytes, reply) = take_save(&platform);
+        reply.send(FileEvent::ProjectSaved {
+            file_name: "kept.lascaux".into(),
+        });
+        app.receive_file_events();
+        assert!(!app.unsaved());
+        assert_eq!(app.file_name, "kept.lascaux");
+        assert_eq!(app.export_name, "artwork.png");
+        let opened = lascaux_engine::document_from_project(&bytes).unwrap();
+        let bottom = opened.layer_ids().next().unwrap();
+        assert_eq!(opened.layer_name(bottom).unwrap(), "Under");
+        assert!(!opened.is_visible(bottom).unwrap());
+        app.undo();
+        assert!(!app.unsaved());
+    }
+
+    #[test]
+    fn a_save_records_the_written_revision_when_later_edits_exist() {
+        let (mut app, platform) = app();
+        let id = app.active;
+        let original = app.session.document().pixel(id, 0, 0).unwrap();
+        app.rotate();
+        let rotated = app.session.document().pixel(id, 0, 0).unwrap();
+        assert_ne!(original, rotated);
+        app.save(false);
+        app.add_layer();
+        let (_, bytes, reply) = take_save(&platform);
+        reply.send(FileEvent::ProjectSaved {
+            file_name: "artwork.lascaux".into(),
+        });
+        app.receive_file_events();
+        assert!(app.unsaved());
+        assert!(app.status.contains("Newer edits are still unsaved."));
+        let written = lascaux_engine::document_from_project(&bytes).unwrap();
+        assert_eq!(written.layer_ids().count(), 1);
+        assert_eq!(written.pixel(id, 0, 0).unwrap(), rotated);
+
+        app.undo();
+        assert!(!app.unsaved());
+        assert_eq!(app.session.document().pixel(id, 0, 0).unwrap(), rotated);
+
+        app.undo();
+        assert!(app.unsaved());
+        assert_eq!(app.session.document().pixel(id, 0, 0).unwrap(), original);
+        app.redo();
+        assert!(!app.unsaved());
+        app.redo();
+        assert!(app.unsaved());
+        assert_eq!(app.session.document().layer_ids().count(), 2);
+    }
+
+    #[test]
+    fn cancelled_failed_or_downloaded_save_keeps_the_document() {
+        let (mut app, platform) = app();
+        app.rotate();
+        let edited = current(&app);
+
+        app.save(false);
+        drop(take_save(&platform).2);
+        app.receive_file_events();
+        assert!(app.unsaved());
+        assert_eq!(current(&app), edited);
+        assert_eq!(app.file_name, "untitled.png");
+
+        app.save(false);
+        let (_, _, reply) = take_save(&platform);
+        reply.send(FileEvent::Failed(
+            "could not write project: disk full".into(),
+        ));
+        app.receive_file_events();
+        assert!(app.unsaved());
+        assert_eq!(app.status, "could not write project: disk full");
+        assert_eq!(current(&app), edited);
+
+        app.save(false);
+        let (_, _, reply) = take_save(&platform);
+        reply.send(FileEvent::DownloadStarted {
+            file_name: "untitled.lascaux".into(),
+        });
+        app.receive_file_events();
+        assert!(app.unsaved());
+        assert_eq!(app.file_name, "untitled.png");
+        assert!(app.status.contains("untitled.lascaux"));
+    }
+
+    #[test]
+    fn open_project_restores_layers_and_a_bad_project_does_not() {
+        let (mut app, platform) = app();
+        let document = layered_document();
+        let bytes = lascaux_engine::project_bytes(&document).unwrap();
+        let bottom = document.layer_ids().next().unwrap();
+        open_with(
+            &mut app,
+            &platform,
+            opened("painting.lascaux", bytes.clone()),
+        );
+        assert!(!app.unsaved());
+        assert_eq!(app.file_name, "painting.lascaux");
+        assert_eq!(app.export_name, "painting.png");
+        let opened_doc = app.session.document();
+        assert_eq!(opened_doc.layer_name(bottom).unwrap(), "Under");
+        assert!(!opened_doc.is_visible(bottom).unwrap());
+        assert_eq!(
+            opened_doc
+                .opacity(opened_doc.layer_ids().last().unwrap())
+                .unwrap()
+                .value(),
+            0.4
+        );
+        assert_eq!(
+            opened_doc.pixel(bottom, 0, 0).unwrap(),
+            Some(Rgba {
+                r: 12,
+                g: 34,
+                b: 56,
+                a: 0
+            })
+        );
+
+        app.rotate();
+        let edited = current(&app);
+        open_with(
+            &mut app,
+            &platform,
+            opened("broken.lascaux", b"PK\x03\x04not a zip".to_vec()),
+        );
+        assert_eq!(current(&app), edited);
+        assert!(app.status.contains("broken.lascaux"));
+        assert_eq!(app.file_name, "painting.lascaux");
+    }
+
+    #[test]
+    fn download_of_a_png_does_not_clear_unsaved_edits() {
+        let (mut app, platform) = app();
+        app.rotate();
+        app.export();
+        let (_, _, reply) = platform.take_export();
+        reply.send(FileEvent::DownloadStarted {
+            file_name: "untitled.png".into(),
+        });
+        app.receive_file_events();
+        assert!(app.unsaved());
+        assert_eq!(app.file_name, "untitled.png");
+        assert!(app.status.contains("untitled.png"));
     }
 
     #[test]
@@ -1802,7 +2151,7 @@ mod tests {
     #[test]
     fn move_layer_changes_order_and_the_composite() {
         let (mut app, _platform) = app();
-        app.install(red_under_blue(), "colors.png".into());
+        app.install(red_under_blue(), "colors.png".into(), false);
         let top = app.active;
         let bottom = app.session.document().layer_ids().next().unwrap();
         let blue = app.session.document().composite_rgba8();
@@ -1875,7 +2224,7 @@ mod tests {
     #[test]
     fn delete_selects_the_survivor_and_the_last_layer_stays() {
         let (mut stacked, _platform) = app();
-        stacked.install(red_under_blue(), "colors.png".into());
+        stacked.install(red_under_blue(), "colors.png".into(), false);
         let survivor = stacked.session.document().layer_ids().next().unwrap();
         stacked.delete_layer();
         assert_eq!(

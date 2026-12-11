@@ -11,7 +11,13 @@ pub(crate) fn show(app: &mut LascauxApp, ui: &mut egui::Ui) {
             if item(ui, enabled, "Open…", Action::Open) {
                 app.open();
             }
-            if plain(ui, enabled, "Export…") {
+            if item(ui, enabled, "Save", Action::Save) {
+                app.save(false);
+            }
+            if item(ui, enabled, "Save As…", Action::SaveAs) {
+                app.save(true);
+            }
+            if plain(ui, enabled, "Export PNG…") {
                 app.export();
             }
         });
