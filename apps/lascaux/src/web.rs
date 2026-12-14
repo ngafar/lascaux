@@ -237,6 +237,15 @@ impl Platform for WebPlatform {
         self.project.borrow_mut().release(document);
     }
 
+    fn retire_studio(&self) {
+        self.project.borrow_mut().clear();
+        self.handles.borrow_mut().clear();
+    }
+
+    fn studio_write_is_async(&self) -> bool {
+        true
+    }
+
     fn set_unsaved(&self, unsaved: bool) {
         self.unsaved.set(unsaved);
     }
@@ -612,19 +621,12 @@ async fn read_studio_db() -> Result<
         .into_iter()
         .filter_map(|(key, value)| bytes_of(&value).map(|bytes| (key, bytes)))
         .collect();
-    let mut handle_map = BTreeMap::new();
-    for (key, value) in handles {
-        let Ok(id) = key.parse::<u64>() else {
-            continue;
-        };
-        if let Ok(handle) = value.dyn_into::<web_sys::FileSystemFileHandle>() {
-            handle_map.insert(id, handle);
-        }
-    }
+    let current_handles = checkpoint_handles(&handles, "c-");
+    let previous_handles = checkpoint_handles(&handles, "p-");
     let had_record = current.is_some() || previous.is_some();
     if let Some(bytes) = current {
         match studio_from_manifest(&bytes, &blob_bytes) {
-            Ok(image) => return Ok((Some(image), handle_map)),
+            Ok(image) => return Ok((Some(image), current_handles)),
             Err(error) if error == "unsupported studio version" => return Err(error),
             Err(_) => {}
         }
@@ -632,12 +634,12 @@ async fn read_studio_db() -> Result<
     if let Some(bytes) = previous
         && let Ok(image) = studio_from_manifest(&bytes, &blob_bytes)
     {
-        return Ok((Some(image), handle_map));
+        return Ok((Some(image), previous_handles));
     }
     if had_record {
         return Err("the studio file is damaged".to_string());
     }
-    Ok((None, handle_map))
+    Ok((None, BTreeMap::new()))
 }
 
 fn studio_from_manifest(
@@ -656,7 +658,7 @@ fn studio_from_manifest(
 }
 
 async fn save_studio_db(
-    _generation: u64,
+    generation: u64,
     encoded: &EncodedStudio,
     handles: Vec<(u64, web_sys::FileSystemFileHandle)>,
 ) -> Result<(), String> {
@@ -675,18 +677,59 @@ async fn save_studio_db(
         )
         .map_err(|error| describe(&error))?;
     let meta = tx.object_store("meta").map_err(|error| describe(&error))?;
+    let stored_generation = idb_string(
+        &meta
+            .get(&JsValue::from_str("generation"))
+            .map_err(|error| describe(&error))?,
+    )
+    .await
+    .and_then(|text| text.parse::<u64>().ok())
+    .unwrap_or(0);
+    if generation < stored_generation {
+        let _ = tx.abort();
+        return Ok(());
+    }
     let current = idb_bytes(
         &meta
             .get(&JsValue::from_str("current"))
             .map_err(|error| describe(&error))?,
     )
     .await;
-    if let Some(bytes) = current.as_ref() {
-        if studio_from_manifest(bytes, &[])
+    let previous = idb_bytes(
+        &meta
+            .get(&JsValue::from_str("previous"))
+            .map_err(|error| describe(&error))?,
+    )
+    .await;
+    let blob_store = tx.object_store("blobs").map_err(|error| describe(&error))?;
+    let stored_blobs = idb_pairs(&blob_store)
+        .await
+        .map_err(|error| describe(&error))?;
+    let blob_bytes: Vec<(String, Vec<u8>)> = stored_blobs
+        .iter()
+        .filter_map(|(key, value)| bytes_of(value).map(|bytes| (key.clone(), bytes)))
+        .collect();
+    if let Some(bytes) = current.as_ref()
+        && studio_from_manifest(bytes, &[])
             .is_err_and(|error| error == "unsupported studio version")
-        {
-            return Err("unsupported studio version".to_string());
-        }
+    {
+        return Err("unsupported studio version".to_string());
+    }
+    let current_complete = current
+        .as_ref()
+        .is_some_and(|bytes| studio_from_manifest(bytes, &blob_bytes).is_ok());
+    let handle_store = tx
+        .object_store("handles")
+        .map_err(|error| describe(&error))?;
+    let existing_handles = idb_pairs(&handle_store)
+        .await
+        .map_err(|error| describe(&error))?;
+    let previous_handles = if current_complete {
+        checkpoint_handles(&existing_handles, "c-")
+    } else {
+        checkpoint_handles(&existing_handles, "p-")
+    };
+    if current_complete && let Some(bytes) = current.as_ref() {
         let array = js_sys::Uint8Array::from(bytes.as_slice());
         meta.put_with_key(&array, &JsValue::from_str("previous"))
             .map_err(|error| describe(&error))?;
@@ -694,25 +737,85 @@ async fn save_studio_db(
     let array = js_sys::Uint8Array::from(encoded.manifest.as_slice());
     meta.put_with_key(&array, &JsValue::from_str("current"))
         .map_err(|error| describe(&error))?;
-    let blobs = tx.object_store("blobs").map_err(|error| describe(&error))?;
+    meta.put_with_key(
+        &JsValue::from_str(&generation.to_string()),
+        &JsValue::from_str("generation"),
+    )
+    .map_err(|error| describe(&error))?;
     for (hash, bytes) in &encoded.blobs {
         let array = js_sys::Uint8Array::from(bytes.as_slice());
-        blobs
+        blob_store
             .put_with_key(&array, &JsValue::from_str(hash))
             .map_err(|error| describe(&error))?;
     }
-    let handle_store = tx
-        .object_store("handles")
-        .map_err(|error| describe(&error))?;
     handle_store.clear().map_err(|error| describe(&error))?;
+    for (id, handle) in &previous_handles {
+        handle_store
+            .put_with_key(handle, &JsValue::from_str(&format!("p-{id}")))
+            .map_err(|error| describe(&error))?;
+    }
     for (id, handle) in &handles {
         handle_store
-            .put_with_key(handle, &JsValue::from_str(&id.to_string()))
+            .put_with_key(handle, &JsValue::from_str(&format!("c-{id}")))
             .map_err(|error| describe(&error))?;
+    }
+    let mut keep = lascaux_studio::referenced_blobs(&encoded.manifest).unwrap_or_default();
+    let previous_manifest = if current_complete { current } else { previous };
+    if let Some(bytes) = previous_manifest.as_ref()
+        && let Ok(hashes) = lascaux_studio::referenced_blobs(bytes)
+    {
+        keep.extend(hashes);
+    }
+    let blob_keys = idb_pairs(&blob_store)
+        .await
+        .map_err(|error| describe(&error))?;
+    for (key, _) in blob_keys {
+        if !keep.contains(&key) {
+            blob_store
+                .delete(&JsValue::from_str(&key))
+                .map_err(|error| describe(&error))?;
+        }
     }
     idb_transaction_done(&tx)
         .await
         .map_err(|error| describe(&error))
+}
+
+fn checkpoint_handles(
+    pairs: &[(String, JsValue)],
+    prefix: &str,
+) -> BTreeMap<u64, web_sys::FileSystemFileHandle> {
+    let mut handles = BTreeMap::new();
+    for (key, value) in pairs {
+        let id_text = if prefix.is_empty() {
+            if !key.chars().all(|character| character.is_ascii_digit()) {
+                continue;
+            }
+            key.as_str()
+        } else {
+            let Some(rest) = key.strip_prefix(prefix) else {
+                continue;
+            };
+            rest
+        };
+        let Ok(id) = id_text.parse::<u64>() else {
+            continue;
+        };
+        if let Ok(handle) = value.clone().dyn_into::<web_sys::FileSystemFileHandle>() {
+            handles.insert(id, handle);
+        }
+    }
+    if prefix == "c-" && handles.is_empty() {
+        return checkpoint_handles(pairs, "");
+    }
+    handles
+}
+
+async fn idb_string(request: &web_sys::IdbRequest) -> Option<String> {
+    idb_request(request)
+        .await
+        .ok()
+        .and_then(|value| value.as_string())
 }
 
 async fn open_studio_db() -> Result<web_sys::IdbDatabase, JsValue> {

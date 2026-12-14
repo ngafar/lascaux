@@ -120,6 +120,13 @@ impl<T> ProjectDestinations<T> {
         self.open.remove(&document.raw());
         self.destinations.remove(&document.raw());
     }
+
+    /// Drops every destination. The next studio must register its own files.
+    pub fn clear(&mut self) {
+        self.destinations.clear();
+        self.open.clear();
+        self.pending = None;
+    }
 }
 
 /// File access the desktop or browser shell supplies.
@@ -211,6 +218,14 @@ pub trait Platform {
     /// Asks for a portable studio file.
     fn open_backup(&self, reply: Reply) {
         reply.send(FileEvent::Cancelled);
+    }
+
+    /// Drops file destinations from the studio that is being replaced.
+    fn retire_studio(&self) {}
+
+    /// The shell cannot finish a studio write before the call returns.
+    fn studio_write_is_async(&self) -> bool {
+        false
     }
 }
 

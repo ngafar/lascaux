@@ -16,6 +16,8 @@ pub(crate) enum Modal {
         radius_text: String,
     },
     ConfirmDiscard(Discard),
+    /// Replace the open studio with a validated backup.
+    ConfirmRestore,
 }
 
 /// What confirming the discard of unsaved edits does.
@@ -87,6 +89,19 @@ pub(crate) fn show(app: &mut LascauxApp, ctx: &egui::Context) {
                 app.confirm_blur();
             } else if cancel || response.should_close() {
                 app.cancel_resize_or_blur();
+            }
+        }
+        Modal::ConfirmRestore => {
+            let prompt = app.restore_prompt();
+            let response = egui::Modal::new(egui::Id::unique("confirm-restore")).show(ctx, |ui| {
+                ui.label(prompt);
+                choice(ui, "Replace")
+            });
+            let (replace, cancel) = response.inner;
+            if replace {
+                app.confirm_restore();
+            } else if cancel || response.should_close() {
+                app.cancel_restore();
             }
         }
         Modal::ConfirmDiscard(_) => {

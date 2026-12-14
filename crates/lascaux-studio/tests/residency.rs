@@ -392,3 +392,84 @@ fn a_missing_external_path_is_kept_on_the_document() {
     );
     assert_eq!(restored.studio.documents().next(), Some(id));
 }
+
+#[test]
+fn names_and_the_active_layer_are_stored_without_repacking_pixels() {
+    let mut studio = Studio::new();
+    let world = world();
+    let id = studio.open(Document::new(2, 2).unwrap());
+    studio.execute(id, Command::AddLayer).unwrap();
+    let layers: Vec<_> = studio.session(id).unwrap().document().layer_ids().collect();
+    let mut meta = chrome(&studio, &world);
+    meta.documents[0].active_layer = layers[0].raw();
+    meta.documents[0].file_name = "untitled.png".to_string();
+    meta.documents[0].saved_revision = 0;
+    let mut cache = None;
+    let encoded = capture_studio(&studio, &world, &meta, &mut cache, 1).unwrap();
+    cache.as_mut().unwrap().mark_sent();
+    meta.documents[0].file_name = "Landscape.lascaux".to_string();
+    meta.documents[0].project_name = Some("Landscape.lascaux".to_string());
+    meta.documents[0].association =
+        FileAssociation::Path("/paintings/Landscape.lascaux".to_string());
+    meta.documents[0].saved_revision = studio.session(id).unwrap().revision().raw();
+    meta.documents[0].active_layer = layers[1].raw();
+    let renamed = capture_studio(&studio, &world, &meta, &mut cache, 1).unwrap();
+    assert!(renamed.blobs.is_empty());
+    let restored = restore_studio(&lascaux_studio::StudioImage {
+        manifest: renamed.manifest,
+        blobs: encoded.blobs,
+    })
+    .unwrap();
+    let document = &restored.chrome.documents[0];
+    assert_eq!(document.file_name, "Landscape.lascaux");
+    assert_eq!(document.project_name.as_deref(), Some("Landscape.lascaux"));
+    assert_eq!(
+        document.association,
+        FileAssociation::Path("/paintings/Landscape.lascaux".to_string())
+    );
+    assert_eq!(document.saved_revision, meta.documents[0].saved_revision);
+    assert_eq!(document.active_layer, layers[1].raw());
+}
+
+#[test]
+fn an_incomplete_checkpoint_falls_back_to_the_previous_one() {
+    let dir = scratch();
+    let store = DirectoryStore::new(&dir);
+    let mut studio = Studio::new();
+    let mut world = world();
+    let document = Document::new(2, 2).unwrap();
+    let layer = document.layer_ids().next().unwrap();
+    let id = studio.open(document);
+    world.open_view(id);
+    let meta = chrome(&studio, &world);
+    let mut cache = None;
+    let first = capture_studio(&studio, &world, &meta, &mut cache, 1).unwrap();
+    store.save(1, &first).unwrap();
+    let before = studio.session(id).unwrap().revision();
+    studio.execute(id, paint(layer)).unwrap();
+    let second = capture_studio(&studio, &world, &chrome(&studio, &world), &mut cache, 2).unwrap();
+    store.save(2, &second).unwrap();
+    let first_hashes: std::collections::BTreeSet<_> =
+        first.blobs.iter().map(|(hash, _)| hash.clone()).collect();
+    let unique = second
+        .blobs
+        .iter()
+        .find(|(hash, _)| !first_hashes.contains(hash))
+        .expect("the stroke stored a new buffer");
+    let blob = dir.join("blobs").join(&unique.0);
+    fs::remove_file(&blob).unwrap();
+    let recovered = store.load().unwrap().unwrap();
+    assert_eq!(recovered.manifest, first.manifest);
+
+    fs::write(&blob, vec![0; unique.1.len()]).unwrap();
+    store.save(3, &second).unwrap();
+    fs::write(&blob, vec![1; unique.1.len()]).unwrap();
+    let recovered = store.load().unwrap().unwrap();
+    let restored = restore_studio(&recovered).unwrap();
+    assert_eq!(restored.studio.session(id).unwrap().revision(), before);
+    assert!(store.save(1, &first).is_ok());
+    assert_ne!(fs::read(dir.join("manifest.json")).unwrap(), first.manifest);
+    let kept = store.load().unwrap().unwrap();
+    assert_eq!(kept.manifest, first.manifest);
+    let _ = fs::remove_dir_all(&dir);
+}

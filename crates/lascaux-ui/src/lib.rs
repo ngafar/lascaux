@@ -110,6 +110,10 @@ struct LascauxApp {
     seen_brush: BrushSettings,
     seen_tool: canvas::Tool,
     seen_mode: SelectionMode,
+    /// Distinguishes a generation started before the studio was replaced.
+    studio_epoch: u64,
+    pending_restore: Option<lascaux_studio::RestoredStudio>,
+    restore_when_stored: bool,
 }
 
 /// The platform request whose [`Reply`] has not arrived. At most one at a time.
@@ -174,6 +178,9 @@ impl LascauxApp {
             seen_brush: BrushSettings::default(),
             seen_tool: canvas::Tool::default(),
             seen_mode: SelectionMode::Replace,
+            studio_epoch: 1,
+            pending_restore: None,
+            restore_when_stored: false,
         };
         match boot {
             Ok(Some(image)) => match restore_studio(&image) {
@@ -222,6 +229,11 @@ impl LascauxApp {
     }
 
     fn install_restored(&mut self, restored: lascaux_studio::RestoredStudio) {
+        self.apply_restored(restored, true);
+    }
+
+    /// `bind_files` reconnects writable destinations. A portable backup does not.
+    fn apply_restored(&mut self, restored: lascaux_studio::RestoredStudio, bind_files: bool) {
         self.studio = restored.studio;
         self.world = restored.world;
         self.arranged = true;
@@ -238,11 +250,30 @@ impl LascauxApp {
         self.seen_tool = self.tool;
         self.seen_mode = self.selection_mode;
         for document in restored.chrome.documents {
-            let missing = !self
-                .platform
-                .restore_file(document.id, &document.association);
-            let status = if missing {
-                match &document.association {
+            let (missing, status_association) = if bind_files {
+                (
+                    !self
+                        .platform
+                        .restore_file(document.id, &document.association),
+                    document.association.clone(),
+                )
+            } else {
+                self.platform.bind_opened_project(document.id, false);
+                (true, document.association.clone())
+            };
+            let status = if !bind_files {
+                match &status_association {
+                    FileAssociation::Path(path) => {
+                        format!("{path} is not opened for writing. Save to choose a file.")
+                    }
+                    FileAssociation::Browser => {
+                        "The browser file is not opened for writing. Save to choose a file."
+                            .to_string()
+                    }
+                    FileAssociation::None => String::new(),
+                }
+            } else if missing {
+                match &status_association {
                     FileAssociation::Path(path) => {
                         format!("{path} is missing. The painting is still in the studio.")
                     }
@@ -286,11 +317,18 @@ impl LascauxApp {
         }
         let _ = self.world.take_changed();
         self.art_cache = None;
-        self.art_stamp = 0;
-        self.generation = 0;
-        self.stored_generation = 0;
         self.persist_hold = false;
         self.persist_error = None;
+    }
+
+    /// Cancels work that still names documents from the studio being replaced.
+    fn retire_runtime(&mut self) {
+        self.cancel_generation();
+        self.studio_epoch = self.studio_epoch.wrapping_add(1);
+        self.file_task = None;
+        while self.events.try_recv().is_ok() {}
+        while self.gen_events.try_recv().is_ok() {}
+        self.platform.retire_studio();
     }
 
     fn mark_art(&mut self) {
@@ -447,6 +485,9 @@ impl LascauxApp {
                     }
                 }
             }
+        }
+        if self.restore_when_stored && !self.studio_at_risk() {
+            self.complete_restore();
         }
     }
 
@@ -1156,15 +1197,69 @@ impl LascauxApp {
         };
         match restore_studio(&image) {
             Ok(restored) => {
-                self.cancel_gestures();
-                self.install_restored(restored);
-                self.mark_art();
-                self.set_focused_status("Restored the studio backup.".to_string());
+                self.pending_restore = Some(restored);
+                self.restore_when_stored = false;
+                self.modal = Modal::ConfirmRestore;
             }
             Err(error) => {
                 self.set_focused_status(format!("could not restore the studio: {error}"));
             }
         }
+    }
+
+    fn confirm_restore(&mut self) {
+        if self.pending_restore.is_none() || self.restore_when_stored {
+            return;
+        }
+        if self.platform.stores_studio() && self.studio_at_risk() {
+            if self.platform.studio_write_is_async() {
+                self.restore_when_stored = true;
+                if self.writing.is_none() {
+                    self.debounce = Instant::now().checked_sub(PERSIST_DELAY);
+                }
+                return;
+            }
+            if let Err(error) = self.flush_studio() {
+                self.set_focused_status(format!(
+                    "The current studio was not stored ({error}). The backup was not restored."
+                ));
+                return;
+            }
+        }
+        self.complete_restore();
+    }
+
+    fn complete_restore(&mut self) {
+        self.restore_when_stored = false;
+        let Some(restored) = self.pending_restore.take() else {
+            return;
+        };
+        self.modal = Modal::None;
+        self.cancel_gestures();
+        self.retire_runtime();
+        self.apply_restored(restored, false);
+        self.mark_art();
+        if !self.platform.stores_studio() {
+            self.set_focused_status(
+                "Restored the studio backup. Save to choose a file for each painting.".to_string(),
+            );
+            return;
+        }
+        match self.flush_studio() {
+            Ok(()) => self.set_focused_status(
+                "Restored the studio backup. Save to choose a file for each painting.".to_string(),
+            ),
+            Err(error) => self.set_focused_status(format!(
+                "The backup is open, but it could not be stored ({error})."
+            )),
+        }
+    }
+
+    fn cancel_restore(&mut self) {
+        self.pending_restore = None;
+        self.restore_when_stored = false;
+        self.modal = Modal::None;
+        self.clear_focused_status();
     }
 
     fn set_status(&mut self, id: DocumentId, status: String) {
@@ -1528,7 +1623,21 @@ impl LascauxApp {
     }
 
     fn close_modal(&mut self) {
+        if matches!(self.modal, Modal::ConfirmRestore) {
+            self.cancel_restore();
+            return;
+        }
         self.modal = Modal::None;
+    }
+
+    pub(crate) fn restore_prompt(&self) -> String {
+        if self.restore_when_stored {
+            "Storing the current studio. The backup replaces it when that store finishes."
+                .to_string()
+        } else {
+            "Replace the open studio with this backup? The current studio is stored first. Save to choose a file for each painting."
+                .to_string()
+        }
     }
 
     /// Keeps the window open when leaving would drop a studio that is not stored.
@@ -5294,6 +5403,9 @@ mod tests {
         unsaved: Rc<Cell<bool>>,
         missing_paths: Rc<Cell<bool>>,
         backup_bytes: Rc<RefCell<Option<Vec<u8>>>>,
+        committed: Rc<Cell<u64>>,
+        authorize_paths: Rc<Cell<bool>>,
+        restores: Rc<Cell<u32>>,
     }
 
     impl Default for MemoryStudio {
@@ -5306,6 +5418,9 @@ mod tests {
                 unsaved: Rc::new(Cell::new(false)),
                 missing_paths: Rc::new(Cell::new(false)),
                 backup_bytes: Rc::new(RefCell::new(None)),
+                committed: Rc::new(Cell::new(0)),
+                authorize_paths: Rc::new(Cell::new(true)),
+                restores: Rc::new(Cell::new(0)),
             }
         }
     }
@@ -5315,7 +5430,11 @@ mod tests {
             LascauxApp::new(Box::new(self), egui::Context::default())
         }
 
-        fn store_encoded(&self, encoded: EncodedStudio) {
+        fn store_encoded(&self, generation: u64, encoded: EncodedStudio) {
+            if generation < self.committed.get() {
+                return;
+            }
+            self.committed.set(generation);
             let mut image = self.stored.borrow().clone().unwrap_or(StudioImage {
                 manifest: Vec::new(),
                 blobs: Vec::new(),
@@ -5366,25 +5485,33 @@ mod tests {
             self.boot.borrow().clone()
         }
 
-        fn save_studio(&self, _generation: u64, encoded: EncodedStudio, reply: PersistReply) {
+        fn save_studio(&self, generation: u64, encoded: EncodedStudio, reply: PersistReply) {
             if self.fail_now.get() {
                 reply.fail("disk full");
                 return;
             }
-            self.store_encoded(encoded);
+            self.store_encoded(generation, encoded);
             reply.succeed();
         }
 
-        fn save_studio_now(&self, _generation: u64, encoded: EncodedStudio) -> Result<(), String> {
+        fn save_studio_now(&self, generation: u64, encoded: EncodedStudio) -> Result<(), String> {
             if self.fail_now.get() {
                 return Err("disk full".to_string());
             }
-            self.store_encoded(encoded);
+            self.store_encoded(generation, encoded);
             Ok(())
         }
 
         fn file_association(&self, document: super::DocumentId) -> FileAssociation {
-            FileAssociation::Path(format!("paint-{}.lascaux", document.raw()))
+            if self.authorize_paths.get() {
+                FileAssociation::Path(format!("paint-{}.lascaux", document.raw()))
+            } else {
+                FileAssociation::None
+            }
+        }
+
+        fn retire_studio(&self) {
+            self.authorize_paths.set(false);
         }
 
         fn restore_file(
@@ -5392,6 +5519,7 @@ mod tests {
             _document: super::DocumentId,
             association: &FileAssociation,
         ) -> bool {
+            self.restores.set(self.restores.get() + 1);
             match association {
                 FileAssociation::Path(_) => !self.missing_paths.get(),
                 FileAssociation::None | FileAssociation::Browser => true,
@@ -5574,13 +5702,80 @@ mod tests {
         let backup = store.backup_bytes.borrow().clone().unwrap();
         app.restore_backup(b"this is not a studio");
         assert!(app.status().contains("could not restore"));
+        assert!(matches!(app.modal, Modal::None));
         assert_eq!(app.studio.session(id).unwrap().revision(), painted);
         assert_eq!(store.writes.get(), 1);
 
         app.rotate();
-        assert_ne!(app.studio.session(id).unwrap().revision(), painted);
+        let later = app.studio.session(id).unwrap().revision();
+        assert_ne!(later, painted);
         app.restore_backup(&backup);
+        assert!(matches!(app.modal, Modal::ConfirmRestore));
+        assert_eq!(app.studio.session(id).unwrap().revision(), later);
+        app.confirm_restore();
         assert_eq!(app.studio.session(id).unwrap().revision(), painted);
         assert!(app.status().contains("Restored the studio backup"));
+        assert_eq!(store.restores.get(), 0);
+        assert!(store.committed.get() > 1);
+        let again = store.relaunch();
+        assert_eq!(again.studio.session(id).unwrap().revision(), painted);
+        assert_eq!(store.restores.get(), 1);
+    }
+
+    #[test]
+    fn save_as_and_the_active_layer_are_stored_without_another_pixel_edit() {
+        let store = MemoryStudio::default();
+        let mut app = store.clone().open();
+        app.install(
+            Document::new(4, 4).unwrap(),
+            "untitled.png".to_string(),
+            false,
+        );
+        let id = app.document_id.unwrap();
+        app.rotate();
+        app.execute(Command::AddLayer);
+        app.flush_studio().unwrap();
+        let revision = app.studio.session(id).unwrap().revision();
+        let top = app.session().document().layer_ids().last().unwrap();
+        app.note_save(id, revision, "Landscape.lascaux".to_string());
+        app.select_layer(top);
+        app.flush_studio().unwrap();
+        let again = store.relaunch();
+        let context = again.contexts.get(&id).unwrap();
+        assert_eq!(context.file_name, "Landscape.lascaux");
+        assert_eq!(context.project_name.as_deref(), Some("Landscape.lascaux"));
+        assert_eq!(context.saved, revision);
+        assert!(!again.document_is_unsaved(id));
+        assert_eq!(context.active, top);
+    }
+
+    #[test]
+    fn restoring_a_studio_drops_a_generation_aimed_at_the_previous_one() {
+        let (mut app, platform) = app();
+        let before = app.session().document().layer_ids().count();
+        let (_request, reply) = begin_generation(&mut app, &platform, "red circle");
+        let encoded = app.encode_studio().unwrap();
+        let bytes = lascaux_studio::to_portable(&StudioImage {
+            manifest: encoded.manifest,
+            blobs: encoded.blobs,
+        })
+        .unwrap();
+        app.restore_backup(&bytes);
+        app.confirm_restore();
+        finish_generation(
+            &mut app,
+            reply,
+            colored_png(
+                1,
+                1,
+                Rgba {
+                    r: 1,
+                    g: 2,
+                    b: 3,
+                    a: 255,
+                },
+            ),
+        );
+        assert_eq!(app.session().document().layer_ids().count(), before);
     }
 }

@@ -277,6 +277,10 @@ impl Platform for NativePlatform {
             .expect("project path lock")
             .release(document);
     }
+
+    fn retire_studio(&self) {
+        self.paths.lock().expect("project path lock").clear();
+    }
 }
 
 fn open_dialog() -> AsyncFileDialog {

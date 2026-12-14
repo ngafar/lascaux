@@ -225,7 +225,7 @@ pub use residency::DirectoryStore;
 pub use residency::{
     CaptureCache, DocumentChrome, EncodedStudio, FileAssociation, ResidencyError, RestoredStudio,
     StudioChrome, StudioImage, ToolChrome, ViewChrome, capture_studio, from_portable, mode_label,
-    restore_studio, to_portable,
+    referenced_blobs, restore_studio, to_portable,
 };
 pub use world::{
     GestureKind, GestureState, ObjectId, ObjectRole, OpenedView, ResizeEdge, SNAP_DISTANCE,

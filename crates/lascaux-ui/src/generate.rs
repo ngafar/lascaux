@@ -45,6 +45,7 @@ struct Pending {
     above: LayerId,
     prompt: String,
     cancel: Arc<AtomicBool>,
+    epoch: u64,
 }
 
 struct Held {
@@ -52,6 +53,7 @@ struct Held {
     above: LayerId,
     prompt: String,
     png: Vec<u8>,
+    epoch: u64,
 }
 
 impl GenerateUi {
@@ -125,6 +127,7 @@ impl LascauxApp {
             above: self.active(),
             prompt: prompt.clone(),
             cancel: Arc::clone(&cancel),
+            epoch: self.studio_epoch,
         });
         self.generate.note = "Generating…".to_string();
         self.platform.start_generation(
@@ -187,8 +190,12 @@ impl LascauxApp {
         else {
             return;
         };
-        if pending.cancel.load(Ordering::Relaxed) {
-            self.generate.note = CANCELLED_IN_FLIGHT.to_string();
+        if pending.cancel.load(Ordering::Relaxed) || pending.epoch != self.studio_epoch {
+            self.generate.note = if pending.epoch != self.studio_epoch {
+                "The generation was discarded because the studio was replaced.".to_string()
+            } else {
+                CANCELLED_IN_FLIGHT.to_string()
+            };
             return;
         }
         let png = match done.result {
@@ -203,6 +210,7 @@ impl LascauxApp {
             above: pending.above,
             prompt: pending.prompt,
             png,
+            epoch: pending.epoch,
         });
     }
 
@@ -236,6 +244,11 @@ impl LascauxApp {
     }
 
     fn insert_held(&mut self, held: Held) {
+        if held.epoch != self.studio_epoch {
+            self.generate.note =
+                "The generation was discarded because the studio was replaced.".to_string();
+            return;
+        }
         if !self.studio.is_open(held.document) {
             self.reject_generation(skip_message(SkipReason::StaleDocument));
             return;

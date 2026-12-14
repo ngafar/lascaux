@@ -115,11 +115,11 @@ pub struct EncodedStudio {
     pub blobs: Vec<(String, Vec<u8>)>,
 }
 
-/// Reuses packed pixels when only the layout or the tools changed.
+/// Reuses packed pixels when only the layout, the tools, or document names changed.
 #[derive(Clone, Debug)]
 pub struct CaptureCache {
     stamp: u64,
-    documents: Vec<DocumentManifest>,
+    art: Vec<CachedArt>,
     blobs: Vec<(String, Vec<u8>)>,
     sent: bool,
 }
@@ -142,6 +142,9 @@ impl CaptureCache {
 }
 
 /// Packs the open studio. `art_stamp` stays the same when pixels and history did not change.
+///
+/// Names, the saved revision, the file association, and the active layer always
+/// come from `chrome`. The cache holds only the packed sessions.
 pub fn capture_studio(
     studio: &Studio,
     world: &World,
@@ -149,22 +152,26 @@ pub fn capture_studio(
     cache: &mut Option<CaptureCache>,
     art_stamp: u64,
 ) -> Result<EncodedStudio, ResidencyError> {
-    let (documents, blobs) = if cache
+    let reused = cache
         .as_ref()
-        .is_some_and(|cached| cached.stamp == art_stamp)
-    {
-        let cached = cache.as_ref().expect("cache matches");
-        let blobs = if cached.sent {
-            Vec::new()
-        } else {
-            cached.blobs.clone()
-        };
-        (cached.documents.clone(), blobs)
+        .filter(|cached| cached.stamp == art_stamp)
+        .and_then(|cached| stitch(&cached.art, chrome).ok().flatten())
+        .map(|documents| {
+            let cached = cache.as_ref().expect("cache matches the stamp");
+            let blobs = if cached.sent {
+                Vec::new()
+            } else {
+                cached.blobs.clone()
+            };
+            (documents, blobs)
+        });
+    let (documents, blobs) = if let Some(reused) = reused {
+        reused
     } else {
         let packed = pack_documents(studio, chrome)?;
         *cache = Some(CaptureCache {
             stamp: art_stamp,
-            documents: packed.documents.clone(),
+            art: packed.documents.iter().map(CachedArt::from).collect(),
             blobs: packed.blobs.clone(),
             sent: false,
         });
@@ -215,8 +222,11 @@ pub fn restore_studio(image: &StudioImage) -> Result<RestoredStudio, ResidencyEr
         .map(|(hash, bytes)| (hash.as_str(), bytes.as_slice()))
         .collect();
     for hash in manifest_hashes(&manifest) {
-        if !blobs.contains_key(hash.as_str()) {
+        let Some(bytes) = blobs.get(hash.as_str()) else {
             return Err(ResidencyError::MissingBlob);
+        };
+        if hex_encode(&Sha256::digest(bytes)) != hash {
+            return Err(ResidencyError::Corrupt);
         }
     }
     let mut order = Vec::new();
@@ -428,6 +438,93 @@ fn pack_documents(
         });
     }
     Ok(PackedDocuments { documents, blobs })
+}
+
+/// Artwork from an earlier capture. Names and the active layer are applied later.
+#[derive(Clone, Debug)]
+struct CachedArt {
+    id: u64,
+    history_budget: u64,
+    next_revision: u64,
+    current: StateManifest,
+    undo: Vec<StateManifest>,
+    redo: Vec<StateManifest>,
+}
+
+impl CachedArt {
+    fn from(document: &DocumentManifest) -> Self {
+        Self {
+            id: document.id,
+            history_budget: document.history_budget,
+            next_revision: document.next_revision,
+            current: document.current.clone(),
+            undo: document.undo.clone(),
+            redo: document.redo.clone(),
+        }
+    }
+}
+
+/// `Ok(None)` means the cached sessions are not the documents in `chrome`.
+fn stitch(
+    art: &[CachedArt],
+    chrome: &StudioChrome,
+) -> Result<Option<Vec<DocumentManifest>>, ResidencyError> {
+    if art.len() != chrome.documents.len() {
+        return Ok(None);
+    }
+    let mut seen = BTreeSet::new();
+    let mut documents = Vec::new();
+    for cached in art {
+        let Some(meta) = chrome
+            .documents
+            .iter()
+            .find(|document| document.id.raw() == cached.id)
+        else {
+            return Ok(None);
+        };
+        if !seen.insert(cached.id) {
+            return Ok(None);
+        }
+        if !cached
+            .current
+            .layers
+            .iter()
+            .any(|layer| layer.id == meta.active_layer)
+        {
+            return Ok(None);
+        }
+        check_name(&meta.file_name)?;
+        check_name(&meta.export_name)?;
+        if let Some(name) = &meta.project_name {
+            check_name(name)?;
+        }
+        if let FileAssociation::Path(path) = &meta.association {
+            check_name(path)?;
+        }
+        documents.push(DocumentManifest {
+            id: cached.id,
+            file_name: meta.file_name.clone(),
+            export_name: meta.export_name.clone(),
+            project_name: meta.project_name.clone(),
+            association: association_record(&meta.association),
+            saved_revision: meta.saved_revision,
+            active_layer: meta.active_layer,
+            history_budget: cached.history_budget,
+            next_revision: cached.next_revision,
+            current: cached.current.clone(),
+            undo: cached.undo.clone(),
+            redo: cached.redo.clone(),
+        });
+    }
+    if seen.len() != chrome.documents.len() {
+        return Ok(None);
+    }
+    Ok(Some(documents))
+}
+
+/// Hashes named by a manifest. A manifest that does not parse returns the error.
+pub fn referenced_blobs(manifest: &[u8]) -> Result<BTreeSet<String>, ResidencyError> {
+    Ok(manifest_hashes(&parse_manifest(manifest)?))
 }
 
 fn pack_state(
@@ -935,9 +1032,11 @@ pub fn mode_label(mode: SelectionMode) -> &'static str {
 
 /// A directory of `manifest.json` and content-addressed blobs.
 ///
-/// A write lands in `manifest.json.next`, then the previous manifest moves to
-/// `manifest.json.bak`, then the new manifest takes its place. A failed or
-/// empty write leaves the previous manifest in place.
+/// A write lands in `manifest.json.next`. The current manifest becomes
+/// `manifest.json.bak` only when its pixels still match the manifest, then the
+/// new manifest takes its place. A failed or empty write leaves the previous
+/// manifest in place. Blob cleanup stays inside the same lock as the commit.
+/// A lock file also keeps a second process from deleting blobs this one is writing.
 #[cfg(not(target_arch = "wasm32"))]
 pub struct DirectoryStore {
     root: std::path::PathBuf,
@@ -954,11 +1053,15 @@ impl DirectoryStore {
     }
 
     pub fn load(&self) -> Result<Option<StudioImage>, ResidencyError> {
+        if !self.root.exists() {
+            return Ok(None);
+        }
+        let _lock = shared_lock(&self.root)?;
         let current = self.root.join("manifest.json");
         let backup = self.root.join("manifest.json.bak");
         if let Some(bytes) = read_optional(&current)? {
-            match parse_manifest(&bytes) {
-                Ok(manifest) => return self.image_from(bytes, &manifest),
+            match self.accept(bytes) {
+                Ok(image) => return Ok(Some(image)),
                 Err(ResidencyError::UnsupportedVersion) => {
                     return Err(ResidencyError::UnsupportedVersion);
                 }
@@ -966,8 +1069,11 @@ impl DirectoryStore {
             }
         }
         if let Some(bytes) = read_optional(&backup)? {
-            let manifest = parse_manifest(&bytes)?;
-            return self.image_from(bytes, &manifest);
+            match self.accept(bytes) {
+                Ok(image) => return Ok(Some(image)),
+                Err(ResidencyError::UnsupportedVersion) => {}
+                Err(_) => {}
+            }
         }
         if current.exists() || backup.exists() {
             return Err(ResidencyError::Corrupt);
@@ -981,6 +1087,7 @@ impl DirectoryStore {
         }
         let manifest = parse_manifest(&encoded.manifest)?;
         let needed = manifest_hashes(&manifest);
+        let _lock = exclusive_lock(&self.root)?;
         let mut guard = self
             .committed
             .lock()
@@ -1004,36 +1111,28 @@ impl DirectoryStore {
         }
         self.commit_manifest(&encoded.manifest)?;
         *guard = generation;
-        let backup_hashes = self
-            .root
-            .join("manifest.json.bak")
-            .exists()
-            .then(|| read_optional(&self.root.join("manifest.json.bak")))
-            .transpose()?
-            .flatten()
-            .and_then(|bytes| parse_manifest(&bytes).ok())
-            .map(|manifest| manifest_hashes(&manifest))
+        let backup_hashes = read_optional(&self.root.join("manifest.json.bak"))?
+            .and_then(|bytes| referenced_blobs(&bytes).ok())
             .unwrap_or_default();
-        drop(guard);
-        let _ = self.remove_unused(&needed, &backup_hashes);
+        self.remove_unused(&needed, &backup_hashes)?;
         Ok(())
     }
 
-    fn image_from(
-        &self,
-        manifest_bytes: Vec<u8>,
-        manifest: &Manifest,
-    ) -> Result<Option<StudioImage>, ResidencyError> {
+    /// A manifest plus blobs whose bytes hash to the names the manifest uses.
+    fn accept(&self, manifest_bytes: Vec<u8>) -> Result<StudioImage, ResidencyError> {
+        let manifest = parse_manifest(&manifest_bytes)?;
         let mut blobs = Vec::new();
-        for hash in manifest_hashes(manifest) {
+        for hash in manifest_hashes(&manifest) {
             let bytes =
                 std::fs::read(self.blob_path(&hash)).map_err(|_| ResidencyError::MissingBlob)?;
             blobs.push((hash, bytes));
         }
-        Ok(Some(StudioImage {
+        let image = StudioImage {
             manifest: manifest_bytes,
             blobs,
-        }))
+        };
+        restore_studio(&image)?;
+        Ok(image)
     }
 
     fn blob_path(&self, hash: &str) -> std::path::PathBuf {
@@ -1052,12 +1151,19 @@ impl DirectoryStore {
         }
         if current.exists() {
             match std::fs::read(&current) {
-                Ok(bytes) if parse_manifest(&bytes).is_ok() => {
-                    std::fs::rename(&current, &backup).map_err(io_error)?;
-                }
-                _ => {
-                    std::fs::remove_file(&current).map_err(io_error)?;
-                }
+                Ok(bytes) => match self.accept(bytes) {
+                    Ok(_) => {
+                        std::fs::rename(&current, &backup).map_err(io_error)?;
+                    }
+                    Err(ResidencyError::UnsupportedVersion) => {
+                        return Err(ResidencyError::UnsupportedVersion);
+                    }
+                    Err(_) => {
+                        std::fs::remove_file(&current).map_err(io_error)?;
+                    }
+                },
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(io_error(error)),
             }
         }
         std::fs::rename(&next, &current).map_err(io_error)?;
@@ -1122,4 +1228,42 @@ fn read_optional(path: &std::path::Path) -> Result<Option<Vec<u8>>, ResidencyErr
 #[cfg(not(target_arch = "wasm32"))]
 fn io_error(error: std::io::Error) -> ResidencyError {
     ResidencyError::Message(error.to_string())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct DirectoryLock {
+    file: std::fs::File,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for DirectoryLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn exclusive_lock(root: &std::path::Path) -> Result<DirectoryLock, ResidencyError> {
+    std::fs::create_dir_all(root).map_err(io_error)?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(root.join(".lock"))
+        .map_err(io_error)?;
+    file.lock().map_err(io_error)?;
+    Ok(DirectoryLock { file })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn shared_lock(root: &std::path::Path) -> Result<DirectoryLock, ResidencyError> {
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(root.join(".lock"))
+        .map_err(io_error)?;
+    file.lock_shared().map_err(io_error)?;
+    Ok(DirectoryLock { file })
 }
