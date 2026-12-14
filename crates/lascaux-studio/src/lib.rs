@@ -74,7 +74,7 @@ pub const STUDIO_HISTORY_BUDGET: u64 = DEFAULT_HISTORY_BUDGET;
 /// [`Studio::open`] adds a session and makes it current. It does not close any
 /// other session. [`Studio::execute`] addresses a document by id, including one
 /// that is not current.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Studio {
     next_id: u64,
     history_budget: u64,

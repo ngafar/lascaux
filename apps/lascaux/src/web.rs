@@ -281,6 +281,13 @@ impl Platform for WebPlatform {
     }
 
     fn save_studio(&self, generation: u64, encoded: EncodedStudio, reply: PersistReply) {
+        if !self.writer {
+            reply.fail(
+                "Another Lascaux window is using this studio. This window will not change it."
+                    .to_string(),
+            );
+            return;
+        }
         let handles = self
             .project
             .borrow()
@@ -307,6 +314,12 @@ impl Platform for WebPlatform {
         _generation: u64,
         _encoded: EncodedStudio,
     ) -> Result<StudioStored, String> {
+        if !self.writer {
+            return Err(
+                "Another Lascaux window is using this studio. This window will not change it."
+                    .to_string(),
+            );
+        }
         Err("the browser studio is still being stored".to_string())
     }
 
@@ -899,14 +912,15 @@ async fn acquire_studio_writer() -> bool {
     };
     let locks = js_sys::Reflect::get(window.navigator().as_ref(), &JsValue::from_str("locks"))
         .unwrap_or(JsValue::UNDEFINED);
+    // No lock manager means this tab cannot prove it is the only writer.
     if locks.is_undefined() || locks.is_null() {
-        return true;
+        return false;
     }
     let Ok(request) = js_sys::Reflect::get(&locks, &JsValue::from_str("request")) else {
-        return true;
+        return false;
     };
     let Ok(request) = request.dyn_into::<js_sys::Function>() else {
-        return true;
+        return false;
     };
     let options = js_sys::Object::new();
     let _ = js_sys::Reflect::set(
@@ -915,14 +929,18 @@ async fn acquire_studio_writer() -> bool {
         &JsValue::from_str("exclusive"),
     );
     let _ = js_sys::Reflect::set(&options, &JsValue::from_str("ifAvailable"), &JsValue::TRUE);
-    // `None` until the callback runs. One `setTimeout(0)` can resolve before
-    // the browser queues that callback, and dropping the closure then makes
-    // the late call fail. This tab would treat itself as a reader and never save.
-    let settled = Rc::new(Cell::new(None));
-    let flag = Rc::clone(&settled);
+    // The callback settles this promise with true when it holds the lock and
+    // false when another tab already holds it. A missing answer is not a grant.
+    let resolve_slot: Rc<RefCell<Option<js_sys::Function>>> = Rc::new(RefCell::new(None));
+    let install = Rc::clone(&resolve_slot);
+    let answered = js_sys::Promise::new(&mut |resolve, _reject| {
+        *install.borrow_mut() = Some(resolve);
+    });
     let callback = Closure::<dyn FnMut(JsValue) -> js_sys::Promise>::new(move |lock: JsValue| {
         let held = !lock.is_null() && !lock.is_undefined();
-        flag.set(Some(held));
+        if let Some(resolve) = resolve_slot.borrow_mut().take() {
+            let _ = resolve.call1(&JsValue::UNDEFINED, &JsValue::from_bool(held));
+        }
         if held {
             js_sys::Promise::new(&mut |_resolve, _reject| {})
         } else {
@@ -938,28 +956,21 @@ async fn acquire_studio_writer() -> bool {
         )
         .is_err()
     {
-        return true;
+        return false;
     }
-    for _ in 0..40 {
-        if settled.get().is_some() {
-            break;
-        }
-        let yielded = js_sys::Promise::new(&mut |resolve, _reject| {
-            let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, 25);
-        });
-        let _ = JsFuture::from(yielded).await;
+    let timed_out = js_sys::Promise::new(&mut |resolve, _reject| {
+        let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, 2_000);
+    });
+    let raced = js_sys::Promise::race(&js_sys::Array::of2(&answered, &timed_out));
+    let granted = JsFuture::from(raced)
+        .await
+        .ok()
+        .and_then(|value| value.as_bool())
+        == Some(true);
+    if granted {
+        callback.forget();
     }
-    match settled.get() {
-        Some(true) => {
-            callback.forget();
-            true
-        }
-        Some(false) => false,
-        None => {
-            callback.forget();
-            true
-        }
-    }
+    granted
 }
 
 fn checkpoint_handles(

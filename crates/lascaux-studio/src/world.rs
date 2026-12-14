@@ -198,7 +198,7 @@ pub struct GestureState {
     pub kind: GestureKind,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Gesture {
     object: ObjectId,
     kind: GestureKind,
@@ -228,7 +228,7 @@ pub enum WorldError {
     NoArtwork,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct SpatialObject {
     id: ObjectId,
     role: ObjectRole,
@@ -248,7 +248,7 @@ struct SpatialObject {
 /// by [`World::bounds`]. Objects may hang past that edge while their title is
 /// still inside. A workspace resize pulls a title back when it would be left
 /// fully outside.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct World {
     bounds: WorldRect,
     next_object: u64,

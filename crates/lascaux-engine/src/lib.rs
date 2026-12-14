@@ -266,7 +266,7 @@ pub struct SessionSnapshot {
     pub redo: Vec<StateSnapshot>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct State {
     document: Document,
     revision: Revision,
@@ -281,7 +281,7 @@ pub const DEFAULT_HISTORY_BUDGET: u64 = 512 * 1024 * 1024;
 /// The history budget limits bytes those stacks hold. Pixel bytes the current
 /// document still shares do not count. Mask bytes the current selection still
 /// shares do not count. An inactive selection holds no mask bytes.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Session {
     current: State,
     undo: Vec<State>,

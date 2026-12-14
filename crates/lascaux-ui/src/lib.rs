@@ -24,6 +24,8 @@ mod toolbar;
 use std::collections::BTreeMap;
 use std::mem::replace;
 use std::sync::mpsc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::thread;
 // `std::time::Instant` panics on wasm32-unknown-unknown. Autosave runs there.
 use web_time::{Duration, Instant};
 
@@ -110,6 +112,9 @@ struct LascauxApp {
     debounce: Option<Instant>,
     persist_sender: mpsc::Sender<PersistResult>,
     persist_events: mpsc::Receiver<PersistResult>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pack_sender: mpsc::Sender<PackedStudio>,
+    pack_events: mpsc::Receiver<PackedStudio>,
     seen_brush: BrushSettings,
     seen_tool: canvas::Tool,
     seen_mode: SelectionMode,
@@ -117,6 +122,12 @@ struct LascauxApp {
     studio_epoch: u64,
     pending_restore: Option<lascaux_studio::RestoredStudio>,
     restore_when_stored: bool,
+}
+
+struct PackedStudio {
+    generation: u64,
+    stamp: u64,
+    encoded: Result<(EncodedStudio, CaptureCache), String>,
 }
 
 /// The platform request whose [`Reply`] has not arrived. At most one at a time.
@@ -141,6 +152,7 @@ impl LascauxApp {
         let (sender, events) = mpsc::channel();
         let (gen_sender, gen_events) = mpsc::channel();
         let (persist_sender, persist_events) = mpsc::channel();
+        let (pack_sender, pack_events) = mpsc::channel();
         let boot = platform.load_studio();
         let stores = platform.stores_studio();
         let mut app = Self {
@@ -178,6 +190,8 @@ impl LascauxApp {
             debounce: None,
             persist_sender,
             persist_events,
+            pack_sender,
+            pack_events,
             seen_brush: BrushSettings::default(),
             seen_tool: canvas::Tool::default(),
             seen_mode: SelectionMode::Replace,
@@ -335,8 +349,30 @@ impl LascauxApp {
         }
         let _ = self.world.take_changed();
         self.art_cache = None;
-        self.persist_hold = false;
-        self.persist_error = None;
+        // A restored backup is a new studio in this window. It does not make
+        // a reader into the writer. A damaged file can be replaced by a
+        // writer; another window's lock cannot.
+        if self.platform.stores_studio() && !self.platform.studio_is_writer() {
+            self.persist_hold = true;
+            self.persist_error = Some(OTHER_WINDOW.to_string());
+        } else {
+            self.persist_hold = false;
+            self.persist_error = None;
+        }
+    }
+
+    fn store_blocked(&self) -> Option<String> {
+        if self.platform.stores_studio() && !self.platform.studio_is_writer() {
+            return Some(OTHER_WINDOW.to_string());
+        }
+        if self.persist_hold {
+            return Some(
+                self.persist_error
+                    .clone()
+                    .unwrap_or_else(|| "the studio file could not be read".to_string()),
+            );
+        }
+        None
     }
 
     /// Cancels work that still names documents from the studio being replaced.
@@ -429,11 +465,8 @@ impl LascauxApp {
         if !self.platform.stores_studio() {
             return Ok(());
         }
-        if self.persist_hold {
-            return Err(self
-                .persist_error
-                .clone()
-                .unwrap_or_else(|| "the studio file could not be read".to_string()));
+        if let Some(blocked) = self.store_blocked() {
+            return Err(blocked);
         }
         if self.generation == self.stored_generation && self.writing.is_none() {
             return Ok(());
@@ -487,6 +520,9 @@ impl LascauxApp {
     }
 
     fn poll_persist(&mut self) {
+        while let Ok(packed) = self.pack_events.try_recv() {
+            self.finish_pack(packed);
+        }
         while let Ok(event) = self.persist_events.try_recv() {
             if self.writing == Some(event.generation) {
                 self.writing = None;
@@ -538,7 +574,7 @@ impl LascauxApp {
     }
 
     fn schedule_persist(&mut self, ctx: &egui::Context) {
-        if !self.platform.stores_studio() || self.persist_hold {
+        if self.store_blocked().is_some() {
             return;
         }
         if self.generation == self.stored_generation || self.writing.is_some() {
@@ -554,6 +590,51 @@ impl LascauxApp {
             return;
         }
         let generation = self.generation;
+        let stamp = self.art_stamp;
+        // A cache hit only rewrites names and frames. Packing changed pixels
+        // is the slow part, and on the desktop it runs off this thread.
+        let cache_hit = self
+            .art_cache
+            .as_ref()
+            .is_some_and(|cache| cache.covers(stamp));
+        if cfg!(not(target_arch = "wasm32")) && !cache_hit {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.writing = Some(generation);
+                self.debounce = None;
+                let studio = self.studio.clone();
+                let world = self.world.clone();
+                let chrome = self.current_chrome();
+                let sender = self.pack_sender.clone();
+                let ctx = ctx.clone();
+                thread::spawn(move || {
+                    let mut cache = None;
+                    let encoded =
+                        capture_studio(&studio, &world, &chrome, &mut cache, stamp, generation)
+                            .map_err(|error| error.to_string());
+                    let message = match (encoded, cache) {
+                        (Ok(encoded), Some(packed)) => PackedStudio {
+                            generation,
+                            stamp,
+                            encoded: Ok((encoded, packed)),
+                        },
+                        (Err(message), _) => PackedStudio {
+                            generation,
+                            stamp,
+                            encoded: Err(message),
+                        },
+                        (Ok(_), None) => PackedStudio {
+                            generation,
+                            stamp,
+                            encoded: Err("the studio could not be packed".to_string()),
+                        },
+                    };
+                    let _ = sender.send(message);
+                    ctx.request_repaint();
+                });
+                return;
+            }
+        }
         let encoded = match self.encode_studio() {
             Ok(encoded) => encoded,
             Err(message) => {
@@ -569,6 +650,39 @@ impl LascauxApp {
             generation,
             encoded,
             PersistReply::new(generation, self.persist_sender.clone(), self.ctx.clone()),
+        );
+    }
+
+    fn finish_pack(&mut self, packed: PackedStudio) {
+        if self.writing != Some(packed.generation) {
+            return;
+        }
+        // The artist edited while the previous pixels were packing. Keep the
+        // newer studio and pack that instead of storing the older one.
+        if packed.stamp != self.art_stamp {
+            self.writing = None;
+            self.debounce = Some(Instant::now());
+            return;
+        }
+        let (encoded, cache) = match packed.encoded {
+            Ok(packed) => packed,
+            Err(message) => {
+                self.writing = None;
+                self.persist_error = Some(message.clone());
+                self.surface_persist(message);
+                self.debounce = Some(Instant::now());
+                return;
+            }
+        };
+        self.art_cache = Some(cache);
+        self.platform.save_studio(
+            packed.generation,
+            encoded,
+            PersistReply::new(
+                packed.generation,
+                self.persist_sender.clone(),
+                self.ctx.clone(),
+            ),
         );
     }
 
@@ -5442,6 +5556,7 @@ mod tests {
         committed: Rc<Cell<u64>>,
         authorize_paths: Rc<Cell<bool>>,
         restores: Rc<Cell<u32>>,
+        writer: Rc<Cell<bool>>,
     }
 
     impl Default for MemoryStudio {
@@ -5457,6 +5572,7 @@ mod tests {
                 committed: Rc::new(Cell::new(0)),
                 authorize_paths: Rc::new(Cell::new(true)),
                 restores: Rc::new(Cell::new(0)),
+                writer: Rc::new(Cell::new(true)),
             }
         }
     }
@@ -5535,7 +5651,15 @@ mod tests {
             }
         }
 
+        fn studio_is_writer(&self) -> bool {
+            self.writer.get()
+        }
+
         fn save_studio(&self, generation: u64, encoded: EncodedStudio, reply: PersistReply) {
+            if !self.writer.get() {
+                reply.fail(super::OTHER_WINDOW.to_string());
+                return;
+            }
             if self.fail_now.get() {
                 reply.fail("disk full");
                 return;
@@ -5551,6 +5675,9 @@ mod tests {
             generation: u64,
             encoded: EncodedStudio,
         ) -> Result<StudioStored, String> {
+            if !self.writer.get() {
+                return Err(super::OTHER_WINDOW.to_string());
+            }
             if self.fail_now.get() {
                 return Err("disk full".to_string());
             }
@@ -5775,6 +5902,33 @@ mod tests {
         let again = store.relaunch();
         assert_eq!(again.studio.session(id).unwrap().revision(), painted);
         assert_eq!(store.restores.get(), 1);
+    }
+
+    #[test]
+    fn a_reader_does_not_become_the_writer_by_restoring_a_backup() {
+        let store = MemoryStudio::default();
+        let mut app = store.clone().open();
+        app.install(Document::new(4, 4).unwrap(), "one.png".to_string(), false);
+        let id = app.document_id.unwrap();
+        app.rotate();
+        let painted = app.studio.session(id).unwrap().revision();
+        app.flush_studio().unwrap();
+        app.backup_studio();
+        app.receive_file_events();
+        let backup = store.backup_bytes.borrow().clone().unwrap();
+        let writes = store.writes.get();
+        let committed = store.committed.get();
+        store.writer.set(false);
+        app.restore_backup(&backup);
+        app.confirm_restore();
+        assert!(app.persist_hold);
+        assert_eq!(app.studio.session(id).unwrap().revision(), painted);
+        assert_eq!(store.writes.get(), writes);
+        assert_eq!(store.committed.get(), committed);
+        app.rotate();
+        assert!(app.flush_studio().is_err());
+        assert_eq!(store.writes.get(), writes);
+        assert_eq!(store.committed.get(), committed);
     }
 
     #[test]

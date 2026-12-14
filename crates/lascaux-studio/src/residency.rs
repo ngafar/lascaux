@@ -145,6 +145,11 @@ impl CaptureCache {
     pub fn resend(&mut self) {
         self.sent = false;
     }
+
+    /// The packed sessions are for this artwork stamp.
+    pub fn covers(&self, art_stamp: u64) -> bool {
+        self.stamp == art_stamp
+    }
 }
 
 /// Packs the open studio. `art_stamp` stays the same when pixels and history did not change.
