@@ -8,28 +8,20 @@ use std::thread;
 
 use lascaux_generate::{ImageProvider, OpenAiProvider};
 use lascaux_ui::{
-    FileEvent, GenerationAvailability, GenerationReply, GenerationRequest, Platform, ProjectSave,
-    Reply,
+    FileEvent, GenerationAvailability, GenerationReply, GenerationRequest, Platform,
+    ProjectDestinations, ProjectSave, Reply,
 };
 use rfd::{AsyncFileDialog, FileHandle};
 
-struct ProjectPaths {
-    current: Option<PathBuf>,
-    pending: Option<PathBuf>,
-}
-
 /// Runs each dialog on its own thread so the window keeps drawing.
 pub struct NativePlatform {
-    paths: Arc<Mutex<ProjectPaths>>,
+    paths: Arc<Mutex<ProjectDestinations<PathBuf>>>,
 }
 
 impl NativePlatform {
     pub fn new() -> Self {
         Self {
-            paths: Arc::new(Mutex::new(ProjectPaths {
-                current: None,
-                pending: None,
-            })),
+            paths: Arc::new(Mutex::new(ProjectDestinations::default())),
         }
     }
 }
@@ -40,9 +32,15 @@ impl Platform for NativePlatform {
         thread::spawn(move || {
             let event = match pollster::block_on(open_dialog().pick_file()) {
                 Some(file) => {
-                    paths.lock().expect("project path lock").pending =
-                        Some(file.path().to_path_buf());
-                    read(&file)
+                    let path = file.path().to_path_buf();
+                    let event = read(&file);
+                    let mut paths = paths.lock().expect("project path lock");
+                    if matches!(event, FileEvent::Opened { .. }) {
+                        paths.remember_pending(path);
+                    } else {
+                        paths.clear_pending();
+                    }
+                    event
                 }
                 None => FileEvent::Cancelled,
             };
@@ -74,25 +72,27 @@ impl Platform for NativePlatform {
     fn save_project(&self, save: ProjectSave, bytes: Vec<u8>, reply: Reply) {
         let paths = Arc::clone(&self.paths);
         thread::spawn(move || {
+            let document = save.document();
             let suggested = match &save {
-                ProjectSave::Save { suggested_name } | ProjectSave::SaveAs { suggested_name } => {
-                    suggested_name.clone()
-                }
+                ProjectSave::Save { suggested_name, .. }
+                | ProjectSave::SaveAs { suggested_name, .. } => suggested_name.clone(),
             };
             let current = match &save {
-                ProjectSave::Save { .. } => {
-                    paths.lock().expect("project path lock").current.clone()
-                }
+                ProjectSave::Save { .. } => paths
+                    .lock()
+                    .expect("project path lock")
+                    .destination(document)
+                    .cloned(),
                 ProjectSave::SaveAs { .. } => None,
             };
             let event = if let Some(path) = current {
-                store_project(&paths, &path, &bytes)
+                store_project(&paths, document, &path, &bytes)
             } else {
                 let dialog = project_dialog().set_file_name(suggested);
                 match pollster::block_on(dialog.save_file()) {
                     Some(file) => {
                         let path = ensure_lascaux(file.path());
-                        store_project(&paths, &path, &bytes)
+                        store_project(&paths, document, &path, &bytes)
                     }
                     None => FileEvent::Cancelled,
                 }
@@ -139,14 +139,18 @@ impl Platform for NativePlatform {
         });
     }
 
-    fn bind_opened_project(&self, bound: bool) {
-        let mut paths = self.paths.lock().expect("project path lock");
-        if bound {
-            paths.current = paths.pending.take();
-        } else {
-            paths.pending = None;
-            paths.current = None;
-        }
+    fn bind_opened_project(&self, document: lascaux_ui::DocumentId, bound: bool) {
+        self.paths
+            .lock()
+            .expect("project path lock")
+            .bind(document, bound);
+    }
+
+    fn release_document(&self, document: lascaux_ui::DocumentId) {
+        self.paths
+            .lock()
+            .expect("project path lock")
+            .release(document);
     }
 }
 
@@ -189,7 +193,12 @@ fn write_png(path: &Path, bytes: &[u8]) -> FileEvent {
     }
 }
 
-fn store_project(paths: &Mutex<ProjectPaths>, path: &Path, bytes: &[u8]) -> FileEvent {
+fn store_project(
+    paths: &Mutex<ProjectDestinations<PathBuf>>,
+    document: lascaux_ui::DocumentId,
+    path: &Path,
+    bytes: &[u8],
+) -> FileEvent {
     match atomic_write(path, bytes) {
         Ok(()) => {
             let file_name = path
@@ -197,7 +206,10 @@ fn store_project(paths: &Mutex<ProjectPaths>, path: &Path, bytes: &[u8]) -> File
                 .and_then(|name| name.to_str())
                 .unwrap_or("project.lascaux")
                 .to_string();
-            paths.lock().expect("project path lock").current = Some(path.to_path_buf());
+            paths
+                .lock()
+                .expect("project path lock")
+                .remember(document, path.to_path_buf());
             FileEvent::ProjectSaved { file_name }
         }
         Err(error) => FileEvent::Failed(format!("could not write {}: {error}", path.display())),
@@ -239,7 +251,7 @@ mod tests {
     use std::path::PathBuf;
     use std::thread;
 
-    use super::atomic_write;
+    use super::{atomic_write, store_project};
 
     fn scratch() -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -318,6 +330,54 @@ mod tests {
         assert!(dest.is_dir());
         assert_eq!(fs::read(dest.join("inside")).unwrap(), b"stay");
         assert_eq!(names(&dir), vec!["not-a-file".to_string()]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saving_one_project_does_not_overwrite_the_other() {
+        use std::sync::Mutex;
+
+        use lascaux_engine::Document;
+        use lascaux_studio::Studio;
+        use lascaux_ui::{DocumentId, FileEvent, ProjectDestinations};
+
+        let mut studio = Studio::new();
+        let painting_a = studio.open(Document::new(1, 1).unwrap());
+        let painting_b = studio.open(Document::new(1, 1).unwrap());
+        let dir = scratch();
+        let path_a = dir.join("painting-a.lascaux");
+        let path_b = dir.join("painting-b.lascaux");
+        fs::write(&path_a, b"a-old").unwrap();
+        fs::write(&path_b, b"b-old").unwrap();
+        let paths = Mutex::new(ProjectDestinations::<PathBuf>::default());
+        {
+            let mut guard = paths.lock().unwrap();
+            guard.remember_pending(path_a.clone());
+            guard.bind(painting_a, true);
+            guard.remember_pending(path_b.clone());
+            guard.bind(painting_b, true);
+        }
+        let saved =
+            |paths: &Mutex<ProjectDestinations<PathBuf>>, document: DocumentId, bytes: &[u8]| {
+                let path = paths.lock().unwrap().destination(document).unwrap().clone();
+                store_project(paths, document, &path, bytes)
+            };
+        assert!(matches!(
+            saved(&paths, painting_a, b"a-new"),
+            FileEvent::ProjectSaved { .. }
+        ));
+        assert!(matches!(
+            saved(&paths, painting_b, b"b-new"),
+            FileEvent::ProjectSaved { .. }
+        ));
+        assert_eq!(fs::read(&path_a).unwrap(), b"a-new");
+        assert_eq!(fs::read(&path_b).unwrap(), b"b-new");
+        assert!(matches!(
+            saved(&paths, painting_a, b"a-newer"),
+            FileEvent::ProjectSaved { .. }
+        ));
+        assert_eq!(fs::read(&path_a).unwrap(), b"a-newer");
+        assert_eq!(fs::read(&path_b).unwrap(), b"b-new");
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -13,6 +13,8 @@ pub(crate) struct PaintInput<'a> {
     pub settings: &'a BrushSettings,
     pub painting: &'a mut Painting,
     pub enabled: bool,
+    /// The tool the artist is holding. It is shared across documents.
+    pub tool: Tool,
 }
 
 pub(crate) struct SelectionInput<'a> {
@@ -173,14 +175,13 @@ pub(crate) enum Tool {
     Lasso,
 }
 
-/// Zoom, pan, and the on-screen texture for the document the window is showing.
+/// Zoom, pan, and the on-screen texture for one document.
 ///
 /// This is view state. It is not part of the editing session. The texture is
 /// keyed by document id and revision, because a new session starts again at
-/// revision 0.
+/// revision 0. The current tool is not stored here.
 pub(crate) struct Canvas {
     viewport: Viewport,
-    tool: Tool,
     screen: Option<Screen>,
     texture: Option<DocumentTexture>,
     checkerboard: Option<egui::TextureHandle>,
@@ -210,12 +211,18 @@ impl Canvas {
     pub fn new() -> Self {
         Self {
             viewport: Viewport::default(),
-            tool: Tool::default(),
             screen: None,
             texture: None,
             checkerboard: None,
             outline: None,
         }
+    }
+
+    /// Drops textures for a view that is not on screen. Zoom and pan stay.
+    pub fn release_presentation(&mut self) {
+        self.texture = None;
+        self.checkerboard = None;
+        self.outline = None;
     }
 
     pub fn fit(&mut self) {
@@ -232,14 +239,6 @@ impl Canvas {
             zoom: 1.0,
             document_center,
         });
-    }
-
-    pub fn tool(&self) -> Tool {
-        self.tool
-    }
-
-    pub fn set_tool(&mut self, tool: Tool) {
-        self.tool = tool;
     }
 
     pub fn show(
@@ -278,7 +277,7 @@ impl Canvas {
             if space_hand && !paint.painting.is_drawing() && !selection.selecting.is_gesturing() {
                 Tool::Hand
             } else {
-                self.tool
+                paint.tool
             };
         let sense = match tool {
             Tool::Hand | Tool::Brush | Tool::Eraser | Tool::Marquee | Tool::Lasso => {

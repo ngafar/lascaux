@@ -744,6 +744,22 @@ fn history_budget_returns_the_configured_limit() {
     assert_eq!(session.history_budget(), DEFAULT_HISTORY_BUDGET);
 }
 
+#[test]
+fn set_history_budget_drops_states_that_no_longer_fit() {
+    let mut session = Session::with_history_budget(square(), 1_000_000);
+    session.execute(Command::AddLayer).unwrap();
+    session.execute(Command::Undo).unwrap();
+    session.set_history_budget(0);
+    assert_eq!(
+        session.execute(Command::Redo).unwrap_err(),
+        EngineError::EmptyHistory
+    );
+    assert_eq!(
+        session.execute(Command::Undo).unwrap_err(),
+        EngineError::EmptyHistory
+    );
+}
+
 fn layer_ids(document: &Document) -> Vec<LayerId> {
     document.layer_ids().collect()
 }

@@ -4,7 +4,7 @@ use super::LascauxApp;
 use super::canvas::Tool;
 
 pub(crate) fn show(app: &mut LascauxApp, ui: &mut egui::Ui) {
-    let tool = app.canvas.tool();
+    let tool = app.tool();
     let mut fit = false;
     let mut actual = false;
     ui.horizontal(|ui| {
@@ -45,7 +45,7 @@ pub(crate) fn show(app: &mut LascauxApp, ui: &mut egui::Ui) {
         }
     });
     if fit {
-        app.canvas.fit();
+        app.view_mut().fit();
     }
     if actual {
         app.show_actual_size();

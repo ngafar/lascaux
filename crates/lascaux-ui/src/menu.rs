@@ -62,7 +62,7 @@ pub(crate) fn show(app: &mut LascauxApp, ui: &mut egui::Ui) {
         });
         ui.menu_button("View", |ui| {
             if item(ui, true, "Fit on Screen", Action::FitOnScreen) {
-                app.canvas.fit();
+                app.view_mut().fit();
             }
             let mut button = egui::Button::new("Actual Size");
             if let Some(shortcut) = shortcuts::shortcut(Action::ActualSize) {

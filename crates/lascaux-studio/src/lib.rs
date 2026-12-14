@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 
-use lascaux_engine::{Command, Document, EngineError, Session};
+use lascaux_engine::{Command, DEFAULT_HISTORY_BUDGET, Document, EngineError, Session};
 use thiserror::Error;
 
 /// Identity of one open document.
@@ -14,6 +14,10 @@ use thiserror::Error;
 /// A studio mints these starting at 1 and never reuses one, including after
 /// [`Studio::close`]. Layer ids and revisions start over in each session, so a
 /// cache or a finished command names the document as well as the local value.
+///
+/// A `.lascaux` file does not store this id. Residency, when it exists, has to
+/// persist every open id and the next id this studio would mint. Restored ids
+/// must not be minted again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DocumentId(u64);
 
@@ -51,6 +55,12 @@ pub enum StudioError {
     Engine(#[from] EngineError),
 }
 
+/// Bytes of undo and redo the open documents share.
+///
+/// One document may use all of it. Each added document receives an equal share,
+/// and the sessions already open shrink to that share.
+pub const STUDIO_HISTORY_BUDGET: u64 = DEFAULT_HISTORY_BUDGET;
+
 /// The open documents and which one is current.
 ///
 /// [`Studio::open`] adds a session and makes it current. It does not close any
@@ -59,6 +69,7 @@ pub enum StudioError {
 #[derive(Debug)]
 pub struct Studio {
     next_id: u64,
+    history_budget: u64,
     order: Vec<DocumentId>,
     active: Option<DocumentId>,
     sessions: BTreeMap<DocumentId, Session>,
@@ -71,10 +82,16 @@ impl Default for Studio {
 }
 
 impl Studio {
-    /// No open documents.
+    /// No open documents. Their histories share [`STUDIO_HISTORY_BUDGET`].
     pub fn new() -> Self {
+        Self::with_history_budget(STUDIO_HISTORY_BUDGET)
+    }
+
+    /// No open documents. Open sessions share `history_budget` bytes of history.
+    pub fn with_history_budget(history_budget: u64) -> Self {
         Self {
             next_id: 1,
+            history_budget,
             order: Vec::new(),
             active: None,
             sessions: BTreeMap::new(),
@@ -83,15 +100,28 @@ impl Studio {
 
     /// Starts a session for `document` and makes it the active document.
     ///
-    /// Other sessions stay open, with their histories. The new id has not been
-    /// used in this studio before.
+    /// Other sessions stay open, with their histories. Every open session then
+    /// receives an equal share of the studio history budget. The new id has not
+    /// been used in this studio before.
     pub fn open(&mut self, document: Document) -> DocumentId {
         let id = DocumentId(self.next_id);
         self.next_id = self.next_id.checked_add(1).expect("document ids exhausted");
         self.sessions.insert(id, Session::new(document));
         self.order.push(id);
         self.active = Some(id);
+        self.share_history_budget();
         id
+    }
+
+    fn share_history_budget(&mut self) {
+        let count = self.sessions.len() as u64;
+        if count == 0 {
+            return;
+        }
+        let each = self.history_budget / count;
+        for session in self.sessions.values_mut() {
+            session.set_history_budget(each);
+        }
     }
 
     /// Drops one session.
@@ -105,6 +135,7 @@ impl Studio {
         };
         self.order.remove(index);
         self.sessions.remove(&id);
+        self.share_history_budget();
         if self.active == Some(id) {
             self.active = index
                 .checked_sub(1)

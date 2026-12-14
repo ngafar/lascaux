@@ -25,20 +25,20 @@ pub(crate) enum Discard {
 }
 
 pub(crate) fn show(app: &mut LascauxApp, ctx: &egui::Context) {
+    let status = app.status().to_string();
     match &mut app.modal {
         Modal::None => {}
         Modal::NewDocument {
             width_text,
             height_text,
         } => {
-            let status = &app.status;
             let response = egui::Modal::new(egui::Id::unique("new-document")).show(ctx, |ui| {
                 ui.heading("New document");
                 ui.label("Width");
                 text_field(ui, width_text, "new-width");
                 ui.label("Height");
                 text_field(ui, height_text, "new-height");
-                error(ui, status);
+                error(ui, &status);
                 choice(ui, "Create")
             });
             let (create, cancel) = response.inner;
@@ -52,14 +52,13 @@ pub(crate) fn show(app: &mut LascauxApp, ctx: &egui::Context) {
             width_text,
             height_text,
         } => {
-            let status = &app.status;
             let response = egui::Modal::new(egui::Id::unique("resize")).show(ctx, |ui| {
                 ui.heading("Resize");
                 ui.label("Width");
                 text_field(ui, width_text, "resize-width");
                 ui.label("Height");
                 text_field(ui, height_text, "resize-height");
-                error(ui, status);
+                error(ui, &status);
                 choice(ui, "Resize")
             });
             let (confirm, cancel) = response.inner;
@@ -70,12 +69,11 @@ pub(crate) fn show(app: &mut LascauxApp, ctx: &egui::Context) {
             }
         }
         Modal::Blur { radius_text } => {
-            let status = &app.status;
             let response = egui::Modal::new(egui::Id::unique("blur")).show(ctx, |ui| {
                 ui.heading("Blur");
                 ui.label("Radius");
                 text_field(ui, radius_text, "blur-radius");
-                error(ui, status);
+                error(ui, &status);
                 choice(ui, "Blur")
             });
             let (confirm, cancel) = response.inner;

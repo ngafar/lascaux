@@ -199,3 +199,42 @@ fn ids_are_not_reused_and_local_values_need_the_document() {
         DocumentScope::new(second, second_revision)
     );
 }
+
+#[test]
+fn open_documents_share_one_history_budget() {
+    let mut studio = Studio::with_history_budget(300);
+    let first = studio.open(blank(1, 1));
+    assert_eq!(studio.session(first).unwrap().history_budget(), 300);
+    studio.execute(first, Command::AddLayer).unwrap();
+    assert!(studio.execute(first, Command::Undo).is_ok());
+
+    let second = studio.open(blank(1, 1));
+    assert_eq!(studio.session(first).unwrap().history_budget(), 150);
+    assert_eq!(studio.session(second).unwrap().history_budget(), 150);
+
+    studio.close(second).unwrap();
+    assert_eq!(studio.session(first).unwrap().history_budget(), 300);
+}
+
+#[test]
+fn a_tighter_share_drops_history_that_no_longer_fits() {
+    let mut studio = Studio::with_history_budget(20_000);
+    let first = studio.open(blank(64, 64));
+    studio
+        .execute(
+            first,
+            Command::Resize {
+                width: 32,
+                height: 32,
+            },
+        )
+        .unwrap();
+    assert!(studio.execute(first, Command::Undo).is_ok());
+    assert!(studio.execute(first, Command::Redo).is_ok());
+
+    let _second = studio.open(blank(1, 1));
+    assert_eq!(
+        studio.execute(first, Command::Undo),
+        Err(StudioError::Engine(EngineError::EmptyHistory))
+    );
+}

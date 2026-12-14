@@ -119,7 +119,7 @@ impl LascauxApp {
         self.generate.activity = Activity::Pending(Pending {
             id,
             document,
-            above: self.active,
+            above: self.active(),
             prompt: prompt.clone(),
             cancel: Arc::clone(&cancel),
         });
@@ -160,7 +160,11 @@ impl LascauxApp {
 
     fn reject_generation(&mut self, message: &str) {
         self.generate.note = message.to_string();
-        self.status = message.to_string();
+        if let Some(id) = self.document_id {
+            self.set_context_status(id, message.to_string());
+        } else {
+            self.window_status = message.to_string();
+        }
     }
 
     fn complete_generation(&mut self, done: GenerationDone) {
@@ -274,14 +278,9 @@ impl LascauxApp {
             },
         ) {
             let message = error.to_string();
-            if visible {
-                self.status = message.clone();
-            }
+            self.set_context_status(held.document, message.clone());
             self.generate.note = message;
             return;
-        }
-        if visible {
-            self.status.clear();
         }
         let session = self
             .studio
@@ -289,7 +288,7 @@ impl LascauxApp {
             .expect("the targeted document is open");
         if session.revision() == revision {
             if visible {
-                self.generate.note = self.status.clone();
+                self.generate.note = self.status().to_string();
             }
             return;
         }
@@ -297,12 +296,11 @@ impl LascauxApp {
             .document()
             .layer_ids()
             .find(|id| !before.contains(id));
-        if visible && let Some(added) = added {
-            self.active = added;
-        } else if let Some(added) = added
-            && let Some(parked) = self.parked.get_mut(&held.document)
+        if let Some(added) = added
+            && let Some(context) = self.contexts.get_mut(&held.document)
         {
-            parked.active = added;
+            context.active = added;
+            context.status.clear();
         }
         self.generate.note = "Inserted a layer.".to_string();
     }
