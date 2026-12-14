@@ -1,5 +1,3 @@
-use lascaux_engine::Document;
-
 use super::LascauxApp;
 
 pub(crate) enum Modal {
@@ -20,11 +18,9 @@ pub(crate) enum Modal {
 
 /// What confirming the discard of unsaved edits does.
 pub(crate) enum Discard {
-    Replace {
-        document: Document,
-        file_name: String,
-        project: bool,
-    },
+    /// Close the document on screen.
+    CloseDocument,
+    /// Close the window.
     Close,
 }
 
@@ -90,9 +86,9 @@ pub(crate) fn show(app: &mut LascauxApp, ctx: &egui::Context) {
             }
         }
         Modal::ConfirmDiscard(_) => {
-            let file_name = &app.file_name;
+            let prompt = app.discard_prompt();
             let response = egui::Modal::new(egui::Id::unique("confirm-discard")).show(ctx, |ui| {
-                ui.label(format!("Discard unsaved changes to {file_name}?"));
+                ui.label(prompt);
                 choice(ui, "Discard")
             });
             let (discard, cancel) = response.inner;

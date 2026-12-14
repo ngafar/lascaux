@@ -84,6 +84,9 @@ impl LascauxApp {
         if self.generate.is_busy() {
             return;
         }
+        let Some(document) = self.document_id else {
+            return;
+        };
         if let GenerationAvailability::Unavailable(message) =
             self.platform.generation_availability()
         {
@@ -115,7 +118,7 @@ impl LascauxApp {
         let cancel = Arc::new(AtomicBool::new(false));
         self.generate.activity = Activity::Pending(Pending {
             id,
-            document: self.document_id,
+            document,
             above: self.active,
             prompt: prompt.clone(),
             cancel: Arc::clone(&cancel),
@@ -254,7 +257,7 @@ impl LascauxApp {
                 return;
             }
         };
-        let visible = held.document == self.document_id;
+        let visible = self.document_id == Some(held.document);
         if visible {
             self.clear_drafts();
         }
@@ -296,6 +299,10 @@ impl LascauxApp {
             .find(|id| !before.contains(id));
         if visible && let Some(added) = added {
             self.active = added;
+        } else if let Some(added) = added
+            && let Some(parked) = self.parked.get_mut(&held.document)
+        {
+            parked.active = added;
         }
         self.generate.note = "Inserted a layer.".to_string();
     }

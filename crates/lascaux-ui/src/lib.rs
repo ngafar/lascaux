@@ -1,9 +1,9 @@
 //! Editor window for Lascaux.
 //!
-//! The window shows one document from a [`Studio`]. Resize, rotate, blur, layer edits, paint,
-//! selection, undo, and redo call [`Studio::execute`] for that document. New and Open close it
-//! and open another. The active layer belongs to the window. Choosing a layer leaves the session
-//! unchanged.
+//! The window shows one document from a [`Studio`] and can keep others open. Resize, rotate,
+//! blur, layer edits, paint, selection, undo, and redo call [`Studio::execute`] for the document
+//! on screen. New and Open add a document. Close removes one. The active layer belongs to that
+//! document. Choosing a layer leaves the session unchanged.
 //! Open, Import as Layer, Save, Save As, and Export reach files through the shell's [`Platform`].
 //! Saving a project does not add a history entry.
 
@@ -20,7 +20,8 @@ mod selection;
 mod shortcuts;
 mod toolbar;
 
-use std::mem::replace;
+use std::collections::BTreeMap;
+use std::mem::{replace, take};
 use std::sync::mpsc;
 
 use lascaux_engine::{
@@ -40,10 +41,25 @@ use selection::Selecting;
 
 const UNTITLED: &str = "untitled.png";
 
+/// File name, saved revision, active layer, and view for a document that is not on screen.
+struct ParkedDocument {
+    file_name: String,
+    export_name: String,
+    project_name: Option<String>,
+    saved: Revision,
+    status: String,
+    active: LayerId,
+    name_draft: Option<String>,
+    opacity_draft: Option<f32>,
+    canvas: Canvas,
+}
+
 struct LascauxApp {
-    /// Open editing sessions. The window shows `document_id`.
+    /// Open editing sessions. `document_id` is the one on screen.
     studio: Studio,
-    document_id: DocumentId,
+    document_id: Option<DocumentId>,
+    /// Chrome for every open document except the one on screen.
+    parked: BTreeMap<DocumentId, ParkedDocument>,
     platform: Box<dyn Platform>,
     /// Name shown in the window. A project name when one is open, otherwise the PNG name.
     file_name: String,
@@ -79,9 +95,7 @@ struct LascauxApp {
 
 /// The platform request whose [`Reply`] has not arrived. At most one at a time.
 enum FileTask {
-    Opening {
-        document: DocumentId,
-    },
+    Opening,
     Importing {
         document: DocumentId,
     },
@@ -92,17 +106,6 @@ enum FileTask {
         document: DocumentId,
         revision: Revision,
     },
-}
-
-impl FileTask {
-    fn document(&self) -> DocumentId {
-        match self {
-            Self::Opening { document }
-            | Self::Importing { document }
-            | Self::Exporting { document }
-            | Self::Saving { document, .. } => *document,
-        }
-    }
 }
 
 impl LascauxApp {
@@ -118,7 +121,8 @@ impl LascauxApp {
         let (gen_sender, gen_events) = mpsc::channel();
         Self {
             studio,
-            document_id,
+            document_id: Some(document_id),
+            parked: BTreeMap::new(),
             platform,
             file_name: UNTITLED.to_string(),
             export_name: UNTITLED.to_string(),
@@ -147,19 +151,34 @@ impl LascauxApp {
     }
 
     fn session(&self) -> &lascaux_engine::Session {
+        let id = self.document_id.expect("a document is open");
         self.studio
-            .session(self.document_id)
+            .session(id)
             .expect("the window document is open")
     }
 
     pub(crate) fn show_actual_size(&mut self) {
+        if self.document_id.is_none() {
+            return;
+        }
         let width = self.session().document().width();
         let height = self.session().document().height();
         self.canvas.actual_size(width, height);
     }
 
     fn unsaved(&self) -> bool {
-        self.session().revision() != self.saved
+        self.document_id.is_some() && self.session().revision() != self.saved
+    }
+
+    fn any_unsaved(&self) -> bool {
+        if self.unsaved() {
+            return true;
+        }
+        self.parked.iter().any(|(id, parked)| {
+            self.studio
+                .session(*id)
+                .is_ok_and(|session| session.revision() != parked.saved)
+        })
     }
 
     fn file_menu_enabled(&self) -> bool {
@@ -196,8 +215,11 @@ impl LascauxApp {
     }
 
     fn execute(&mut self, command: Command) {
+        let Some(id) = self.document_id else {
+            return;
+        };
         self.cancel_gestures();
-        match self.studio.execute(self.document_id, command) {
+        match self.studio.execute(id, command) {
             Ok(()) => {
                 self.status.clear();
                 self.ensure_active();
@@ -345,10 +367,15 @@ impl LascauxApp {
     }
 
     fn new_document(&mut self) {
-        let document = self.session().document();
+        let (width, height) = if self.document_id.is_some() {
+            let document = self.session().document();
+            (document.width(), document.height())
+        } else {
+            (256, 256)
+        };
         self.modal = Modal::NewDocument {
-            width_text: document.width().to_string(),
-            height_text: document.height().to_string(),
+            width_text: width.to_string(),
+            height_text: height.to_string(),
         };
         self.status.clear();
     }
@@ -369,12 +396,15 @@ impl LascauxApp {
             }
         };
         match Document::new(width, height) {
-            Ok(document) => self.offer(document, UNTITLED.to_string(), false),
+            Ok(document) => self.install(document, UNTITLED.to_string(), false),
             Err(error) => self.status = error.to_string(),
         }
     }
 
     fn open_resize(&mut self) {
+        if self.document_id.is_none() {
+            return;
+        }
         let document = self.session().document();
         self.modal = Modal::Resize {
             width_text: document.width().to_string(),
@@ -428,20 +458,22 @@ impl LascauxApp {
     }
 
     fn open(&mut self) {
-        self.file_task = Some(FileTask::Opening {
-            document: self.document_id,
-        });
+        self.file_task = Some(FileTask::Opening);
         self.platform.open_file(self.reply());
     }
 
     fn import_layer(&mut self) {
-        self.file_task = Some(FileTask::Importing {
-            document: self.document_id,
-        });
+        let Some(document) = self.document_id else {
+            return;
+        };
+        self.file_task = Some(FileTask::Importing { document });
         self.platform.import_png(self.reply());
     }
 
     fn save(&mut self, save_as: bool) {
+        let Some(document) = self.document_id else {
+            return;
+        };
         match project_bytes(self.session().document()) {
             Ok(bytes) => {
                 let revision = self.session().revision();
@@ -449,10 +481,7 @@ impl LascauxApp {
                     .project_name
                     .clone()
                     .unwrap_or_else(|| lascaux_name_for(&self.export_name));
-                self.file_task = Some(FileTask::Saving {
-                    document: self.document_id,
-                    revision,
-                });
+                self.file_task = Some(FileTask::Saving { document, revision });
                 let save = if save_as {
                     ProjectSave::SaveAs { suggested_name }
                 } else {
@@ -465,11 +494,12 @@ impl LascauxApp {
     }
 
     fn export(&mut self) {
+        let Some(document) = self.document_id else {
+            return;
+        };
         match png_bytes(self.session().document()) {
             Ok(bytes) => {
-                self.file_task = Some(FileTask::Exporting {
-                    document: self.document_id,
-                });
+                self.file_task = Some(FileTask::Exporting { document });
                 self.platform
                     .export_png(self.export_name.clone(), bytes, self.reply());
             }
@@ -495,64 +525,145 @@ impl LascauxApp {
         let Some(task) = self.file_task.take() else {
             return;
         };
-        // The reply names the document that started the request.
-        if task.document() != self.document_id {
-            return;
-        }
         match (task, event) {
-            (FileTask::Opening { .. }, FileEvent::Opened { file_name, bytes }) => {
+            (FileTask::Opening, FileEvent::Opened { file_name, bytes }) => {
                 self.open_bytes(file_name, &bytes);
             }
-            (FileTask::Importing { .. }, FileEvent::Opened { file_name, bytes }) => {
-                self.import_opened(&file_name, &bytes);
+            (FileTask::Opening, FileEvent::Cancelled) => self.status.clear(),
+            (FileTask::Opening, FileEvent::Failed(message)) => self.status = message,
+            (FileTask::Importing { document }, FileEvent::Opened { file_name, bytes }) => {
+                self.import_into(document, &file_name, &bytes);
             }
-            (FileTask::Importing { .. }, FileEvent::Cancelled) => self.status.clear(),
-            (FileTask::Exporting { .. }, FileEvent::Exported { file_name }) => {
-                self.export_name = file_name.clone();
-                if self.project_name.is_none() {
-                    self.file_name = file_name;
-                }
+            (FileTask::Importing { document }, FileEvent::Cancelled) => {
+                self.set_status(document, String::new());
             }
-            (FileTask::Saving { revision, .. }, FileEvent::ProjectSaved { file_name }) => {
-                self.saved = revision;
-                if self.session().revision() == revision {
-                    self.status.clear();
-                } else {
-                    self.status = format!("saved {file_name}. Newer edits are still unsaved.");
-                }
-                if self.export_name == UNTITLED {
-                    self.export_name = png_name_for(&file_name);
-                }
-                self.project_name = Some(file_name.clone());
-                self.file_name = file_name;
+            (FileTask::Exporting { document }, FileEvent::Exported { file_name }) => {
+                self.note_export(document, file_name);
             }
-            (_, FileEvent::DownloadStarted { file_name }) => {
-                self.status = format!(
-                    "{file_name} was downloaded. The document stays unsaved until that file is kept."
+            (FileTask::Saving { document, revision }, FileEvent::ProjectSaved { file_name }) => {
+                self.note_save(document, revision, file_name);
+            }
+            (
+                FileTask::Importing { document } | FileTask::Exporting { document },
+                FileEvent::DownloadStarted { file_name },
+            )
+            | (FileTask::Saving { document, .. }, FileEvent::DownloadStarted { file_name }) => {
+                self.set_status(
+                    document,
+                    format!(
+                        "{file_name} was downloaded. The document stays unsaved until that file is kept."
+                    ),
                 );
             }
-            (_, FileEvent::Failed(message)) => self.status = message,
+            (
+                FileTask::Importing { document } | FileTask::Exporting { document },
+                FileEvent::Failed(message),
+            )
+            | (FileTask::Saving { document, .. }, FileEvent::Failed(message)) => {
+                self.set_status(document, message);
+            }
             _ => {}
         }
     }
 
-    fn import_opened(&mut self, file_name: &str, bytes: &[u8]) {
+    fn set_status(&mut self, id: DocumentId, status: String) {
+        if !self.studio.is_open(id) {
+            return;
+        }
+        if self.document_id == Some(id) {
+            self.status = status;
+        } else if let Some(parked) = self.parked.get_mut(&id) {
+            parked.status = status;
+        }
+    }
+
+    fn note_export(&mut self, id: DocumentId, file_name: String) {
+        if !self.studio.is_open(id) {
+            return;
+        }
+        if self.document_id == Some(id) {
+            self.export_name = file_name.clone();
+            if self.project_name.is_none() {
+                self.file_name = file_name;
+            }
+            return;
+        }
+        if let Some(parked) = self.parked.get_mut(&id) {
+            parked.export_name = file_name.clone();
+            if parked.project_name.is_none() {
+                parked.file_name = file_name;
+            }
+        }
+    }
+
+    fn note_save(&mut self, id: DocumentId, revision: Revision, file_name: String) {
+        if !self.studio.is_open(id) {
+            return;
+        }
+        let current = self.studio.session(id).map(|session| session.revision());
+        let status = if current == Ok(revision) {
+            String::new()
+        } else {
+            format!("saved {file_name}. Newer edits are still unsaved.")
+        };
+        let export_name = png_name_for(&file_name);
+        if self.document_id == Some(id) {
+            self.saved = revision;
+            self.status = status;
+            if self.export_name == UNTITLED {
+                self.export_name = export_name;
+            }
+            self.project_name = Some(file_name.clone());
+            self.file_name = file_name;
+            return;
+        }
+        if let Some(parked) = self.parked.get_mut(&id) {
+            parked.saved = revision;
+            parked.status = status;
+            if parked.export_name == UNTITLED {
+                parked.export_name = export_name;
+            }
+            parked.project_name = Some(file_name.clone());
+            parked.file_name = file_name;
+        }
+    }
+
+    fn import_into(&mut self, id: DocumentId, file_name: &str, bytes: &[u8]) {
+        if !self.studio.is_open(id) {
+            return;
+        }
         let (width, height, pixels) = match raster_from_png(bytes) {
             Ok(decoded) => decoded,
             Err(error) => {
-                self.status = format!("could not import {file_name}: {error}");
+                self.set_status(id, format!("could not import {file_name}: {error}"));
                 return;
             }
         };
-        let name = imported_layer_name(file_name, self.session().document().layer_ids().count());
-        let above = self.active;
-        let before: Vec<LayerId> = self.session().document().layer_ids().collect();
+        let session = self
+            .studio
+            .session(id)
+            .expect("the targeted document is open");
+        let name = imported_layer_name(file_name, session.document().layer_ids().count());
+        let above = if self.document_id == Some(id) {
+            self.active
+        } else {
+            self.parked
+                .get(&id)
+                .map(|parked| parked.active)
+                .unwrap_or_else(|| top_layer(self.studio.session(id).expect("open").document()))
+        };
+        let before: Vec<LayerId> = self
+            .studio
+            .session(id)
+            .expect("the targeted document is open")
+            .document()
+            .layer_ids()
+            .collect();
         let pixels = pixels
             .into_iter()
             .map(|pixel| [pixel.r, pixel.g, pixel.b, pixel.a])
             .collect();
-        self.clear_drafts();
-        self.execute(Command::InsertRasterLayer {
+        let command = Command::InsertRasterLayer {
             above,
             x: 0,
             y: 0,
@@ -560,64 +671,65 @@ impl LascauxApp {
             height,
             pixels,
             name,
-        });
+        };
+        if self.document_id == Some(id) {
+            self.clear_drafts();
+            self.execute(command);
+        } else if let Err(error) = self.studio.execute(id, command) {
+            self.set_status(id, error.to_string());
+            return;
+        }
         let Some(added) = self
-            .session()
+            .studio
+            .session(id)
+            .expect("the targeted document is open")
             .document()
             .layer_ids()
-            .find(|id| !before.contains(id))
+            .find(|layer| !before.contains(layer))
         else {
             return;
         };
-        self.active = added;
+        if self.document_id == Some(id) {
+            self.active = added;
+        } else if let Some(parked) = self.parked.get_mut(&id) {
+            parked.active = added;
+            parked.status.clear();
+        }
     }
 
     fn open_bytes(&mut self, file_name: String, bytes: &[u8]) {
         if is_png(bytes) {
             match document_from_png(bytes) {
-                Ok(document) => self.offer(document, file_name, false),
+                Ok(document) => self.install(document, file_name, false),
                 Err(error) => self.status = format!("could not open {file_name}: {error}"),
             }
             return;
         }
         if is_zip(bytes) || has_extension(&file_name, "lascaux") {
             match document_from_project(bytes) {
-                Ok(document) => self.offer(document, file_name, true),
+                Ok(document) => self.install(document, file_name, true),
                 Err(error) => self.status = format!("could not open {file_name}: {error}"),
             }
             return;
         }
         match document_from_png(bytes) {
-            Ok(document) => self.offer(document, file_name, false),
+            Ok(document) => self.install(document, file_name, false),
             Err(error) => self.status = format!("could not open {file_name}: {error}"),
         }
     }
 
-    /// Installs `document`, or asks first when that would discard unsaved edits.
-    fn offer(&mut self, document: Document, file_name: String, project: bool) {
-        if self.unsaved() {
-            self.modal = Modal::ConfirmDiscard(Discard::Replace {
-                document,
-                file_name,
-                project,
-            });
-        } else {
-            self.modal = Modal::None;
-            self.install(document, file_name, project);
-        }
-    }
-
+    /// Adds `document` and shows it. Other open documents stay open.
     fn install(&mut self, document: Document, file_name: String, project: bool) {
-        self.studio
-            .close(self.document_id)
-            .expect("the window document is open");
-        self.document_id = self.studio.open(document);
-        let active = top_layer(self.session().document());
-        let saved = self.session().revision();
-        self.active = active;
-        self.clear_drafts();
         self.cancel_gestures();
-        self.saved = saved;
+        self.park_active();
+        let id = self.studio.open(document);
+        self.document_id = Some(id);
+        self.canvas = Canvas::new();
+        self.canvas.fit();
+        self.active = top_layer(self.session().document());
+        self.clear_drafts();
+        self.saved = self.session().revision();
+        self.status.clear();
         if project {
             self.project_name = Some(file_name.clone());
             self.export_name = png_name_for(&file_name);
@@ -626,9 +738,125 @@ impl LascauxApp {
             self.export_name = file_name.clone();
         }
         self.file_name = file_name;
-        self.status.clear();
-        self.canvas.fit();
+        self.modal = Modal::None;
         self.platform.bind_opened_project(project);
+    }
+
+    fn park_active(&mut self) {
+        let Some(id) = self.document_id else {
+            return;
+        };
+        let parked = ParkedDocument {
+            file_name: take(&mut self.file_name),
+            export_name: take(&mut self.export_name),
+            project_name: self.project_name.take(),
+            saved: self.saved,
+            status: take(&mut self.status),
+            active: self.active,
+            name_draft: self.name_draft.take(),
+            opacity_draft: self.opacity_draft.take(),
+            canvas: replace(&mut self.canvas, Canvas::new()),
+        };
+        self.parked.insert(id, parked);
+        self.document_id = None;
+    }
+
+    fn unpark(&mut self, id: DocumentId) {
+        let parked = self
+            .parked
+            .remove(&id)
+            .expect("an open document keeps its view");
+        self.document_id = Some(id);
+        self.file_name = parked.file_name;
+        self.export_name = parked.export_name;
+        self.project_name = parked.project_name;
+        self.saved = parked.saved;
+        self.status = parked.status;
+        self.active = parked.active;
+        self.name_draft = parked.name_draft;
+        self.opacity_draft = parked.opacity_draft;
+        self.canvas = parked.canvas;
+    }
+
+    pub(crate) fn switch_to(&mut self, id: DocumentId) {
+        if self.document_id == Some(id) || !self.studio.is_open(id) {
+            return;
+        }
+        // A dialog belongs to the document on screen. Leave it there.
+        if !matches!(self.modal, Modal::None) {
+            return;
+        }
+        self.cancel_gestures();
+        self.park_active();
+        self.studio.switch(id).expect("the document is open");
+        self.unpark(id);
+    }
+
+    pub(crate) fn close_document(&mut self) {
+        if self.document_id.is_none() || !matches!(self.modal, Modal::None) {
+            return;
+        }
+        if self.unsaved() {
+            self.modal = Modal::ConfirmDiscard(Discard::CloseDocument);
+        } else {
+            self.close_active();
+        }
+    }
+
+    fn close_active(&mut self) {
+        let Some(id) = self.document_id else {
+            return;
+        };
+        self.cancel_gestures();
+        self.studio.close(id).expect("the window document is open");
+        self.document_id = None;
+        match self.studio.active() {
+            Some(next) => self.unpark(next),
+            None => {
+                self.file_name.clear();
+                self.export_name.clear();
+                self.project_name = None;
+                self.status.clear();
+                self.name_draft = None;
+                self.opacity_draft = None;
+                self.canvas = Canvas::new();
+            }
+        }
+    }
+
+    fn tab_label(&self, id: DocumentId) -> String {
+        let (name, saved) = if self.document_id == Some(id) {
+            (self.file_name.as_str(), self.saved)
+        } else {
+            let parked = self
+                .parked
+                .get(&id)
+                .expect("an open document keeps its name");
+            (parked.file_name.as_str(), parked.saved)
+        };
+        let revision = self
+            .studio
+            .session(id)
+            .expect("the document is open")
+            .revision();
+        let star = if revision != saved { "*" } else { "" };
+        format!("{name}{star}")
+    }
+
+    pub(crate) fn discard_prompt(&self) -> String {
+        if self.unsaved() {
+            return format!("Discard unsaved changes to {}?", self.file_name);
+        }
+        for (id, parked) in &self.parked {
+            let unsaved = self
+                .studio
+                .session(*id)
+                .is_ok_and(|session| session.revision() != parked.saved);
+            if unsaved {
+                return format!("Discard unsaved changes to {}?", parked.file_name);
+            }
+        }
+        "Discard unsaved changes?".to_string()
     }
 
     fn confirm_discard(&mut self) {
@@ -636,11 +864,7 @@ impl LascauxApp {
             return;
         };
         match discard {
-            Discard::Replace {
-                document,
-                file_name,
-                project,
-            } => self.install(document, file_name, project),
+            Discard::CloseDocument => self.close_active(),
             Discard::Close => {
                 self.close_confirmed = true;
                 self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -655,7 +879,7 @@ impl LascauxApp {
     /// Keeps the window open and asks first when closing would discard unsaved edits.
     fn guard_close(&mut self, ctx: &egui::Context) {
         let close_requested = ctx.input(|input| input.viewport().close_requested());
-        if close_requested && self.unsaved() && !self.close_confirmed {
+        if close_requested && self.any_unsaved() && !self.close_confirmed {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.modal = Modal::ConfirmDiscard(Discard::Close);
         }
@@ -667,6 +891,7 @@ impl LascauxApp {
         self.receive_generation();
         self.guard_close(ui.ctx());
         egui::Panel::top("menu").show(ui, |ui| menu::show(self, ui));
+        egui::Panel::top("tabs").show(ui, |ui| show_tabs(self, ui));
         if let Some(action) = self.pressed_action(ui.ctx()) {
             self.perform(action);
         }
@@ -691,7 +916,7 @@ impl LascauxApp {
         dialogs::show(self, ui.ctx());
         generate::show(self, ui.ctx());
         self.commit_held_generation();
-        self.platform.set_unsaved(self.unsaved());
+        self.platform.set_unsaved(self.any_unsaved());
     }
 
     fn pressed_action(&self, ctx: &egui::Context) -> Option<shortcuts::Action> {
@@ -721,6 +946,19 @@ impl LascauxApp {
             shortcuts::Action::InvertSelection => self.invert_selection(),
         }
     }
+}
+
+fn show_tabs(app: &mut LascauxApp, ui: &mut egui::Ui) {
+    ui.horizontal_wrapped(|ui| {
+        let ids: Vec<_> = app.studio.documents().collect();
+        for id in ids {
+            let label = app.tab_label(id);
+            let selected = app.document_id == Some(id);
+            if ui.selectable_label(selected, label).clicked() {
+                app.switch_to(id);
+            }
+        }
+    });
 }
 
 fn theme(ctx: &egui::Context) {
@@ -1446,34 +1684,25 @@ mod tests {
     }
 
     #[test]
-    fn unsaved_edits_ask_before_open_replaces_them() {
+    fn open_adds_a_document_and_keeps_unsaved_edits() {
         let (mut app, platform) = app();
         app.rotate();
         let edited = current(&app);
+        let original = app.document_id.unwrap();
 
         open_with(&mut app, &platform, opened("photo.png", photo_png()));
-        assert!(matches!(
-            app.modal,
-            Modal::ConfirmDiscard(Discard::Replace { .. })
-        ));
-        assert_eq!(current(&app), edited);
-
-        app.close_modal();
-        assert!(matches!(app.modal, Modal::None));
-        assert_eq!(current(&app), edited);
-        assert!(app.unsaved());
-        assert_eq!(app.file_name, "untitled.png");
-
-        open_with(&mut app, &platform, opened("photo.png", photo_png()));
-        assert!(matches!(
-            app.modal,
-            Modal::ConfirmDiscard(Discard::Replace { .. })
-        ));
-        app.confirm_discard();
         assert!(matches!(app.modal, Modal::None));
         assert_eq!(current(&app), snapshot(&photo()));
         assert_eq!(app.file_name, "photo.png");
         assert!(!app.unsaved());
+        assert!(app.studio.is_open(original));
+
+        app.switch_to(original);
+        assert_eq!(current(&app), edited);
+        assert!(app.unsaved());
+        assert_eq!(app.file_name, "untitled.png");
+        app.undo();
+        assert_ne!(current(&app), edited);
     }
 
     #[test]
@@ -3374,8 +3603,9 @@ mod tests {
     }
 
     #[test]
-    fn a_result_for_a_replaced_document_is_discarded() {
+    fn a_result_lands_on_the_document_that_started_it() {
         let (mut app, platform) = app();
+        let original = app.document_id.unwrap();
         let (_request, reply) = begin_generation(&mut app, &platform, "stale");
         app.install(Document::new(2, 2).unwrap(), "other.png".to_string(), false);
         let revision = app.session().revision();
@@ -3388,7 +3618,106 @@ mod tests {
         finish_generation(&mut app, reply, colored_png(1, 1, color));
         assert_eq!(app.session().revision(), revision);
         assert_eq!(app.session().document().layer_ids().count(), 1);
+        assert_eq!(app.file_name, "other.png");
+        app.switch_to(original);
+        assert_eq!(app.session().document().layer_ids().count(), 2);
+        assert_eq!(app.generate.note, "Inserted a layer.");
+    }
+
+    #[test]
+    fn a_result_for_a_closed_document_is_discarded() {
+        let (mut app, platform) = app();
+        let (_request, reply) = begin_generation(&mut app, &platform, "stale");
+        app.close_document();
+        let color = Rgba {
+            r: 12,
+            g: 0,
+            b: 0,
+            a: 255,
+        };
+        finish_generation(&mut app, reply, colored_png(1, 1, color));
+        assert!(app.document_id.is_none());
         assert!(app.status.contains("no longer open"));
+    }
+
+    #[test]
+    fn each_document_keeps_its_history_and_view_until_close() {
+        let (mut app, platform) = placed_app();
+        let wide = app.document_id.unwrap();
+        let (_, screen) = placement(&app);
+        pinch(&mut app, screen.rect.center(), 0.5);
+        let zoomed = placement(&app).0;
+        app.rotate();
+        let edited = current(&app);
+
+        app.new_document();
+        set_new_size(&mut app, "5", "2");
+        app.create_document();
+        let created = app.document_id.unwrap();
+        assert_ne!(created, wide);
+        assert!(app.studio.is_open(wide));
+        assert_eq!(current(&app), snapshot(&Document::new(5, 2).unwrap()));
+        app.undo();
+        assert_eq!(app.status, EngineError::EmptyHistory.to_string());
+
+        app.switch_to(wide);
+        assert_eq!(current(&app), edited);
+        assert_eq!(placement(&app).0, zoomed);
+        app.switch_to(created);
+        let blocked = close_requested_frame(&mut app);
+        assert!(
+            blocked
+                .commands
+                .contains(&egui::ViewportCommand::CancelClose)
+        );
+        assert!(matches!(app.modal, Modal::ConfirmDiscard(Discard::Close)));
+        app.close_modal();
+        app.switch_to(wide);
+        app.undo();
+        assert_ne!(current(&app), edited);
+
+        open_with(&mut app, &platform, opened("photo.png", photo_png()));
+        let photo_id = app.document_id.unwrap();
+        assert_eq!(app.file_name, "photo.png");
+        assert!(app.studio.is_open(wide));
+        assert!(app.studio.is_open(created));
+
+        app.close_document();
+        assert!(!app.studio.is_open(photo_id));
+        assert!(app.studio.is_open(wide));
+        assert!(app.studio.is_open(created));
+        app.switch_to(wide);
+        assert_eq!(app.file_name, "wide.png");
+
+        app.rotate();
+        app.close_document();
+        assert!(matches!(
+            app.modal,
+            Modal::ConfirmDiscard(Discard::CloseDocument)
+        ));
+        assert!(app.studio.is_open(wide));
+        app.close_modal();
+        assert!(app.studio.is_open(wide));
+        app.close_document();
+        app.confirm_discard();
+        assert!(!app.studio.is_open(wide));
+        assert!(app.studio.is_open(created));
+    }
+
+    #[test]
+    fn a_dialog_stays_with_the_document_on_screen() {
+        let (mut app, _platform) = app();
+        let first = app.document_id.unwrap();
+        app.install(Document::new(3, 3).unwrap(), "other.png".to_string(), false);
+        let other = app.document_id.unwrap();
+        app.switch_to(first);
+        app.open_resize();
+        app.switch_to(other);
+        assert_eq!(app.document_id, Some(first));
+        assert!(matches!(app.modal, Modal::Resize { .. }));
+        app.close_document();
+        assert_eq!(app.document_id, Some(first));
+        assert!(matches!(app.modal, Modal::Resize { .. }));
     }
 
     #[test]

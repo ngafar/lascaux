@@ -6,6 +6,10 @@ const RGBA8: &str = "8-bit RGBA";
 
 pub(crate) fn properties(ui: &mut egui::Ui, app: &mut LascauxApp) {
     ui.take_available_width();
+    if app.document_id.is_none() {
+        ui.label("No open document");
+        return;
+    }
     let marker = if app.unsaved() { "*" } else { "" };
     ui.label(format!("{}{marker}", app.file_name));
     let document = app.session().document();
@@ -16,6 +20,10 @@ pub(crate) fn properties(ui: &mut egui::Ui, app: &mut LascauxApp) {
 }
 
 pub(crate) fn center(ui: &mut egui::Ui, app: &mut LascauxApp) {
+    if app.document_id.is_none() {
+        ui.label("No open document");
+        return;
+    }
     let available = ui.available_rect_before_wrap();
     let line = ui.text_style_height(&egui::TextStyle::Body);
     let (canvas_rect, status_rect) = available.split_top_bottom_at_y(available.bottom() - line);
@@ -46,7 +54,7 @@ fn paint_canvas(
     settings: &BrushSettings,
 ) -> CanvasOutput {
     let mode = app.selection_mode;
-    let document_id = app.document_id;
+    let document_id = app.document_id.expect("a document is open");
     let super::LascauxApp {
         studio,
         canvas,
