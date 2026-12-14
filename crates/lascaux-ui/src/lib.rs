@@ -24,24 +24,30 @@ mod toolbar;
 use std::collections::BTreeMap;
 use std::mem::replace;
 use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use lascaux_engine::{
     Command, Document, LayerId, Revision, Rgba, SelectionMode, document_from_png,
     document_from_project, png_bytes, project_bytes, raster_from_png,
 };
 pub use lascaux_studio::DocumentId;
-use lascaux_studio::{ObjectId, Studio, ViewId, World, WorldRect};
+use lascaux_studio::{
+    CaptureCache, DocumentChrome, EncodedStudio, FileAssociation, ObjectId, Studio, StudioChrome,
+    StudioImage, ToolChrome, ViewChrome, ViewId, World, WorldRect, capture_studio, from_portable,
+    mode_label, restore_studio, to_portable,
+};
 
 use canvas::Canvas;
 pub(crate) use dialogs::{Discard, Modal};
 use painting::{BrushSettings, Painting};
 pub use platform::{
-    FileEvent, GenerationAvailability, GenerationReply, GenerationRequest, Platform,
-    ProjectDestinations, ProjectSave, Reply,
+    FileEvent, GenerationAvailability, GenerationReply, GenerationRequest, PersistReply,
+    PersistResult, Platform, ProjectDestinations, ProjectSave, Reply,
 };
 use selection::Selecting;
 
 const UNTITLED: &str = "untitled.png";
+const PERSIST_DELAY: Duration = Duration::from_millis(400);
 
 /// File name, saved revision, and the layer being edited for one open document.
 ///
@@ -91,6 +97,19 @@ struct LascauxApp {
     gen_sender: mpsc::Sender<platform::GenerationDone>,
     gen_events: mpsc::Receiver<platform::GenerationDone>,
     close_confirmed: bool,
+    art_stamp: u64,
+    art_cache: Option<CaptureCache>,
+    generation: u64,
+    stored_generation: u64,
+    writing: Option<u64>,
+    persist_error: Option<String>,
+    persist_hold: bool,
+    debounce: Option<Instant>,
+    persist_sender: mpsc::Sender<PersistResult>,
+    persist_events: mpsc::Receiver<PersistResult>,
+    seen_brush: BrushSettings,
+    seen_tool: canvas::Tool,
+    seen_mode: SelectionMode,
 }
 
 /// The platform request whose [`Reply`] has not arrived. At most one at a time.
@@ -106,46 +125,23 @@ enum FileTask {
         document: DocumentId,
         revision: Revision,
     },
+    ExportingStudio,
+    RestoringStudio,
 }
 
 impl LascauxApp {
     fn new(platform: Box<dyn Platform>, ctx: egui::Context) -> Self {
-        let mut studio = Studio::new();
-        let document_id = studio.open(startup_document());
-        let session = studio
-            .session(document_id)
-            .expect("the window document is open");
-        let saved = session.revision();
-        let active = top_layer(session.document());
         let (sender, events) = mpsc::channel();
         let (gen_sender, gen_events) = mpsc::channel();
-        let mut contexts = BTreeMap::new();
-        contexts.insert(
-            document_id,
-            DocumentContext {
-                file_name: UNTITLED.to_string(),
-                export_name: UNTITLED.to_string(),
-                project_name: None,
-                saved,
-                status: String::new(),
-                active,
-                name_draft: None,
-                opacity_draft: None,
-            },
-        );
-        let mut world = World::new(WorldRect::new(0.0, 0.0, 960.0, 600.0));
-        let opened = world.open_view(document_id);
-        let mut views = BTreeMap::new();
-        views.insert(opened.view, Canvas::new());
-        // The startup document has no file yet. It still has to be registered
-        // so the first successful save can keep its destination.
-        platform.bind_opened_project(document_id, false);
-        Self {
-            studio,
-            world,
-            document_id: Some(document_id),
-            contexts,
-            views,
+        let (persist_sender, persist_events) = mpsc::channel();
+        let boot = platform.load_studio();
+        let stores = platform.stores_studio();
+        let mut app = Self {
+            studio: Studio::new(),
+            world: World::new(WorldRect::new(0.0, 0.0, 960.0, 600.0)),
+            document_id: None,
+            contexts: BTreeMap::new(),
+            views: BTreeMap::new(),
             workspace_origin: egui::Pos2::ZERO,
             arranged: false,
             platform,
@@ -165,7 +161,340 @@ impl LascauxApp {
             gen_sender,
             gen_events,
             close_confirmed: false,
+            art_stamp: 0,
+            art_cache: None,
+            generation: 0,
+            stored_generation: 0,
+            writing: None,
+            persist_error: None,
+            persist_hold: false,
+            debounce: None,
+            persist_sender,
+            persist_events,
+            seen_brush: BrushSettings::default(),
+            seen_tool: canvas::Tool::default(),
+            seen_mode: SelectionMode::Replace,
+        };
+        match boot {
+            Ok(Some(image)) => match restore_studio(&image) {
+                Ok(restored) => app.install_restored(restored),
+                Err(error) => app.hold_studio(error.to_string()),
+            },
+            Ok(None) if stores => {}
+            Ok(None) => app.open_startup_document(),
+            Err(error) => app.hold_studio(error),
         }
+        app
+    }
+
+    fn hold_studio(&mut self, message: String) {
+        self.persist_hold = true;
+        self.persist_error = Some(message.clone());
+        self.window_status = message;
+    }
+
+    fn open_startup_document(&mut self) {
+        let document_id = self.studio.open(startup_document());
+        let session = self
+            .studio
+            .session(document_id)
+            .expect("the window document is open");
+        let saved = session.revision();
+        let active = top_layer(session.document());
+        self.contexts.insert(
+            document_id,
+            DocumentContext {
+                file_name: UNTITLED.to_string(),
+                export_name: UNTITLED.to_string(),
+                project_name: None,
+                saved,
+                status: String::new(),
+                active,
+                name_draft: None,
+                opacity_draft: None,
+            },
+        );
+        let opened = self.world.open_view(document_id);
+        self.views.insert(opened.view, Canvas::new());
+        self.document_id = Some(document_id);
+        let _ = self.world.take_changed();
+        self.platform.bind_opened_project(document_id, false);
+    }
+
+    fn install_restored(&mut self, restored: lascaux_studio::RestoredStudio) {
+        self.studio = restored.studio;
+        self.world = restored.world;
+        self.arranged = true;
+        self.contexts.clear();
+        self.views.clear();
+        self.tool = tool_from(&restored.chrome.tools.tool).unwrap_or_default();
+        self.brush = BrushSettings {
+            size: restored.chrome.tools.brush_size,
+            color: restored.chrome.tools.brush_color,
+            opacity: restored.chrome.tools.brush_opacity,
+        };
+        self.selection_mode = mode_from(&restored.chrome.tools.selection_mode);
+        self.seen_brush = self.brush;
+        self.seen_tool = self.tool;
+        self.seen_mode = self.selection_mode;
+        for document in restored.chrome.documents {
+            let missing = !self
+                .platform
+                .restore_file(document.id, &document.association);
+            let status = if missing {
+                match &document.association {
+                    FileAssociation::Path(path) => {
+                        format!("{path} is missing. The painting is still in the studio.")
+                    }
+                    FileAssociation::Browser => {
+                        "The saved file is missing. The painting is still in the studio."
+                            .to_string()
+                    }
+                    FileAssociation::None => String::new(),
+                }
+            } else {
+                String::new()
+            };
+            let active = LayerId::from_raw(document.active_layer);
+            self.contexts.insert(
+                document.id,
+                DocumentContext {
+                    file_name: document.file_name,
+                    export_name: document.export_name,
+                    project_name: document.project_name,
+                    saved: Revision::from_raw(document.saved_revision),
+                    status,
+                    active,
+                    name_draft: None,
+                    opacity_draft: None,
+                },
+            );
+        }
+        for view in &restored.chrome.views {
+            let mut canvas = Canvas::new();
+            canvas.import_camera(view.fit, view.zoom, view.center_x, view.center_y);
+            self.views.insert(ViewId::from_raw(view.view), canvas);
+        }
+        for id in self.studio.documents() {
+            for view in self.world.views_of(id) {
+                self.views.entry(view).or_insert_with(Canvas::new);
+            }
+        }
+        self.document_id = self.world.focused_document();
+        if let Some(id) = self.document_id {
+            let _ = self.studio.switch(id);
+        }
+        let _ = self.world.take_changed();
+        self.art_cache = None;
+        self.art_stamp = 0;
+        self.generation = 0;
+        self.stored_generation = 0;
+        self.persist_hold = false;
+        self.persist_error = None;
+    }
+
+    fn mark_art(&mut self) {
+        self.art_stamp = self.art_stamp.wrapping_add(1);
+        self.mark_chrome();
+    }
+
+    fn mark_chrome(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.debounce = Some(Instant::now());
+    }
+
+    fn studio_at_risk(&self) -> bool {
+        self.platform.stores_studio()
+            && (self.writing.is_some() || self.generation != self.stored_generation)
+    }
+
+    fn tool_chrome(&self) -> ToolChrome {
+        ToolChrome {
+            tool: tool_name(self.tool).to_string(),
+            brush_size: self.brush.size,
+            brush_color: self.brush.color,
+            brush_opacity: self.brush.opacity,
+            selection_mode: mode_label(self.selection_mode).to_string(),
+        }
+    }
+
+    fn current_chrome(&self) -> StudioChrome {
+        let documents = self
+            .studio
+            .documents()
+            .filter_map(|id| {
+                let context = self.contexts.get(&id)?;
+                Some(DocumentChrome {
+                    id,
+                    file_name: context.file_name.clone(),
+                    export_name: context.export_name.clone(),
+                    project_name: context.project_name.clone(),
+                    association: self.platform.file_association(id),
+                    saved_revision: context.saved.raw(),
+                    active_layer: context.active.raw(),
+                })
+            })
+            .collect();
+        let views = self
+            .views
+            .iter()
+            .map(|(id, canvas)| {
+                let (fit, zoom, center_x, center_y) = canvas.export_camera();
+                ViewChrome {
+                    view: id.raw(),
+                    fit,
+                    zoom,
+                    center_x,
+                    center_y,
+                }
+            })
+            .collect();
+        StudioChrome {
+            documents,
+            views,
+            tools: self.tool_chrome(),
+        }
+    }
+
+    fn encode_studio(&mut self) -> Result<EncodedStudio, String> {
+        let chrome = self.current_chrome();
+        capture_studio(
+            &self.studio,
+            &self.world,
+            &chrome,
+            &mut self.art_cache,
+            self.art_stamp,
+        )
+        .map_err(|error| error.to_string())
+    }
+
+    fn flush_studio(&mut self) -> Result<(), String> {
+        if !self.platform.stores_studio() {
+            return Ok(());
+        }
+        if self.persist_hold {
+            return Err(self
+                .persist_error
+                .clone()
+                .unwrap_or_else(|| "the studio file could not be read".to_string()));
+        }
+        if self.generation == self.stored_generation && self.writing.is_none() {
+            return Ok(());
+        }
+        let generation = self.generation;
+        let encoded = self.encode_studio()?;
+        self.platform.save_studio_now(generation, encoded)?;
+        if let Some(cache) = self.art_cache.as_mut() {
+            cache.mark_sent();
+        }
+        self.stored_generation = generation;
+        self.writing = None;
+        self.persist_error = None;
+        self.debounce = None;
+        Ok(())
+    }
+
+    fn observe_studio(&mut self) {
+        if self.world.take_changed() {
+            self.mark_chrome();
+        }
+        let mut view_changed = false;
+        for canvas in self.views.values_mut() {
+            if canvas.take_changed() {
+                view_changed = true;
+            }
+        }
+        if view_changed {
+            self.mark_chrome();
+        }
+        if self.brush != self.seen_brush
+            || self.tool != self.seen_tool
+            || self.selection_mode != self.seen_mode
+        {
+            self.seen_brush = self.brush;
+            self.seen_tool = self.tool;
+            self.seen_mode = self.selection_mode;
+            self.mark_chrome();
+        }
+    }
+
+    fn poll_persist(&mut self) {
+        while let Ok(event) = self.persist_events.try_recv() {
+            if self.writing == Some(event.generation) {
+                self.writing = None;
+            }
+            match event.result {
+                Ok(()) => {
+                    if event.generation >= self.stored_generation {
+                        self.stored_generation = event.generation;
+                    }
+                    if let Some(cache) = self.art_cache.as_mut() {
+                        cache.mark_sent();
+                    }
+                    if event.generation >= self.generation {
+                        self.persist_error = None;
+                    }
+                }
+                Err(message) => {
+                    if message.contains("missing stored pixels")
+                        && let Some(cache) = self.art_cache.as_mut()
+                    {
+                        cache.resend();
+                    }
+                    if event.generation >= self.stored_generation {
+                        self.persist_error = Some(message.clone());
+                        self.surface_persist(message);
+                    }
+                }
+            }
+        }
+    }
+
+    fn surface_persist(&mut self, message: String) {
+        if self.document_id.is_none() {
+            self.window_status = message;
+        } else if self.document_id.is_some_and(|id| {
+            self.contexts
+                .get(&id)
+                .is_some_and(|context| context.status.is_empty())
+        }) {
+            self.set_focused_status(message);
+        }
+    }
+
+    fn schedule_persist(&mut self, ctx: &egui::Context) {
+        if !self.platform.stores_studio() || self.persist_hold {
+            return;
+        }
+        if self.generation == self.stored_generation || self.writing.is_some() {
+            return;
+        }
+        let Some(started) = self.debounce else {
+            self.debounce = Some(Instant::now());
+            ctx.request_repaint_after(PERSIST_DELAY);
+            return;
+        };
+        if started.elapsed() < PERSIST_DELAY {
+            ctx.request_repaint_after(PERSIST_DELAY.saturating_sub(started.elapsed()));
+            return;
+        }
+        let generation = self.generation;
+        let encoded = match self.encode_studio() {
+            Ok(encoded) => encoded,
+            Err(message) => {
+                self.persist_error = Some(message.clone());
+                self.surface_persist(message);
+                self.debounce = Some(Instant::now());
+                return;
+            }
+        };
+        self.writing = Some(generation);
+        self.debounce = None;
+        self.platform.save_studio(
+            generation,
+            encoded,
+            PersistReply::new(generation, self.persist_sender.clone(), self.ctx.clone()),
+        );
     }
 
     fn context(&self) -> &DocumentContext {
@@ -363,6 +692,7 @@ impl LascauxApp {
         self.cancel_gestures();
         match self.studio.execute(id, command) {
             Ok(()) => {
+                self.mark_art();
                 self.context_mut().status.clear();
                 self.ensure_active();
             }
@@ -413,6 +743,7 @@ impl LascauxApp {
             self.clear_drafts();
             self.cancel_gestures();
             self.context_mut().active = id;
+            self.mark_chrome();
         }
     }
 
@@ -748,7 +1079,91 @@ impl LascauxApp {
             | (FileTask::Saving { document, .. }, FileEvent::Failed(message)) => {
                 self.set_status(document, message);
             }
+            (FileTask::ExportingStudio, FileEvent::Exported { .. }) => {
+                self.set_focused_status("Saved a studio backup.".to_string());
+            }
+            (FileTask::ExportingStudio, FileEvent::DownloadStarted { file_name }) => {
+                self.set_focused_status(format!(
+                    "{file_name} was downloaded. The studio in this browser is unchanged."
+                ));
+            }
+            (FileTask::ExportingStudio, FileEvent::Cancelled) => self.clear_focused_status(),
+            (FileTask::ExportingStudio, FileEvent::Failed(message)) => {
+                self.set_focused_status(message);
+            }
+            (FileTask::RestoringStudio, FileEvent::Opened { bytes, .. }) => {
+                self.restore_backup(&bytes);
+            }
+            (FileTask::RestoringStudio, FileEvent::Cancelled) => self.clear_focused_status(),
+            (FileTask::RestoringStudio, FileEvent::Failed(message)) => {
+                self.set_focused_status(message);
+            }
             _ => {}
+        }
+    }
+
+    fn backup_studio(&mut self) {
+        if self.file_task.is_some() {
+            return;
+        }
+        // A portable file needs every pixel, including ones the live store already has.
+        let was_sent = self
+            .art_cache
+            .as_ref()
+            .is_some_and(|cache| cache.pixels_are_stored());
+        if let Some(cache) = self.art_cache.as_mut() {
+            cache.resend();
+        }
+        let encoded = match self.encode_studio() {
+            Ok(encoded) => encoded,
+            Err(message) => {
+                self.set_focused_status(message);
+                return;
+            }
+        };
+        if was_sent && let Some(cache) = self.art_cache.as_mut() {
+            cache.mark_sent();
+        }
+        let image = StudioImage {
+            manifest: encoded.manifest,
+            blobs: encoded.blobs,
+        };
+        match to_portable(&image) {
+            Ok(bytes) => {
+                self.file_task = Some(FileTask::ExportingStudio);
+                self.platform
+                    .save_backup("studio.lascaux-studio".to_string(), bytes, self.reply());
+            }
+            Err(error) => self.set_focused_status(error.to_string()),
+        }
+    }
+
+    fn restore_studio_file(&mut self) {
+        if self.file_task.is_some() {
+            return;
+        }
+        self.file_task = Some(FileTask::RestoringStudio);
+        self.platform.open_backup(self.reply());
+    }
+
+    fn restore_backup(&mut self, bytes: &[u8]) {
+        let image = match from_portable(bytes) {
+            Ok(image) => image,
+            Err(error) => {
+                self.set_focused_status(format!("could not restore the studio: {error}"));
+                return;
+            }
+        };
+        match restore_studio(&image) {
+            Ok(restored) => {
+                self.cancel_gestures();
+                self.install_restored(restored);
+                self.mark_art();
+                self.set_focused_status("Restored the studio backup.".to_string());
+            }
+            Err(error) => {
+                self.set_focused_status(format!("could not restore the studio: {error}"));
+            }
         }
     }
 
@@ -782,6 +1197,7 @@ impl LascauxApp {
         context.project_name = Some(file_name.clone());
         context.file_name = file_name;
         context.saved = revision;
+        self.mark_chrome();
     }
 
     fn import_into(&mut self, id: DocumentId, file_name: &str, bytes: &[u8]) {
@@ -904,6 +1320,7 @@ impl LascauxApp {
         self.attach_view(id);
         self.modal = Modal::None;
         self.platform.bind_opened_project(id, project);
+        self.mark_art();
     }
 
     fn attach_view(&mut self, id: DocumentId) {
@@ -961,6 +1378,7 @@ impl LascauxApp {
         self.platform.release_document(id);
         self.sync_focus();
         self.window_status.clear();
+        self.mark_art();
     }
 
     /// A modal dialog owns the workspace until it closes.
@@ -1071,6 +1489,19 @@ impl LascauxApp {
                     .unwrap_or("this document");
                 format!("Discard unsaved changes to {name}?")
             }
+            Discard::Close if self.platform.stores_studio() => {
+                let reason = self
+                    .persist_error
+                    .as_deref()
+                    .unwrap_or("the studio is not stored");
+                match self.unsaved_names().as_slice() {
+                    [] => format!("The studio could not be stored ({reason}). Quit anyway?"),
+                    names => format!(
+                        "The studio could not be stored ({reason}). Quitting drops unsaved files for {}.",
+                        names.join(", ")
+                    ),
+                }
+            }
             Discard::Close => match self.unsaved_names().as_slice() {
                 [] => "Discard unsaved changes?".to_string(),
                 [name] => format!("Discard unsaved changes to {name}?"),
@@ -1100,10 +1531,28 @@ impl LascauxApp {
         self.modal = Modal::None;
     }
 
-    /// Keeps the window open and asks first when closing would discard unsaved edits.
+    /// Keeps the window open when leaving would drop a studio that is not stored.
+    ///
+    /// A stored studio comes back on the next launch, including documents that
+    /// are still unsaved against their project files. A shell without studio
+    /// storage still asks about those files.
     fn guard_close(&mut self, ctx: &egui::Context) {
         let close_requested = ctx.input(|input| input.viewport().close_requested());
-        if close_requested && self.any_unsaved() && !self.close_confirmed {
+        if !close_requested || self.close_confirmed {
+            return;
+        }
+        if self.platform.stores_studio() {
+            if self.studio_at_risk() {
+                match self.flush_studio() {
+                    Ok(()) => {}
+                    Err(error) => {
+                        self.persist_error = Some(error);
+                        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                        self.modal = Modal::ConfirmDiscard(Discard::Close);
+                    }
+                }
+            }
+        } else if self.any_unsaved() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.modal = Modal::ConfirmDiscard(Discard::Close);
         }
@@ -1113,7 +1562,7 @@ impl LascauxApp {
         theme(ui.ctx());
         self.receive_file_events();
         self.receive_generation();
-        self.guard_close(ui.ctx());
+        self.poll_persist();
         egui::Panel::top("menu").show(ui, |ui| menu::show(self, ui));
         if let Some(action) = self.pressed_action(ui.ctx()) {
             self.perform(action);
@@ -1126,7 +1575,15 @@ impl LascauxApp {
         dialogs::show(self, ui.ctx());
         generate::show(self, ui.ctx());
         self.commit_held_generation();
-        self.platform.set_unsaved(self.any_unsaved());
+        self.observe_studio();
+        // After this frame's layout, so a quit stores the frames the user saw.
+        self.guard_close(ui.ctx());
+        self.schedule_persist(ui.ctx());
+        if self.platform.stores_studio() {
+            self.platform.set_unsaved(self.studio_at_risk());
+        } else {
+            self.platform.set_unsaved(self.any_unsaved());
+        }
     }
 
     fn pressed_action(&self, ctx: &egui::Context) -> Option<shortcuts::Action> {
@@ -1225,6 +1682,38 @@ fn app_creator(platform: Box<dyn Platform>) -> eframe::AppCreator<'static> {
 
 fn top_layer(document: &Document) -> LayerId {
     document.layer_ids().last().expect("a document has a layer")
+}
+
+fn tool_name(tool: canvas::Tool) -> &'static str {
+    match tool {
+        canvas::Tool::Hand => "hand",
+        canvas::Tool::Zoom => "zoom",
+        canvas::Tool::Brush => "brush",
+        canvas::Tool::Eraser => "eraser",
+        canvas::Tool::Marquee => "marquee",
+        canvas::Tool::Lasso => "lasso",
+    }
+}
+
+fn tool_from(name: &str) -> Option<canvas::Tool> {
+    Some(match name {
+        "hand" => canvas::Tool::Hand,
+        "zoom" => canvas::Tool::Zoom,
+        "brush" => canvas::Tool::Brush,
+        "eraser" => canvas::Tool::Eraser,
+        "marquee" => canvas::Tool::Marquee,
+        "lasso" => canvas::Tool::Lasso,
+        _ => return None,
+    })
+}
+
+fn mode_from(name: &str) -> SelectionMode {
+    match name {
+        "add" => SelectionMode::Add,
+        "subtract" => SelectionMode::Subtract,
+        "intersect" => SelectionMode::Intersect,
+        _ => SelectionMode::Replace,
+    }
 }
 
 fn startup_document() -> Document {
@@ -4790,5 +5279,308 @@ mod tests {
         let layer = egui::LayerId::new(egui::Order::Middle, id);
         app.ctx
             .memory_mut(|memory| memory.areas_mut().set_state(layer, state));
+    }
+
+    use lascaux_studio::{EncodedStudio, FileAssociation, StudioImage};
+
+    use super::PersistReply;
+
+    #[derive(Clone)]
+    struct MemoryStudio {
+        boot: Rc<RefCell<Result<Option<StudioImage>, String>>>,
+        stored: Rc<RefCell<Option<StudioImage>>>,
+        writes: Rc<Cell<u32>>,
+        fail_now: Rc<Cell<bool>>,
+        unsaved: Rc<Cell<bool>>,
+        missing_paths: Rc<Cell<bool>>,
+        backup_bytes: Rc<RefCell<Option<Vec<u8>>>>,
+    }
+
+    impl Default for MemoryStudio {
+        fn default() -> Self {
+            Self {
+                boot: Rc::new(RefCell::new(Ok(None))),
+                stored: Rc::new(RefCell::new(None)),
+                writes: Rc::new(Cell::new(0)),
+                fail_now: Rc::new(Cell::new(false)),
+                unsaved: Rc::new(Cell::new(false)),
+                missing_paths: Rc::new(Cell::new(false)),
+                backup_bytes: Rc::new(RefCell::new(None)),
+            }
+        }
+    }
+
+    impl MemoryStudio {
+        fn open(self) -> LascauxApp {
+            LascauxApp::new(Box::new(self), egui::Context::default())
+        }
+
+        fn store_encoded(&self, encoded: EncodedStudio) {
+            let mut image = self.stored.borrow().clone().unwrap_or(StudioImage {
+                manifest: Vec::new(),
+                blobs: Vec::new(),
+            });
+            for (hash, bytes) in encoded.blobs {
+                if let Some(existing) = image.blobs.iter_mut().find(|(stored, _)| stored == &hash) {
+                    existing.1 = bytes;
+                } else {
+                    image.blobs.push((hash, bytes));
+                }
+            }
+            image.manifest = encoded.manifest;
+            *self.stored.borrow_mut() = Some(image);
+            self.writes.set(self.writes.get() + 1);
+        }
+
+        fn relaunch(&self) -> LascauxApp {
+            let next = self.clone();
+            *next.boot.borrow_mut() = Ok(next.stored.borrow().clone());
+            next.open()
+        }
+    }
+
+    impl Platform for MemoryStudio {
+        fn open_file(&self, reply: Reply) {
+            reply.send(FileEvent::Cancelled);
+        }
+
+        fn import_png(&self, reply: Reply) {
+            reply.send(FileEvent::Cancelled);
+        }
+
+        fn export_png(&self, _file_name: String, _bytes: Vec<u8>, reply: Reply) {
+            reply.send(FileEvent::Cancelled);
+        }
+
+        fn save_project(&self, _save: ProjectSave, _bytes: Vec<u8>, reply: Reply) {
+            reply.send(FileEvent::Cancelled);
+        }
+
+        fn bind_opened_project(&self, _document: super::DocumentId, _bound: bool) {}
+
+        fn stores_studio(&self) -> bool {
+            true
+        }
+
+        fn load_studio(&self) -> Result<Option<StudioImage>, String> {
+            self.boot.borrow().clone()
+        }
+
+        fn save_studio(&self, _generation: u64, encoded: EncodedStudio, reply: PersistReply) {
+            if self.fail_now.get() {
+                reply.fail("disk full");
+                return;
+            }
+            self.store_encoded(encoded);
+            reply.succeed();
+        }
+
+        fn save_studio_now(&self, _generation: u64, encoded: EncodedStudio) -> Result<(), String> {
+            if self.fail_now.get() {
+                return Err("disk full".to_string());
+            }
+            self.store_encoded(encoded);
+            Ok(())
+        }
+
+        fn file_association(&self, document: super::DocumentId) -> FileAssociation {
+            FileAssociation::Path(format!("paint-{}.lascaux", document.raw()))
+        }
+
+        fn restore_file(
+            &self,
+            _document: super::DocumentId,
+            association: &FileAssociation,
+        ) -> bool {
+            match association {
+                FileAssociation::Path(_) => !self.missing_paths.get(),
+                FileAssociation::None | FileAssociation::Browser => true,
+            }
+        }
+
+        fn set_unsaved(&self, unsaved: bool) {
+            self.unsaved.set(unsaved);
+        }
+
+        fn save_backup(&self, _file_name: String, bytes: Vec<u8>, reply: Reply) {
+            *self.backup_bytes.borrow_mut() = Some(bytes);
+            reply.send(FileEvent::Exported {
+                file_name: "studio.lascaux-studio".to_string(),
+            });
+        }
+    }
+
+    #[test]
+    fn a_stored_studio_starts_empty_until_the_user_opens_something() {
+        let store = MemoryStudio::default();
+        let mut app = store.clone().open();
+        assert!(app.document_id.is_none());
+        assert_eq!(app.studio.documents().count(), 0);
+        frame_uploads(&mut app);
+        assert!(app.document_id.is_none());
+        assert_eq!(store.writes.get(), 0);
+        let closed = close_requested_frame(&mut app);
+        assert!(
+            !closed
+                .commands
+                .contains(&egui::ViewportCommand::CancelClose)
+        );
+        assert_eq!(store.writes.get(), 0);
+    }
+
+    #[test]
+    fn quitting_stores_the_studio_and_keeps_each_history() {
+        let store = MemoryStudio::default();
+        let mut app = store.clone().open();
+        app.install(Document::new(4, 4).unwrap(), "one.png".to_string(), false);
+        let first = app.document_id.unwrap();
+        app.rotate();
+        let first_revision = app.studio.session(first).unwrap().revision();
+        app.install(Document::new(5, 3).unwrap(), "two.png".to_string(), false);
+        let second = app.document_id.unwrap();
+        app.rotate();
+        app.rotate();
+        let second_revision = app.studio.session(second).unwrap().revision();
+        app.select_tool(Tool::Eraser);
+        app.brush.size = 12.0;
+        app.selection_mode = SelectionMode::Subtract;
+        assert!(app.unsaved());
+        let closed = close_requested_frame(&mut app);
+        assert!(
+            !closed
+                .commands
+                .contains(&egui::ViewportCommand::CancelClose)
+        );
+        assert!(matches!(app.modal, Modal::None));
+        assert!(app.unsaved());
+        assert!(!store.unsaved.get());
+        assert_eq!(store.writes.get(), 1);
+
+        let mut again = store.relaunch();
+        assert_eq!(again.studio.documents().count(), 2);
+        assert_eq!(
+            again.studio.session(first).unwrap().revision(),
+            first_revision
+        );
+        assert_eq!(
+            again.studio.session(second).unwrap().revision(),
+            second_revision
+        );
+        again.undo();
+        assert_ne!(
+            again.studio.session(second).unwrap().revision(),
+            second_revision
+        );
+        assert_eq!(
+            again.studio.session(first).unwrap().revision(),
+            first_revision
+        );
+        again.switch_to(first);
+        again.undo();
+        assert_ne!(
+            again.studio.session(first).unwrap().revision(),
+            first_revision
+        );
+        assert_eq!(again.tool, Tool::Eraser);
+        assert_eq!(again.brush.size, 12.0);
+        assert_eq!(again.selection_mode, SelectionMode::Subtract);
+        assert_eq!(again.contexts.get(&first).unwrap().file_name, "one.png");
+        let view = again.world.focused_view().unwrap();
+        assert!(again.views.get(&view).unwrap().export_camera().0);
+    }
+
+    #[test]
+    fn a_failed_store_asks_before_quit_and_does_not_replace_the_studio() {
+        let store = MemoryStudio::default();
+        let mut app = store.clone().open();
+        app.install(
+            Document::new(4, 4).unwrap(),
+            "sketch.png".to_string(),
+            false,
+        );
+        app.rotate();
+        store.fail_now.set(true);
+        let closed = close_requested_frame(&mut app);
+        assert!(
+            closed
+                .commands
+                .contains(&egui::ViewportCommand::CancelClose)
+        );
+        assert!(matches!(app.modal, Modal::ConfirmDiscard(Discard::Close)));
+        let prompt = app.discard_prompt();
+        assert!(prompt.contains("could not be stored"));
+        assert!(prompt.contains("sketch.png"));
+        assert_eq!(store.writes.get(), 0);
+        assert!(store.unsaved.get());
+    }
+
+    #[test]
+    fn a_damaged_studio_is_not_overwritten() {
+        let store = MemoryStudio::default();
+        *store.boot.borrow_mut() = Err("the studio file is damaged".to_string());
+        let mut app = store.clone().open();
+        assert!(app.persist_hold);
+        assert!(app.flush_studio().is_err());
+        app.install(Document::new(4, 4).unwrap(), "one.png".to_string(), false);
+        app.rotate();
+        assert!(app.flush_studio().is_err());
+        assert_eq!(store.writes.get(), 0);
+
+        let mismatched = MemoryStudio::default();
+        *mismatched.boot.borrow_mut() = Ok(Some(StudioImage {
+            manifest: br#"{"format_version":99}"#.to_vec(),
+            blobs: Vec::new(),
+        }));
+        let mut mismatched_app = mismatched.clone().open();
+        assert!(mismatched_app.persist_hold);
+        mismatched_app.install(Document::new(4, 4).unwrap(), "one.png".to_string(), false);
+        assert!(mismatched_app.flush_studio().is_err());
+        assert_eq!(mismatched.writes.get(), 0);
+    }
+
+    #[test]
+    fn a_missing_project_path_stays_with_the_painting() {
+        let store = MemoryStudio::default();
+        let mut app = store.clone().open();
+        app.install(Document::new(4, 4).unwrap(), "one.png".to_string(), true);
+        app.rotate();
+        app.flush_studio().unwrap();
+        store.missing_paths.set(true);
+        let again = store.relaunch();
+        let id = again.document_id.unwrap();
+        assert!(again.studio.is_open(id));
+        assert!(
+            again
+                .contexts
+                .get(&id)
+                .unwrap()
+                .status
+                .contains("is missing")
+        );
+        assert!(again.contexts.get(&id).unwrap().status.contains(".lascaux"));
+    }
+
+    #[test]
+    fn a_bad_backup_leaves_the_open_studio_in_place() {
+        let store = MemoryStudio::default();
+        let mut app = store.clone().open();
+        app.install(Document::new(4, 4).unwrap(), "one.png".to_string(), false);
+        let id = app.document_id.unwrap();
+        app.rotate();
+        let painted = app.studio.session(id).unwrap().revision();
+        app.flush_studio().unwrap();
+        app.backup_studio();
+        app.receive_file_events();
+        let backup = store.backup_bytes.borrow().clone().unwrap();
+        app.restore_backup(b"this is not a studio");
+        assert!(app.status().contains("could not restore"));
+        assert_eq!(app.studio.session(id).unwrap().revision(), painted);
+        assert_eq!(store.writes.get(), 1);
+
+        app.rotate();
+        assert_ne!(app.studio.session(id).unwrap().revision(), painted);
+        app.restore_backup(&backup);
+        assert_eq!(app.studio.session(id).unwrap().revision(), painted);
+        assert!(app.status().contains("Restored the studio backup"));
     }
 }

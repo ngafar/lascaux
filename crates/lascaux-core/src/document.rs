@@ -33,6 +33,8 @@ pub enum DocumentError {
     InvalidRaster,
     #[error("raster does not intersect the canvas")]
     RasterOutsideCanvas,
+    #[error("stored layers are invalid")]
+    InvalidLayers,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,6 +104,28 @@ pub(crate) struct StoredLayerRef<'a> {
     pub visible: bool,
     pub opacity: Opacity,
     pub pixels: &'a [Rgba],
+}
+
+/// One layer and the shared pixel allocation it uses.
+///
+/// [`LayerShare::buffer`] is equal when two layers, including layers in undo
+/// states, still share the same pixel allocation.
+pub struct LayerShare<'a> {
+    pub id: LayerId,
+    pub name: &'a str,
+    pub visible: bool,
+    pub opacity: Opacity,
+    pub pixels: &'a [Rgba],
+    pub buffer: usize,
+}
+
+/// A layer rebuilt from a shared pixel allocation.
+pub struct SharedLayer {
+    pub id: LayerId,
+    pub name: String,
+    pub visible: bool,
+    pub opacity: Opacity,
+    pub pixels: Arc<Vec<Rgba>>,
 }
 
 pub(crate) enum StoredDocumentError {
@@ -446,6 +470,61 @@ impl Document {
                     visible: layer.visible,
                     opacity: layer.opacity,
                     pixels: Arc::new(layer.pixels),
+                })
+                .collect(),
+        })
+    }
+
+    /// Layers from bottom to top, with the identity of each shared pixel buffer.
+    pub fn layer_shares(&self) -> impl Iterator<Item = LayerShare<'_>> + '_ {
+        self.layers.iter().map(|layer| LayerShare {
+            id: layer.id,
+            name: layer.name.as_str(),
+            visible: layer.visible,
+            opacity: layer.opacity,
+            pixels: layer.pixels.as_slice(),
+            buffer: Arc::as_ptr(&layer.pixels) as usize,
+        })
+    }
+
+    /// Rebuilds a document from shared layer allocations.
+    ///
+    /// Layers are ordered bottom to top. Every id is below `next_id`. Pixel
+    /// allocations may be shared across layers and with other documents.
+    pub fn from_shared_layers(
+        width: u32,
+        height: u32,
+        next_id: u64,
+        layers: Vec<SharedLayer>,
+    ) -> Result<Self, DocumentError> {
+        let (width, height, len) = canvas(width, height)?;
+        if layers.is_empty() || next_id == 0 {
+            return Err(DocumentError::InvalidLayers);
+        }
+        let mut seen = HashSet::new();
+        for layer in &layers {
+            if !seen.insert(layer.id) || layer.id.raw() >= next_id {
+                return Err(DocumentError::InvalidLayers);
+            }
+            if layer.name.is_empty() {
+                return Err(DocumentError::EmptyName);
+            }
+            if layer.pixels.len() != len {
+                return Err(DocumentError::InvalidLayers);
+            }
+        }
+        Ok(Self {
+            width,
+            height,
+            next_id,
+            layers: layers
+                .into_iter()
+                .map(|layer| Layer {
+                    id: layer.id,
+                    name: layer.name,
+                    visible: layer.visible,
+                    opacity: layer.opacity,
+                    pixels: layer.pixels,
                 })
                 .collect(),
         })

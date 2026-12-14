@@ -7,23 +7,59 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use lascaux_generate::{ImageProvider, OpenAiProvider};
+use lascaux_studio::{DirectoryStore, EncodedStudio, FileAssociation};
 use lascaux_ui::{
-    FileEvent, GenerationAvailability, GenerationReply, GenerationRequest, Platform,
-    ProjectDestinations, ProjectSave, Reply,
+    DocumentId, FileEvent, GenerationAvailability, GenerationReply, GenerationRequest,
+    PersistReply, Platform, ProjectDestinations, ProjectSave, Reply,
 };
 use rfd::{AsyncFileDialog, FileHandle};
 
 /// Runs each dialog on its own thread so the window keeps drawing.
 pub struct NativePlatform {
     paths: Arc<Mutex<ProjectDestinations<PathBuf>>>,
+    studio: Arc<DirectoryStore>,
 }
 
 impl NativePlatform {
     pub fn new() -> Self {
         Self {
             paths: Arc::new(Mutex::new(ProjectDestinations::default())),
+            studio: Arc::new(DirectoryStore::new(studio_dir())),
         }
     }
+}
+
+fn studio_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("LASCAUX_STUDIO_DIR") {
+        return PathBuf::from(dir);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(dir) = std::env::var_os("APPDATA") {
+            return PathBuf::from(dir).join("lascaux").join("studio");
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("lascaux")
+                .join("studio");
+        }
+    }
+    if let Some(dir) = std::env::var_os("XDG_DATA_HOME") {
+        return PathBuf::from(dir).join("lascaux").join("studio");
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("lascaux")
+            .join("studio");
+    }
+    std::env::temp_dir().join("lascaux").join("studio")
 }
 
 impl Platform for NativePlatform {
@@ -141,6 +177,93 @@ impl Platform for NativePlatform {
         });
     }
 
+    fn stores_studio(&self) -> bool {
+        true
+    }
+
+    fn load_studio(&self) -> Result<Option<lascaux_studio::StudioImage>, String> {
+        self.studio.load().map_err(|error| error.to_string())
+    }
+
+    fn save_studio(&self, generation: u64, encoded: EncodedStudio, reply: PersistReply) {
+        let studio = Arc::clone(&self.studio);
+        thread::spawn(move || match studio.save(generation, &encoded) {
+            Ok(()) => reply.succeed(),
+            Err(error) => reply.fail(error.to_string()),
+        });
+    }
+
+    fn save_studio_now(&self, generation: u64, encoded: EncodedStudio) -> Result<(), String> {
+        self.studio
+            .save(generation, &encoded)
+            .map_err(|error| error.to_string())
+    }
+
+    fn file_association(&self, document: DocumentId) -> FileAssociation {
+        self.paths
+            .lock()
+            .expect("project path lock")
+            .destination(document)
+            .map(|path| FileAssociation::Path(path.display().to_string()))
+            .unwrap_or(FileAssociation::None)
+    }
+
+    fn restore_file(&self, document: DocumentId, association: &FileAssociation) -> bool {
+        match association {
+            FileAssociation::Path(path) => {
+                let path = PathBuf::from(path);
+                let exists = path.is_file();
+                self.paths
+                    .lock()
+                    .expect("project path lock")
+                    .insert(document, path);
+                exists
+            }
+            FileAssociation::None | FileAssociation::Browser => {
+                self.bind_opened_project(document, false);
+                true
+            }
+        }
+    }
+
+    fn save_backup(&self, file_name: String, bytes: Vec<u8>, reply: Reply) {
+        thread::spawn(move || {
+            let dialog = studio_dialog().set_file_name(file_name);
+            let event = match pollster::block_on(dialog.save_file()) {
+                Some(file) => match atomic_write(file.path(), &bytes) {
+                    Ok(()) => FileEvent::Exported {
+                        file_name: file.file_name(),
+                    },
+                    Err(error) => FileEvent::Failed(format!(
+                        "could not write {}: {error}",
+                        file.path().display()
+                    )),
+                },
+                None => FileEvent::Cancelled,
+            };
+            reply.send(event);
+        });
+    }
+
+    fn open_backup(&self, reply: Reply) {
+        thread::spawn(move || {
+            let event = match pollster::block_on(studio_dialog().pick_file()) {
+                Some(file) => match std::fs::read(file.path()) {
+                    Ok(bytes) => FileEvent::Opened {
+                        file_name: file.file_name(),
+                        bytes,
+                    },
+                    Err(error) => FileEvent::Failed(format!(
+                        "could not read {}: {error}",
+                        file.path().display()
+                    )),
+                },
+                None => FileEvent::Cancelled,
+            };
+            reply.send(event);
+        });
+    }
+
     fn bind_opened_project(&self, document: lascaux_ui::DocumentId, bound: bool) {
         self.paths
             .lock()
@@ -164,6 +287,10 @@ fn open_dialog() -> AsyncFileDialog {
 
 fn png_dialog() -> AsyncFileDialog {
     AsyncFileDialog::new().add_filter("PNG image", &["png"])
+}
+
+fn studio_dialog() -> AsyncFileDialog {
+    AsyncFileDialog::new().add_filter("Lascaux studio", &["lascaux-studio"])
 }
 
 fn project_dialog() -> AsyncFileDialog {

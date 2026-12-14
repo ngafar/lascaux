@@ -5,6 +5,7 @@
 //! files. Zoom and pan stay on the view in the frontend. See `docs/studio.md`
 //! and `docs/workspace.md`.
 
+mod residency;
 mod world;
 
 use std::collections::BTreeMap;
@@ -28,6 +29,10 @@ impl DocumentId {
     /// The number this studio assigned. It is unique among ids that studio has minted.
     pub fn raw(self) -> u64 {
         self.0
+    }
+
+    pub(crate) fn from_raw(raw: u64) -> Self {
+        Self(raw)
     }
 }
 
@@ -176,6 +181,31 @@ impl Studio {
         self.sessions.get(&id).ok_or(StudioError::UnknownDocument)
     }
 
+    pub(crate) fn next_document_id(&self) -> u64 {
+        self.next_id
+    }
+
+    pub(crate) fn budget(&self) -> u64 {
+        self.history_budget
+    }
+
+    /// Restores open sessions. `next_id` is the next id the studio would mint.
+    pub(crate) fn from_restored(
+        next_id: u64,
+        history_budget: u64,
+        order: Vec<DocumentId>,
+        active: Option<DocumentId>,
+        sessions: BTreeMap<DocumentId, Session>,
+    ) -> Self {
+        Self {
+            next_id,
+            history_budget,
+            order,
+            active,
+            sessions,
+        }
+    }
+
     /// Applies `command` to `id`.
     ///
     /// The active document is not consulted. A missing id leaves every session
@@ -190,6 +220,13 @@ impl Studio {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use residency::DirectoryStore;
+pub use residency::{
+    CaptureCache, DocumentChrome, EncodedStudio, FileAssociation, ResidencyError, RestoredStudio,
+    StudioChrome, StudioImage, ToolChrome, ViewChrome, capture_studio, from_portable, mode_label,
+    restore_studio, to_portable,
+};
 pub use world::{
     GestureKind, GestureState, ObjectId, ObjectRole, OpenedView, ResizeEdge, SNAP_DISTANCE,
     TITLE_BAR, ViewId, World, WorldError, WorldPoint, WorldRect,

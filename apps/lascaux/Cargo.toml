@@ -6,6 +6,7 @@ publish.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+lascaux-studio = { path = "../../crates/lascaux-studio" }
 lascaux-ui = { path = "../../crates/lascaux-ui" }
 
 [dev-dependencies]
@@ -38,6 +39,16 @@ web-sys = { version = "0.3.107", features = [
     "FileSystemWritableFileStream",
     "HtmlAnchorElement",
     "HtmlCanvasElement",
+    "IdbCursor",
+    "IdbCursorWithValue",
+    "IdbDatabase",
+    "IdbFactory",
+    "IdbObjectStore",
+    "IdbOpenDbRequest",
+    "IdbRequest",
+    "IdbTransaction",
+    "IdbTransactionMode",
+    "IdbVersionChangeEvent",
     "HtmlElement",
     "HtmlInputElement",
     "KeyboardEvent",

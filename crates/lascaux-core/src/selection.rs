@@ -105,6 +105,11 @@ impl CoverageMask {
     pub fn shares_allocation(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.samples, &other.samples)
     }
+
+    /// Identity of the shared sample allocation.
+    pub fn allocation(&self) -> usize {
+        Arc::as_ptr(&self.samples) as *const u8 as usize
+    }
 }
 
 /// Half-open pixel rectangle `[x, x + width) × [y, y + height)`, clipped to the canvas.

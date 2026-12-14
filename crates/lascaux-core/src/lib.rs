@@ -10,8 +10,8 @@ mod selection;
 mod preview_bench;
 
 pub use document::{
-    Document, DocumentError, LayerId, Opacity, Rgba, gaussian_blur, resize, retained_pixel_bytes,
-    rotate_clockwise,
+    Document, DocumentError, LayerId, Opacity, Rgba, SharedLayer, gaussian_blur, resize,
+    retained_pixel_bytes, rotate_clockwise,
 };
 pub use paint::{
     PaintError, PreviewPatch, Stroke, StrokePreview, StrokeStyle, StrokeTool, paint_stroke,

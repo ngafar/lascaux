@@ -3,7 +3,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, mpsc};
 
 pub use lascaux_generate::GenerationRequest;
-use lascaux_studio::DocumentId;
+use lascaux_studio::{DocumentId, EncodedStudio, FileAssociation, StudioImage};
 
 /// Whether this shell can send a prompt to an image provider.
 pub enum GenerationAvailability {
@@ -88,6 +88,14 @@ impl<T> ProjectDestinations<T> {
         }
     }
 
+    /// Open documents that have a stored destination.
+    pub fn stored(&self) -> Vec<(u64, &T)> {
+        self.destinations
+            .iter()
+            .map(|(id, value)| (*id, value))
+            .collect()
+    }
+
     /// The file Save should overwrite for `document`.
     pub fn destination(&self, document: DocumentId) -> Option<&T> {
         self.destinations.get(&document.raw())
@@ -99,6 +107,12 @@ impl<T> ProjectDestinations<T> {
         if self.open.contains(&document.raw()) {
             self.destinations.insert(document.raw(), value);
         }
+    }
+
+    /// Records `value` for an open document, including one restored from the studio.
+    pub fn insert(&mut self, document: DocumentId, value: T) {
+        self.open.insert(document.raw());
+        self.destinations.insert(document.raw(), value);
     }
 
     /// Forgets `document` after it closes.
@@ -156,6 +170,103 @@ pub trait Platform {
         reply: GenerationReply,
     ) {
         reply.fail("Image generation is not available in this build.");
+    }
+
+    /// The shell keeps a studio across launches. The test shell does not.
+    fn stores_studio(&self) -> bool {
+        false
+    }
+
+    /// The studio from the last successful store, or nothing on a first launch.
+    fn load_studio(&self) -> Result<Option<StudioImage>, String> {
+        Ok(None)
+    }
+
+    /// Stores the studio without blocking the window. `reply` is answered once.
+    fn save_studio(&self, generation: u64, _encoded: EncodedStudio, reply: PersistReply) {
+        let _ = generation;
+        reply.fail("studio storage is not available");
+    }
+
+    /// Stores the studio before the window closes.
+    fn save_studio_now(&self, _generation: u64, _encoded: EncodedStudio) -> Result<(), String> {
+        Err("studio storage is not available".to_string())
+    }
+
+    /// The external project file for `document`, if this shell has one.
+    fn file_association(&self, _document: DocumentId) -> FileAssociation {
+        FileAssociation::None
+    }
+
+    /// Puts a restored association back. `false` means the external file is missing.
+    fn restore_file(&self, _document: DocumentId, _association: &FileAssociation) -> bool {
+        true
+    }
+
+    /// Writes a portable studio file the user chooses. The live studio stays.
+    fn save_backup(&self, _file_name: String, _bytes: Vec<u8>, reply: Reply) {
+        reply.send(FileEvent::Cancelled);
+    }
+
+    /// Asks for a portable studio file.
+    fn open_backup(&self, reply: Reply) {
+        reply.send(FileEvent::Cancelled);
+    }
+}
+
+/// The answer to one studio write.
+pub struct PersistReply {
+    generation: u64,
+    sender: Option<mpsc::Sender<PersistResult>>,
+    ctx: egui::Context,
+}
+
+/// One finished studio write.
+pub struct PersistResult {
+    pub generation: u64,
+    pub result: Result<(), String>,
+}
+
+impl PersistReply {
+    pub(crate) fn new(
+        generation: u64,
+        sender: mpsc::Sender<PersistResult>,
+        ctx: egui::Context,
+    ) -> Self {
+        Self {
+            generation,
+            sender: Some(sender),
+            ctx,
+        }
+    }
+
+    pub fn succeed(mut self) {
+        self.deliver(Ok(()));
+    }
+
+    pub fn fail(mut self, message: impl Into<String>) {
+        self.deliver(Err(message.into()));
+    }
+
+    fn deliver(&mut self, result: Result<(), String>) {
+        let Some(sender) = self.sender.take() else {
+            return;
+        };
+        if sender
+            .send(PersistResult {
+                generation: self.generation,
+                result,
+            })
+            .is_ok()
+        {
+            self.ctx.request_repaint();
+        }
+    }
+}
+
+impl Drop for PersistReply {
+    fn drop(&mut self) {
+        self.deliver(Err("the studio write was dropped".to_string()));
     }
 }
 

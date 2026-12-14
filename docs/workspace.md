@@ -1,6 +1,6 @@
 # Workspace
 
-The workspace is a bounded desktop. Each thing on it is a window: the toolbar, the tool options, the layers panel, and one view of each open painting. The windows overlap. The one under the pointer is the one on top. This is not a saved layout and not a docking system. [Studio runtime](studio.md) still owns the sessions.
+The workspace is a bounded desktop. Each thing on it is a window: the toolbar, the tool options, the layers panel, and one view of each open painting. The windows overlap. The one under the pointer is the one on top. The frames are stored with the studio and are not a docking system. [Studio runtime](studio.md) still owns the sessions. [Studio residency](residency.md) says what is stored.
 
 ## What owns which state
 
@@ -31,4 +31,4 @@ A hidden tool window comes back with Restore Tools. Reset Layout puts every rema
 
 Layers show the focused painting. Toolbar and brush settings do not. A command still carries the `DocumentId` captured when it started, so a save or a generation that finishes later does not follow whichever painting is in front at that moment.
 
-The world is plain data: ids, rectangles, and enums. Nothing in it is serialized yet.
+The world is plain data: ids, rectangles, and enums. The studio snapshot stores that data. A gesture in progress is not stored.

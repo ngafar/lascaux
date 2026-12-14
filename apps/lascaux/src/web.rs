@@ -4,11 +4,13 @@
 //! [`WebHandle::start`] returns.
 
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
+use lascaux_studio::{EncodedStudio, FileAssociation, StudioImage};
 use lascaux_ui::{
-    DocumentId, FileEvent, GenerationAvailability, Platform, ProjectDestinations, ProjectSave,
-    Reply, WebRunner,
+    DocumentId, FileEvent, GenerationAvailability, PersistReply, Platform, ProjectDestinations,
+    ProjectSave, Reply, WebRunner,
 };
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::prelude::wasm_bindgen;
@@ -36,7 +38,8 @@ impl WebHandle {
 
     /// Starts the editor on `canvas`.
     pub async fn start(&self, canvas: web_sys::HtmlCanvasElement) -> Result<(), JsValue> {
-        let platform = WebPlatform::new()?;
+        let boot = load_studio_db().await;
+        let platform = WebPlatform::new(boot)?;
         prevent_browser_shortcuts(&canvas)?;
         lascaux_ui::run_web(&self.runner, canvas, Box::new(platform)).await
     }
@@ -107,11 +110,14 @@ struct WebPlatform {
     /// Writable handle from a confirmed project save, one per document.
     /// Opening a file through the file input does not produce one.
     project: Rc<RefCell<ProjectDestinations<web_sys::FileSystemFileHandle>>>,
+    boot: RefCell<Option<Result<Option<StudioImage>, String>>>,
+    /// Handles loaded from IndexedDB, applied when the studio is restored.
+    handles: RefCell<BTreeMap<u64, web_sys::FileSystemFileHandle>>,
 }
 
 impl WebPlatform {
     /// Installs the page's `beforeunload` listener.
-    fn new() -> Result<Self, JsValue> {
+    fn new(boot: StudioBoot) -> Result<Self, JsValue> {
         let unsaved = Rc::new(Cell::new(false));
         let warn = {
             let unsaved = Rc::clone(&unsaved);
@@ -131,6 +137,8 @@ impl WebPlatform {
         Ok(Self {
             unsaved,
             project: Rc::new(RefCell::new(ProjectDestinations::default())),
+            boot: RefCell::new(Some(boot.image)),
+            handles: RefCell::new(boot.handles),
         })
     }
 }
@@ -232,6 +240,93 @@ impl Platform for WebPlatform {
     fn set_unsaved(&self, unsaved: bool) {
         self.unsaved.set(unsaved);
     }
+
+    fn stores_studio(&self) -> bool {
+        true
+    }
+
+    fn load_studio(&self) -> Result<Option<StudioImage>, String> {
+        self.boot.borrow_mut().take().unwrap_or(Ok(None))
+    }
+
+    fn save_studio(&self, generation: u64, encoded: EncodedStudio, reply: PersistReply) {
+        let handles = self
+            .project
+            .borrow()
+            .stored()
+            .into_iter()
+            .map(|(id, handle)| (id, handle.clone()))
+            .collect();
+        spawn_local(async move {
+            match save_studio_db(generation, &encoded, handles).await {
+                Ok(()) => reply.succeed(),
+                Err(error) => reply.fail(error),
+            }
+        });
+    }
+
+    fn save_studio_now(&self, _generation: u64, _encoded: EncodedStudio) -> Result<(), String> {
+        Err("the browser studio is still being stored".to_string())
+    }
+
+    fn file_association(&self, document: DocumentId) -> FileAssociation {
+        if self.project.borrow().destination(document).is_some() {
+            FileAssociation::Browser
+        } else {
+            FileAssociation::None
+        }
+    }
+
+    fn restore_file(&self, document: DocumentId, association: &FileAssociation) -> bool {
+        match association {
+            FileAssociation::Browser => {
+                let Some(handle) = self.handles.borrow_mut().remove(&document.raw()) else {
+                    return false;
+                };
+                self.project.borrow_mut().insert(document, handle);
+                true
+            }
+            FileAssociation::Path(_) => false,
+            FileAssociation::None => {
+                self.bind_opened_project(document, false);
+                true
+            }
+        }
+    }
+
+    fn save_backup(&self, file_name: String, bytes: Vec<u8>, reply: Reply) {
+        spawn_local(async move {
+            let event = match store_with_picker(
+                &file_name,
+                &bytes,
+                "Lascaux studio",
+                ".lascaux-studio",
+                "application/octet-stream",
+            )
+            .await
+            {
+                PickerStore::Stored(_) => FileEvent::Exported { file_name },
+                PickerStore::Cancelled => FileEvent::Cancelled,
+                PickerStore::Download => {
+                    download_started(file_name, &bytes, "application/octet-stream")
+                }
+                PickerStore::Failed(error) => FileEvent::Failed(format!(
+                    "could not save the studio backup: {}",
+                    describe(&error)
+                )),
+            };
+            reply.send(event);
+        });
+    }
+
+    fn open_backup(&self, reply: Reply) {
+        pick_file(".lascaux-studio,application/octet-stream", reply);
+    }
+}
+
+struct StudioBoot {
+    image: Result<Option<StudioImage>, String>,
+    handles: BTreeMap<u64, web_sys::FileSystemFileHandle>,
 }
 
 enum PickerStore {
@@ -456,4 +551,309 @@ fn describe(error: &JsValue) -> String {
         Some(error) => error.message().into(),
         None => error.as_string().unwrap_or_else(|| format!("{error:?}")),
     }
+}
+
+const STUDIO_DB: &str = "lascaux-studio";
+
+async fn load_studio_db() -> StudioBoot {
+    match read_studio_db().await {
+        Ok((image, handles)) => StudioBoot {
+            image: Ok(image),
+            handles,
+        },
+        Err(error) => StudioBoot {
+            image: Err(error),
+            handles: BTreeMap::new(),
+        },
+    }
+}
+
+async fn read_studio_db() -> Result<
+    (
+        Option<StudioImage>,
+        BTreeMap<u64, web_sys::FileSystemFileHandle>,
+    ),
+    String,
+> {
+    let db = open_studio_db().await.map_err(|error| describe(&error))?;
+    let tx = db
+        .transaction_with_str_sequence_and_mode(
+            &js_sys::Array::of3(
+                &JsValue::from_str("meta"),
+                &JsValue::from_str("blobs"),
+                &JsValue::from_str("handles"),
+            ),
+            web_sys::IdbTransactionMode::Readonly,
+        )
+        .map_err(|error| describe(&error))?;
+    let meta = tx.object_store("meta").map_err(|error| describe(&error))?;
+    let current = idb_bytes(
+        &meta
+            .get(&JsValue::from_str("current"))
+            .map_err(|error| describe(&error))?,
+    )
+    .await;
+    let previous = idb_bytes(
+        &meta
+            .get(&JsValue::from_str("previous"))
+            .map_err(|error| describe(&error))?,
+    )
+    .await;
+    let blobs = idb_pairs(&tx.object_store("blobs").map_err(|error| describe(&error))?)
+        .await
+        .map_err(|error| describe(&error))?;
+    let handles = idb_pairs(
+        &tx.object_store("handles")
+            .map_err(|error| describe(&error))?,
+    )
+    .await
+    .map_err(|error| describe(&error))?;
+    let blob_bytes: Vec<(String, Vec<u8>)> = blobs
+        .into_iter()
+        .filter_map(|(key, value)| bytes_of(&value).map(|bytes| (key, bytes)))
+        .collect();
+    let mut handle_map = BTreeMap::new();
+    for (key, value) in handles {
+        let Ok(id) = key.parse::<u64>() else {
+            continue;
+        };
+        if let Ok(handle) = value.dyn_into::<web_sys::FileSystemFileHandle>() {
+            handle_map.insert(id, handle);
+        }
+    }
+    let had_record = current.is_some() || previous.is_some();
+    if let Some(bytes) = current {
+        match studio_from_manifest(&bytes, &blob_bytes) {
+            Ok(image) => return Ok((Some(image), handle_map)),
+            Err(error) if error == "unsupported studio version" => return Err(error),
+            Err(_) => {}
+        }
+    }
+    if let Some(bytes) = previous
+        && let Ok(image) = studio_from_manifest(&bytes, &blob_bytes)
+    {
+        return Ok((Some(image), handle_map));
+    }
+    if had_record {
+        return Err("the studio file is damaged".to_string());
+    }
+    Ok((None, handle_map))
+}
+
+fn studio_from_manifest(
+    manifest: &[u8],
+    blobs: &[(String, Vec<u8>)],
+) -> Result<StudioImage, String> {
+    if manifest.is_empty() {
+        return Err("the studio file is damaged".to_string());
+    }
+    let image = StudioImage {
+        manifest: manifest.to_vec(),
+        blobs: blobs.to_vec(),
+    };
+    lascaux_studio::restore_studio(&image).map_err(|error| error.to_string())?;
+    Ok(image)
+}
+
+async fn save_studio_db(
+    _generation: u64,
+    encoded: &EncodedStudio,
+    handles: Vec<(u64, web_sys::FileSystemFileHandle)>,
+) -> Result<(), String> {
+    if encoded.manifest.is_empty() {
+        return Err("refusing to replace the studio with an empty write".to_string());
+    }
+    let db = open_studio_db().await.map_err(|error| describe(&error))?;
+    let tx = db
+        .transaction_with_str_sequence_and_mode(
+            &js_sys::Array::of3(
+                &JsValue::from_str("meta"),
+                &JsValue::from_str("blobs"),
+                &JsValue::from_str("handles"),
+            ),
+            web_sys::IdbTransactionMode::Readwrite,
+        )
+        .map_err(|error| describe(&error))?;
+    let meta = tx.object_store("meta").map_err(|error| describe(&error))?;
+    let current = idb_bytes(
+        &meta
+            .get(&JsValue::from_str("current"))
+            .map_err(|error| describe(&error))?,
+    )
+    .await;
+    if let Some(bytes) = current.as_ref() {
+        if studio_from_manifest(bytes, &[])
+            .is_err_and(|error| error == "unsupported studio version")
+        {
+            return Err("unsupported studio version".to_string());
+        }
+        let array = js_sys::Uint8Array::from(bytes.as_slice());
+        meta.put_with_key(&array, &JsValue::from_str("previous"))
+            .map_err(|error| describe(&error))?;
+    }
+    let array = js_sys::Uint8Array::from(encoded.manifest.as_slice());
+    meta.put_with_key(&array, &JsValue::from_str("current"))
+        .map_err(|error| describe(&error))?;
+    let blobs = tx.object_store("blobs").map_err(|error| describe(&error))?;
+    for (hash, bytes) in &encoded.blobs {
+        let array = js_sys::Uint8Array::from(bytes.as_slice());
+        blobs
+            .put_with_key(&array, &JsValue::from_str(hash))
+            .map_err(|error| describe(&error))?;
+    }
+    let handle_store = tx
+        .object_store("handles")
+        .map_err(|error| describe(&error))?;
+    handle_store.clear().map_err(|error| describe(&error))?;
+    for (id, handle) in &handles {
+        handle_store
+            .put_with_key(handle, &JsValue::from_str(&id.to_string()))
+            .map_err(|error| describe(&error))?;
+    }
+    idb_transaction_done(&tx)
+        .await
+        .map_err(|error| describe(&error))
+}
+
+async fn open_studio_db() -> Result<web_sys::IdbDatabase, JsValue> {
+    let factory = window()?
+        .indexed_db()?
+        .ok_or_else(|| JsValue::from_str("indexedDB is not available"))?;
+    let request = factory.open_with_u32(STUDIO_DB, 1)?;
+    let on_upgrade = Closure::wrap(Box::new(move |event: web_sys::IdbVersionChangeEvent| {
+        let Some(target) = event.target() else {
+            return;
+        };
+        let Ok(open) = target.dyn_into::<web_sys::IdbOpenDbRequest>() else {
+            return;
+        };
+        let Ok(result) = open.result() else {
+            return;
+        };
+        let Ok(db) = result.dyn_into::<web_sys::IdbDatabase>() else {
+            return;
+        };
+        let _ = db.create_object_store("meta");
+        let _ = db.create_object_store("blobs");
+        let _ = db.create_object_store("handles");
+    }) as Box<dyn FnMut(web_sys::IdbVersionChangeEvent)>);
+    request.set_onupgradeneeded(Some(on_upgrade.as_ref().unchecked_ref()));
+    on_upgrade.forget();
+    let result = idb_request(&request).await?;
+    result.dyn_into::<web_sys::IdbDatabase>()
+}
+
+async fn idb_request(request: &web_sys::IdbRequest) -> Result<JsValue, JsValue> {
+    let promise = js_sys::Promise::new(&mut |resolve, reject| {
+        let on_success = Closure::once(move |event: web_sys::Event| {
+            let value = event
+                .target()
+                .and_then(|target| target.dyn_into::<web_sys::IdbRequest>().ok())
+                .and_then(|request| request.result().ok())
+                .unwrap_or(JsValue::NULL);
+            let _ = resolve.call1(&JsValue::NULL, &value);
+        });
+        let on_error = Closure::once(move |_event: web_sys::Event| {
+            let _ = reject.call1(
+                &JsValue::NULL,
+                &JsValue::from_str("indexedDB request failed"),
+            );
+        });
+        request.set_onsuccess(Some(on_success.as_ref().unchecked_ref()));
+        request.set_onerror(Some(on_error.as_ref().unchecked_ref()));
+        on_success.forget();
+        on_error.forget();
+    });
+    JsFuture::from(promise).await
+}
+
+async fn idb_bytes(request: &web_sys::IdbRequest) -> Option<Vec<u8>> {
+    idb_request(request)
+        .await
+        .ok()
+        .and_then(|value| bytes_of(&value))
+}
+
+fn bytes_of(value: &JsValue) -> Option<Vec<u8>> {
+    value
+        .dyn_ref::<js_sys::Uint8Array>()
+        .map(|array| array.to_vec())
+}
+
+async fn idb_pairs(store: &web_sys::IdbObjectStore) -> Result<Vec<(String, JsValue)>, JsValue> {
+    let request = store.open_cursor()?;
+    let collected = Rc::new(RefCell::new(Vec::new()));
+    let promise = js_sys::Promise::new(&mut |resolve, reject| {
+        let collected = Rc::clone(&collected);
+        let on_row = Closure::wrap(Box::new(move |event: web_sys::Event| {
+            let Some(request) = event
+                .target()
+                .and_then(|target| target.dyn_into::<web_sys::IdbRequest>().ok())
+            else {
+                let _ = reject.call1(
+                    &JsValue::NULL,
+                    &JsValue::from_str("indexedDB cursor failed"),
+                );
+                return;
+            };
+            let Ok(result) = request.result() else {
+                let _ = reject.call1(
+                    &JsValue::NULL,
+                    &JsValue::from_str("indexedDB cursor failed"),
+                );
+                return;
+            };
+            if result.is_null() || result.is_undefined() {
+                let _ = resolve.call0(&JsValue::NULL);
+                return;
+            }
+            let Ok(cursor) = result.dyn_into::<web_sys::IdbCursorWithValue>() else {
+                let _ = reject.call1(
+                    &JsValue::NULL,
+                    &JsValue::from_str("indexedDB cursor failed"),
+                );
+                return;
+            };
+            let key = cursor
+                .key()
+                .ok()
+                .and_then(|key| key.as_string())
+                .unwrap_or_default();
+            let value = cursor.value().unwrap_or(JsValue::NULL);
+            collected.borrow_mut().push((key, value));
+            let _ = cursor.continue_();
+        }) as Box<dyn FnMut(web_sys::Event)>);
+        request.set_onsuccess(Some(on_row.as_ref().unchecked_ref()));
+        on_row.forget();
+    });
+    JsFuture::from(promise).await?;
+    Ok(collected.take())
+}
+
+async fn idb_transaction_done(tx: &web_sys::IdbTransaction) -> Result<(), JsValue> {
+    let promise = js_sys::Promise::new(&mut |resolve, reject| {
+        let on_done = Closure::once(move || {
+            let _ = resolve.call0(&JsValue::NULL);
+        });
+        let reject_abort = reject.clone();
+        let on_error = Closure::once(move |_event: web_sys::Event| {
+            let _ = reject.call1(
+                &JsValue::NULL,
+                &JsValue::from_str("indexedDB transaction failed"),
+            );
+        });
+        let on_abort = Closure::once(move |_event: web_sys::Event| {
+            let _ = reject_abort.call1(
+                &JsValue::NULL,
+                &JsValue::from_str("indexedDB transaction failed"),
+            );
+        });
+        tx.set_oncomplete(Some(on_done.as_ref().unchecked_ref()));
+        tx.set_onerror(Some(on_error.as_ref().unchecked_ref()));
+        tx.set_onabort(Some(on_abort.as_ref().unchecked_ref()));
+        on_done.forget();
+        on_error.forget();
+        on_abort.forget();
+    });
+    JsFuture::from(promise).await.map(|_| ())
 }

@@ -201,6 +201,7 @@ fn size_error(error: DocumentError) -> PngError {
         | DocumentError::EmptyName
         | DocumentError::LayerIndex
         | DocumentError::InvalidRaster
-        | DocumentError::RasterOutsideCanvas => PngError::MalformedBytes,
+        | DocumentError::RasterOutsideCanvas
+        | DocumentError::InvalidLayers => PngError::MalformedBytes,
     }
 }
