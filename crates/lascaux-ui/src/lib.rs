@@ -24,7 +24,8 @@ mod toolbar;
 use std::collections::BTreeMap;
 use std::mem::replace;
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+// `std::time::Instant` panics on wasm32-unknown-unknown. Autosave runs there.
+use web_time::{Duration, Instant};
 
 use lascaux_engine::{
     Command, Document, LayerId, Revision, Rgba, SelectionMode, document_from_png,

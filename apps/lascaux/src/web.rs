@@ -915,14 +915,19 @@ async fn acquire_studio_writer() -> bool {
         &JsValue::from_str("exclusive"),
     );
     let _ = js_sys::Reflect::set(&options, &JsValue::from_str("ifAvailable"), &JsValue::TRUE);
-    let acquired = Rc::new(Cell::new(false));
-    let flag = Rc::clone(&acquired);
+    // `None` until the callback runs. One `setTimeout(0)` can resolve before
+    // the browser queues that callback, and dropping the closure then makes
+    // the late call fail. This tab would treat itself as a reader and never save.
+    let settled = Rc::new(Cell::new(None));
+    let flag = Rc::clone(&settled);
     let callback = Closure::<dyn FnMut(JsValue) -> js_sys::Promise>::new(move |lock: JsValue| {
-        if lock.is_null() || lock.is_undefined() {
-            return js_sys::Promise::resolve(&JsValue::UNDEFINED);
+        let held = !lock.is_null() && !lock.is_undefined();
+        flag.set(Some(held));
+        if held {
+            js_sys::Promise::new(&mut |_resolve, _reject| {})
+        } else {
+            js_sys::Promise::resolve(&JsValue::UNDEFINED)
         }
-        flag.set(true);
-        js_sys::Promise::new(&mut |_resolve, _reject| {})
     });
     if request
         .call3(
@@ -935,15 +940,26 @@ async fn acquire_studio_writer() -> bool {
     {
         return true;
     }
-    let yielded = js_sys::Promise::new(&mut |resolve, _reject| {
-        let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, 0);
-    });
-    let _ = JsFuture::from(yielded).await;
-    let writer = acquired.get();
-    if writer {
-        callback.forget();
+    for _ in 0..40 {
+        if settled.get().is_some() {
+            break;
+        }
+        let yielded = js_sys::Promise::new(&mut |resolve, _reject| {
+            let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, 25);
+        });
+        let _ = JsFuture::from(yielded).await;
     }
-    writer
+    match settled.get() {
+        Some(true) => {
+            callback.forget();
+            true
+        }
+        Some(false) => false,
+        None => {
+            callback.forget();
+            true
+        }
+    }
 }
 
 fn checkpoint_handles(

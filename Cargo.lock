@@ -2123,6 +2123,7 @@ dependencies = [
  "lascaux-engine",
  "lascaux-generate",
  "lascaux-studio",
+ "web-time",
 ]
 
 [[package]]
