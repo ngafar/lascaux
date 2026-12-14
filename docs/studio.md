@@ -14,7 +14,7 @@ The open sessions share one history budget, the same 512 MiB a single session us
 
 Closing the last document leaves the window empty. New and Open still work. A message that does not belong to a document, such as a failed open, is kept on the window. Resize, blur, save, and the other document commands do nothing until a document is open.
 
-A save copies its destination when the request starts. Closing that document does not retarget the write. A save that finishes after the document has closed does not put the path or handle back.
+A save copies its destination when the request starts. Closing that document does not retarget the write. A save that finishes after the document has closed does not put the path or handle back. Every document is registered when it is created, including the startup document and a browser project that does not yet have a writable handle, so the first successful save can be reused.
 
 ## What owns which state
 

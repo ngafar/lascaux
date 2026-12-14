@@ -219,13 +219,10 @@ impl Platform for WebPlatform {
     }
 
     fn bind_opened_project(&self, document: DocumentId, bound: bool) {
-        // The file input does not grant a writable handle. A project open still
-        // clears only this document, so another document keeps the handle it saved.
-        if !bound {
-            self.project.borrow_mut().bind(document, false);
-        } else {
-            self.project.borrow_mut().clear_pending();
-        }
+        // The file input does not grant a writable handle. Registering the
+        // document anyway lets a later save keep the handle the user picks.
+        // A project open does not take another document's handle.
+        self.project.borrow_mut().bind(document, bound);
     }
 
     fn release_document(&self, document: DocumentId) {

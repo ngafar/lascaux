@@ -128,6 +128,9 @@ impl LascauxApp {
         );
         let mut views = BTreeMap::new();
         views.insert(document_id, Canvas::new());
+        // The startup document has no file yet. It still has to be registered
+        // so the first successful save can keep its destination.
+        platform.bind_opened_project(document_id, false);
         Self {
             studio,
             document_id: Some(document_id),
@@ -2172,6 +2175,44 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_startup_document_and_a_browser_project_keep_their_save_destination() {
+        let mut studio = super::Studio::new();
+        let startup = studio.open(Document::new(1, 1).unwrap());
+        let project = studio.open(Document::new(1, 1).unwrap());
+        let mut destinations = super::ProjectDestinations::default();
+
+        destinations.bind(startup, false);
+        assert!(destinations.destination(startup).is_none());
+        destinations.remember(startup, "untitled.lascaux".to_string());
+        assert_eq!(
+            destinations.destination(startup).map(String::as_str),
+            Some("untitled.lascaux")
+        );
+
+        destinations.bind(project, true);
+        assert!(destinations.destination(project).is_none());
+        destinations.remember(project, "painting.lascaux".to_string());
+        assert_eq!(
+            destinations.destination(project).map(String::as_str),
+            Some("painting.lascaux")
+        );
+
+        destinations.release(project);
+        destinations.remember(project, "painting-again.lascaux".to_string());
+        assert!(destinations.destination(project).is_none());
+        assert_eq!(
+            destinations.destination(startup).map(String::as_str),
+            Some("untitled.lascaux")
+        );
+    }
+
+    #[test]
+    fn the_startup_document_is_registered_when_the_window_opens() {
+        let (_app, platform) = app();
+        assert_eq!(platform.binds(), 1);
+    }
+
     fn layered_document() -> Document {
         let mut document = Document::new(1, 1).unwrap();
         let bottom = document.layer_ids().next().unwrap();
@@ -3501,7 +3542,7 @@ mod tests {
         assert_eq!(app.file_name(), file_name);
         assert_ne!(app.session().revision(), before);
         assert!(app.unsaved());
-        assert_eq!(platform.binds(), 0);
+        assert_eq!(platform.binds(), 1);
 
         app.undo();
         assert_eq!(
@@ -3559,7 +3600,7 @@ mod tests {
     fn import_does_not_bind_a_project() {
         let (mut app, platform) = app();
         open_with(&mut app, &platform, opened("photo.png", photo_png()));
-        assert_eq!(platform.binds(), 1);
+        assert_eq!(platform.binds(), 2);
         let file_name = app.file_name().to_string();
         let project_name = app.project_name().map(str::to_string);
         import_with(
@@ -3575,7 +3616,7 @@ mod tests {
                 }),
             ),
         );
-        assert_eq!(platform.binds(), 1);
+        assert_eq!(platform.binds(), 2);
         assert_eq!(app.file_name(), file_name);
         assert_eq!(app.project_name(), project_name.as_deref());
     }
