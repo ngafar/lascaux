@@ -8,6 +8,7 @@
 
 mod canvas;
 mod dialogs;
+mod generate;
 mod layers;
 mod menu;
 mod options;
@@ -29,7 +30,10 @@ use lascaux_engine::{
 use canvas::Canvas;
 pub(crate) use dialogs::{Discard, Modal};
 use painting::{BrushSettings, Painting};
-pub use platform::{FileEvent, Platform, ProjectSave, Reply};
+pub use platform::{
+    FileEvent, GenerationAvailability, GenerationReply, GenerationRequest, Platform, ProjectSave,
+    Reply,
+};
 use selection::Selecting;
 
 const UNTITLED: &str = "untitled.png";
@@ -59,9 +63,15 @@ struct LascauxApp {
     canvas: Canvas,
     file_task: Option<FileTask>,
     modal: Modal,
+    /// Changes when the window installs a different document. Edits keep it.
+    document_epoch: u64,
+    next_generation: u64,
+    generate: generate::GenerateUi,
     ctx: egui::Context,
     sender: mpsc::Sender<FileEvent>,
     events: mpsc::Receiver<FileEvent>,
+    gen_sender: mpsc::Sender<platform::GenerationDone>,
+    gen_events: mpsc::Receiver<platform::GenerationDone>,
     close_confirmed: bool,
 }
 
@@ -79,6 +89,7 @@ impl LascauxApp {
         let saved = session.revision();
         let active = top_layer(session.document());
         let (sender, events) = mpsc::channel();
+        let (gen_sender, gen_events) = mpsc::channel();
         Self {
             session,
             platform,
@@ -97,9 +108,14 @@ impl LascauxApp {
             canvas: Canvas::new(),
             file_task: None,
             modal: Modal::None,
+            document_epoch: 1,
+            next_generation: 1,
+            generate: generate::GenerateUi::new(),
             ctx,
             sender,
             events,
+            gen_sender,
+            gen_events,
             close_confirmed: false,
         }
     }
@@ -531,6 +547,7 @@ impl LascauxApp {
     }
 
     fn install(&mut self, document: Document, file_name: String, project: bool) {
+        self.document_epoch = self.document_epoch.wrapping_add(1);
         self.session.replace_document(document);
         self.active = top_layer(self.session.document());
         self.clear_drafts();
@@ -582,6 +599,7 @@ impl LascauxApp {
     fn show(&mut self, ui: &mut egui::Ui) {
         theme(ui.ctx());
         self.receive_file_events();
+        self.receive_generation();
         self.guard_close(ui.ctx());
         egui::Panel::top("menu").show(ui, |ui| menu::show(self, ui));
         if let Some(action) = self.pressed_action(ui.ctx()) {
@@ -606,6 +624,8 @@ impl LascauxApp {
             .frame(canvas_frame)
             .show(ui, |ui| panels::center(ui, self));
         dialogs::show(self, ui.ctx());
+        generate::show(self, ui.ctx());
+        self.commit_held_generation();
         self.platform.set_unsaved(self.unsaved());
     }
 
@@ -823,11 +843,18 @@ mod tests {
 
     use lascaux_engine::{
         Command, Document, DocumentError, EngineError, LayerId, PaintError, PngError, Rgba,
-        Selection, SelectionMode, Session, StrokeTool, document_from_png, png_bytes,
+        Selection, SelectionMode, Session, StrokeTool, document_from_png, document_from_project,
+        png_bytes, project_bytes,
     };
 
     use super::canvas::{Screen, Tool, View, Viewport};
-    use super::{Discard, FileEvent, LascauxApp, Modal, Platform, ProjectSave, Reply};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    use super::{
+        Discard, FileEvent, GenerationAvailability, GenerationReply, GenerationRequest, LascauxApp,
+        Modal, Platform, ProjectSave, Reply,
+    };
 
     enum Request {
         Open(Reply),
@@ -842,6 +869,10 @@ mod tests {
             bytes: Vec<u8>,
             reply: Reply,
         },
+        Generate {
+            request: GenerationRequest,
+            reply: GenerationReply,
+        },
     }
 
     /// Records each request so the test can answer its reply.
@@ -850,6 +881,8 @@ mod tests {
         requests: Rc<RefCell<Vec<Request>>>,
         unsaved: Rc<Cell<bool>>,
         bind_count: Rc<Cell<u32>>,
+        /// When set, the shell reports that generation is unavailable.
+        generation_blocked: Rc<Cell<bool>>,
     }
 
     impl Platform for FakePlatform {
@@ -882,6 +915,27 @@ mod tests {
         fn set_unsaved(&self, unsaved: bool) {
             self.unsaved.set(unsaved);
         }
+
+        fn generation_availability(&self) -> GenerationAvailability {
+            if self.generation_blocked.get() {
+                GenerationAvailability::Unavailable(
+                    "Image generation is not available in this build.",
+                )
+            } else {
+                GenerationAvailability::Available
+            }
+        }
+
+        fn start_generation(
+            &self,
+            request: GenerationRequest,
+            _cancel: Arc<AtomicBool>,
+            reply: GenerationReply,
+        ) {
+            self.requests
+                .borrow_mut()
+                .push(Request::Generate { request, reply });
+        }
     }
 
     impl FakePlatform {
@@ -901,6 +955,26 @@ mod tests {
 
         fn binds(&self) -> u32 {
             self.bind_count.get()
+        }
+
+        fn take_generation(&self) -> (GenerationRequest, GenerationReply) {
+            let mut requests = self.requests.borrow_mut();
+            let index = requests
+                .iter()
+                .rposition(|request| matches!(request, Request::Generate { .. }))
+                .expect("expected a generation request");
+            match requests.remove(index) {
+                Request::Generate { request, reply } => (request, reply),
+                _ => unreachable!(),
+            }
+        }
+
+        fn generation_count(&self) -> usize {
+            self.requests
+                .borrow()
+                .iter()
+                .filter(|request| matches!(request, Request::Generate { .. }))
+                .count()
         }
 
         fn take_export(&self) -> (String, Vec<u8>, Reply) {
@@ -2930,5 +3004,543 @@ mod tests {
         assert_eq!(platform.binds(), 1);
         assert_eq!(app.file_name, file_name);
         assert_eq!(app.project_name, project_name);
+    }
+
+    fn colored_png(width: u32, height: u32, pixel: Rgba) -> Vec<u8> {
+        let mut document = Document::new(width, height).unwrap();
+        let id = document.layer_ids().next().unwrap();
+        for y in 0..height {
+            for x in 0..width {
+                document.set_pixel(id, x, y, pixel).unwrap();
+            }
+        }
+        png_bytes(&document).unwrap()
+    }
+
+    fn begin_generation(
+        app: &mut LascauxApp,
+        platform: &FakePlatform,
+        prompt: &str,
+    ) -> (GenerationRequest, GenerationReply) {
+        app.open_generate();
+        app.generate.prompt = prompt.to_string();
+        let revision = app.session.revision();
+        let pixels = current(app);
+        app.submit_generation();
+        assert_eq!(app.session.revision(), revision);
+        assert_eq!(current(app), pixels);
+        assert_eq!(app.generate.note, "Generating…");
+        platform.take_generation()
+    }
+
+    fn finish_generation(app: &mut LascauxApp, reply: GenerationReply, png: Vec<u8>) {
+        reply.succeed(png);
+        app.receive_generation();
+    }
+
+    #[test]
+    fn generation_inserts_one_layer_and_undo_does_not_generate_again() {
+        let (mut app, platform) = app();
+        frame_uploads(&mut app);
+        let bottom = app.active;
+        let color = Rgba {
+            r: 9,
+            g: 8,
+            b: 7,
+            a: 255,
+        };
+        let (request, reply) = begin_generation(&mut app, &platform, "  red   circle ");
+        assert!(request.reference_png.is_none());
+        assert_eq!(
+            (request.width, request.height),
+            lascaux_generate::output_size(4, 4)
+        );
+        assert_eq!(platform.generation_count(), 0);
+        finish_generation(&mut app, reply, colored_png(1, 1, color));
+        let inserted = app.active;
+        assert_ne!(inserted, bottom);
+        assert_eq!(
+            app.session.document().layer_name(inserted).unwrap(),
+            "red circle"
+        );
+        assert_eq!(
+            app.session.document().pixel(inserted, 0, 0).unwrap(),
+            Some(color)
+        );
+        assert_eq!(
+            app.session.document().pixel(inserted, 1, 0).unwrap(),
+            Some(color)
+        );
+        assert_eq!(app.generate.note, "Inserted a layer.");
+        let saved = project_bytes(app.session.document()).unwrap();
+        let opened = document_from_project(&saved).unwrap();
+        let opened_id = opened.layer_ids().last().unwrap();
+        assert_eq!(opened.layer_name(opened_id).unwrap(), "red circle");
+        assert_eq!(opened.pixel(opened_id, 0, 0).unwrap(), Some(color));
+
+        app.undo();
+        assert!(app.session.document().layer_ids().all(|id| id != inserted));
+        app.redo();
+        assert_eq!(
+            app.session.document().pixel(inserted, 0, 0).unwrap(),
+            Some(color)
+        );
+        assert_eq!(platform.generation_count(), 0);
+
+        let second = Rgba {
+            r: 1,
+            g: 2,
+            b: 3,
+            a: 255,
+        };
+        let (_request, reply) = begin_generation(&mut app, &platform, "blue square");
+        finish_generation(&mut app, reply, colored_png(1, 1, second));
+        assert_eq!(
+            app.session.document().pixel(inserted, 0, 0).unwrap(),
+            Some(color)
+        );
+        assert_eq!(
+            app.session.document().pixel(app.active, 0, 0).unwrap(),
+            Some(second)
+        );
+        assert_ne!(app.active, inserted);
+    }
+
+    #[test]
+    fn a_returned_image_covers_the_canvas() {
+        let (mut app, platform) = app();
+        let (_request, reply) = begin_generation(&mut app, &platform, "wide");
+        let mut source = Document::new(8, 8).unwrap();
+        let source_id = source.layer_ids().next().unwrap();
+        let near = Rgba {
+            r: 4,
+            g: 5,
+            b: 6,
+            a: 255,
+        };
+        let far = Rgba {
+            r: 7,
+            g: 8,
+            b: 9,
+            a: 255,
+        };
+        source.set_pixel(source_id, 0, 0, near).unwrap();
+        source.set_pixel(source_id, 6, 6, far).unwrap();
+        finish_generation(&mut app, reply, png_bytes(&source).unwrap());
+        let inserted = app.active;
+        assert_eq!(app.session.document().width(), 4);
+        assert_eq!(app.session.document().height(), 4);
+        assert_eq!(
+            app.session.document().pixel(inserted, 0, 0).unwrap(),
+            Some(near)
+        );
+        assert_eq!(
+            app.session.document().pixel(inserted, 3, 3).unwrap(),
+            Some(far)
+        );
+    }
+
+    #[test]
+    fn a_result_during_a_stroke_waits_and_both_steps_undo() {
+        let (mut app, platform) = placed_app();
+        press(&mut app, egui::Key::B, egui::Modifiers::NONE);
+        let from = placement(&app).1.rect.center();
+        let to = from + egui::vec2(40.0, 12.0);
+        send(&mut app, vec![egui::Event::PointerMoved(from)]);
+        send(&mut app, vec![button(from, true)]);
+        send(&mut app, vec![egui::Event::PointerMoved(to)]);
+        assert!(app.painting.is_drawing());
+        let snapshot = app.session.document().composite_rgba8();
+        let (_request, reply) = begin_generation(&mut app, &platform, "during the stroke");
+        finish_generation(
+            &mut app,
+            reply,
+            colored_png(
+                1,
+                1,
+                Rgba {
+                    r: 9,
+                    g: 1,
+                    b: 1,
+                    a: 255,
+                },
+            ),
+        );
+        assert!(app.painting.is_drawing());
+        assert_eq!(app.session.document().layer_ids().count(), 1);
+        assert_eq!(app.session.document().composite_rgba8(), snapshot);
+        assert_eq!(
+            app.generate.note,
+            "The image will be inserted when the current edit finishes."
+        );
+        send(&mut app, vec![button(to, false)]);
+        assert!(!app.painting.is_drawing());
+        assert_eq!(app.session.document().layer_ids().count(), 2);
+        assert_eq!(app.generate.note, "Inserted a layer.");
+        app.undo();
+        assert_eq!(app.session.document().layer_ids().count(), 1);
+        assert_ne!(app.session.document().composite_rgba8(), snapshot);
+        app.undo();
+        assert_eq!(app.session.document().composite_rgba8(), snapshot);
+    }
+
+    #[test]
+    fn a_result_during_a_marquee_waits_until_the_selection_ends() {
+        let (mut app, platform) = placed_app();
+        press(&mut app, egui::Key::M, egui::Modifiers::NONE);
+        let from = placement(&app).1.rect.center();
+        let to = from + egui::vec2(30.0, 20.0);
+        send(&mut app, vec![egui::Event::PointerMoved(from)]);
+        send(&mut app, vec![button(from, true)]);
+        send(&mut app, vec![egui::Event::PointerMoved(to)]);
+        assert!(app.selecting.is_gesturing());
+        let (_request, reply) = begin_generation(&mut app, &platform, "during the marquee");
+        finish_generation(
+            &mut app,
+            reply,
+            colored_png(
+                1,
+                1,
+                Rgba {
+                    r: 4,
+                    g: 0,
+                    b: 0,
+                    a: 255,
+                },
+            ),
+        );
+        assert!(app.selecting.is_gesturing());
+        assert_eq!(app.session.document().layer_ids().count(), 1);
+        send(&mut app, vec![button(to, false)]);
+        assert!(!app.selecting.is_gesturing());
+        assert_eq!(app.session.document().layer_ids().count(), 2);
+        assert!(matches!(app.session.selection(), Selection::Active(_)));
+        app.undo();
+        assert_eq!(app.session.document().layer_ids().count(), 1);
+        assert!(matches!(app.session.selection(), Selection::Active(_)));
+        app.undo();
+        assert!(matches!(app.session.selection(), Selection::Inactive));
+    }
+
+    #[test]
+    fn a_result_during_a_dialog_waits_until_the_dialog_closes() {
+        let (mut app, platform) = app();
+        let (_request, reply) = begin_generation(&mut app, &platform, "during the dialog");
+        app.open_resize();
+        let revision = app.session.revision();
+        finish_generation(
+            &mut app,
+            reply,
+            colored_png(
+                1,
+                1,
+                Rgba {
+                    r: 3,
+                    g: 2,
+                    b: 1,
+                    a: 255,
+                },
+            ),
+        );
+        assert_eq!(app.session.revision(), revision);
+        assert_eq!(app.session.document().layer_ids().count(), 1);
+        app.cancel_resize_or_blur();
+        frame_uploads(&mut app);
+        assert_eq!(app.session.document().layer_ids().count(), 2);
+        assert_eq!(app.generate.note, "Inserted a layer.");
+    }
+
+    #[test]
+    fn edits_during_generation_stay_and_a_stale_result_does_not() {
+        let (mut app, platform) = app();
+        let target = app.active;
+        let (_request, reply) = begin_generation(&mut app, &platform, "keep edits");
+        app.add_layer();
+        let added = app.active;
+        app.execute(Command::Resize {
+            width: 6,
+            height: 5,
+        });
+        let color = Rgba {
+            r: 12,
+            g: 0,
+            b: 0,
+            a: 255,
+        };
+        finish_generation(&mut app, reply, colored_png(1, 1, color));
+        assert_eq!(app.session.document().width(), 6);
+        assert!(app.session.document().layer_ids().any(|id| id == added));
+        let inserted = app.active;
+        let ids: Vec<_> = app.session.document().layer_ids().collect();
+        assert_eq!(ids.iter().position(|id| *id == inserted), Some(1));
+        assert_eq!(ids[0], target);
+        assert_eq!(
+            app.session.document().pixel(inserted, 0, 0).unwrap(),
+            Some(color)
+        );
+    }
+
+    #[test]
+    fn a_result_for_a_replaced_document_is_discarded() {
+        let (mut app, platform) = app();
+        let (_request, reply) = begin_generation(&mut app, &platform, "stale");
+        app.install(Document::new(2, 2).unwrap(), "other.png".to_string(), false);
+        let revision = app.session.revision();
+        let color = Rgba {
+            r: 12,
+            g: 0,
+            b: 0,
+            a: 255,
+        };
+        finish_generation(&mut app, reply, colored_png(1, 1, color));
+        assert_eq!(app.session.revision(), revision);
+        assert_eq!(app.session.document().layer_ids().count(), 1);
+        assert!(app.status.contains("no longer open"));
+    }
+
+    #[test]
+    fn deleting_the_target_layer_discards_the_image() {
+        let (mut app, platform) = app();
+        app.add_layer();
+        let top = app.active;
+        let bottom = app.session.document().layer_ids().next().unwrap();
+        app.select_layer(bottom);
+        let (_request, reply) = begin_generation(&mut app, &platform, "gone");
+        app.delete_layer();
+        let revision = app.session.revision();
+        finish_generation(
+            &mut app,
+            reply,
+            colored_png(
+                1,
+                1,
+                Rgba {
+                    r: 1,
+                    g: 1,
+                    b: 1,
+                    a: 255,
+                },
+            ),
+        );
+        assert_eq!(app.session.revision(), revision);
+        assert_eq!(
+            app.session.document().layer_ids().collect::<Vec<_>>(),
+            vec![top]
+        );
+        assert!(app.status.contains("target layer"));
+    }
+
+    #[test]
+    fn cancel_failure_and_a_bad_image_leave_history_alone() {
+        let (mut app, platform) = app();
+        app.add_layer();
+        let revision = app.session.revision();
+        let layers = app.session.document().layer_ids().count();
+        let (_request, reply) = begin_generation(&mut app, &platform, "cancel me");
+        app.cancel_generation();
+        assert_eq!(
+            app.generate.note,
+            "Generation cancelled. The image service may still finish this request and charge for it."
+        );
+        reply.succeed(colored_png(
+            1,
+            1,
+            Rgba {
+                r: 9,
+                g: 9,
+                b: 9,
+                a: 255,
+            },
+        ));
+        app.receive_generation();
+        assert_eq!(app.session.revision(), revision);
+        assert_eq!(app.session.document().layer_ids().count(), layers);
+
+        let (_request, reply) = begin_generation(&mut app, &platform, "bad service");
+        reply.fail("the image service rejected the request");
+        app.receive_generation();
+        assert_eq!(app.session.revision(), revision);
+        assert_eq!(app.status, "the image service rejected the request");
+
+        let (_request, reply) = begin_generation(&mut app, &platform, "bad bytes");
+        reply.succeed(b"not a png".to_vec());
+        app.receive_generation();
+        assert_eq!(app.session.revision(), revision);
+        assert_eq!(app.session.document().layer_ids().count(), layers);
+        app.undo();
+        assert_eq!(app.session.document().layer_ids().count(), 1);
+    }
+
+    #[test]
+    fn a_cancelled_request_blocks_another_until_the_worker_returns() {
+        let (mut app, platform) = app();
+        let revision = app.session.revision();
+        let layers = app.session.document().layer_ids().count();
+        let (_request, reply) = begin_generation(&mut app, &platform, "first");
+        app.cancel_generation();
+        app.cancel_generation();
+        app.generate.prompt = "second".to_string();
+        app.submit_generation();
+        assert_eq!(platform.generation_count(), 0);
+        app.submit_generation();
+        assert_eq!(platform.generation_count(), 0);
+        assert_eq!(app.session.revision(), revision);
+        reply.fail("generation was cancelled");
+        app.receive_generation();
+        assert_eq!(app.session.revision(), revision);
+        assert_eq!(app.session.document().layer_ids().count(), layers);
+        assert_eq!(app.status, "");
+        assert!(app.generate.note.contains("charge"));
+
+        let (_request, reply) = begin_generation(&mut app, &platform, "second");
+        app.cancel_generation();
+        app.generate.prompt = "third".to_string();
+        app.submit_generation();
+        assert_eq!(platform.generation_count(), 0);
+        reply.succeed(colored_png(
+            1,
+            1,
+            Rgba {
+                r: 9,
+                g: 9,
+                b: 9,
+                a: 255,
+            },
+        ));
+        app.receive_generation();
+        assert_eq!(app.session.revision(), revision);
+        assert_eq!(app.session.document().layer_ids().count(), layers);
+
+        let (_request, reply) = begin_generation(&mut app, &platform, "third");
+        finish_generation(
+            &mut app,
+            reply,
+            colored_png(
+                1,
+                1,
+                Rgba {
+                    r: 1,
+                    g: 2,
+                    b: 3,
+                    a: 255,
+                },
+            ),
+        );
+        assert_eq!(app.session.document().layer_ids().count(), layers + 1);
+        assert_eq!(
+            app.session.document().layer_name(app.active).unwrap(),
+            "third"
+        );
+        app.undo();
+        assert_eq!(app.session.revision(), revision);
+        assert_eq!(app.session.document().layer_ids().count(), layers);
+    }
+
+    #[test]
+    fn a_held_image_can_be_cancelled_before_another_request_starts() {
+        let (mut app, platform) = placed_app();
+        press(&mut app, egui::Key::B, egui::Modifiers::NONE);
+        let from = placement(&app).1.rect.center();
+        let to = from + egui::vec2(24.0, 8.0);
+        send(&mut app, vec![egui::Event::PointerMoved(from)]);
+        send(&mut app, vec![button(from, true)]);
+        send(&mut app, vec![egui::Event::PointerMoved(to)]);
+        assert!(app.painting.is_drawing());
+        let revision = app.session.revision();
+        let (_request, reply) = begin_generation(&mut app, &platform, "held");
+        finish_generation(
+            &mut app,
+            reply,
+            colored_png(
+                1,
+                1,
+                Rgba {
+                    r: 8,
+                    g: 0,
+                    b: 0,
+                    a: 255,
+                },
+            ),
+        );
+        assert!(app.painting.is_drawing());
+        assert_eq!(app.session.revision(), revision);
+        app.cancel_generation();
+        assert_eq!(
+            app.generate.note,
+            "Generation cancelled. The image will not be inserted."
+        );
+        app.generate.prompt = "after held".to_string();
+        app.submit_generation();
+        assert_eq!(platform.generation_count(), 1);
+        let (_request, reply) = platform.take_generation();
+        send(&mut app, vec![button(to, false)]);
+        assert!(!app.painting.is_drawing());
+        assert_eq!(app.session.document().layer_ids().count(), 1);
+        reply.succeed(colored_png(
+            1,
+            1,
+            Rgba {
+                r: 0,
+                g: 8,
+                b: 0,
+                a: 255,
+            },
+        ));
+        app.receive_generation();
+        assert_eq!(
+            app.session.document().layer_name(app.active).unwrap(),
+            "after held"
+        );
+        assert_eq!(app.session.document().layer_ids().count(), 2);
+    }
+
+    #[test]
+    fn the_reference_is_the_canvas_from_when_generation_started() {
+        let (mut app, platform) = app();
+        let original = png_bytes(app.session.document()).unwrap();
+        app.open_generate();
+        app.generate.prompt = "from the canvas".to_string();
+        app.generate.reference = true;
+        app.submit_generation();
+        let (request, reply) = platform.take_generation();
+        assert_eq!(request.reference_png.as_deref(), Some(original.as_slice()));
+        let id = app.active;
+        app.execute(Command::SetLayerOpacity { id, opacity: 0.5 });
+        let changed = png_bytes(app.session.document()).unwrap();
+        assert_ne!(changed, original);
+        finish_generation(
+            &mut app,
+            reply,
+            colored_png(
+                1,
+                1,
+                Rgba {
+                    r: 4,
+                    g: 0,
+                    b: 0,
+                    a: 255,
+                },
+            ),
+        );
+        assert_eq!(platform.generation_count(), 0);
+        assert!(app.session.document().layer_ids().count() > 1);
+    }
+
+    #[test]
+    fn an_unavailable_shell_and_an_empty_prompt_do_not_start() {
+        let (mut app, platform) = app();
+        platform.generation_blocked.set(true);
+        app.open_generate();
+        app.generate.prompt = "a circle".to_string();
+        frame_uploads(&mut app);
+        app.submit_generation();
+        assert_eq!(platform.generation_count(), 0);
+        assert!(app.status.contains("not available"));
+
+        platform.generation_blocked.set(false);
+        app.generate.prompt.clear();
+        app.submit_generation();
+        assert_eq!(platform.generation_count(), 0);
+        assert_eq!(app.status, "Enter a prompt.");
     }
 }

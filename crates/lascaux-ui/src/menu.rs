@@ -53,6 +53,9 @@ pub(crate) fn show(app: &mut LascauxApp, ui: &mut egui::Ui) {
             if plain(ui, true, "Blur…") {
                 app.open_blur();
             }
+            if plain(ui, true, "Generate…") {
+                app.open_generate();
+            }
         });
         ui.menu_button("View", |ui| {
             if item(ui, true, "Fit on Screen", Action::FitOnScreen) {

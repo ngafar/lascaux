@@ -2,11 +2,16 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use clap::{Parser, Subcommand, ValueEnum};
 use lascaux_engine::{
     Command, Document, EngineError, LayerId, PngError, ProjectError, Session, command_from_json,
     document_from_png, document_from_project, png_bytes, project_bytes, raster_from_png,
+};
+use lascaux_generate::{
+    GenerationRequest, ImageProvider, OpenAiProvider, ProviderError, layer_name_from_prompt,
+    output_size, plan_raster,
 };
 use serde_json::{Map, Value, json};
 use thiserror::Error;
@@ -35,6 +40,8 @@ enum CliError {
     Workflow(String),
     #[error("{0}")]
     Format(String),
+    #[error("{0}")]
+    Generate(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -113,6 +120,19 @@ enum CliCommand {
         #[arg(short, long)]
         output: PathBuf,
     },
+    /// Generates an image and inserts it as one layer above the top layer.
+    Generate {
+        input: PathBuf,
+        #[arg(long)]
+        prompt: String,
+        /// Sends the flattened input image with the prompt.
+        #[arg(long)]
+        reference: bool,
+        #[arg(long, value_enum)]
+        format: Option<ImageFormat>,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
 }
 
 struct Workflow {
@@ -182,6 +202,25 @@ fn run() -> Result<(), CliError> {
             format,
             output,
         } => import_layer(&input, &image, x, y, above, &output, format),
+        CliCommand::Generate {
+            input,
+            prompt,
+            reference,
+            format,
+            output,
+        } => {
+            let provider = OpenAiProvider::from_env()
+                .map_err(|error| CliError::Generate(error.to_string()))?;
+            generate_file(
+                &input,
+                &prompt,
+                reference,
+                &output,
+                format,
+                &provider,
+                &AtomicBool::new(false),
+            )
+        }
     }
 }
 
@@ -221,6 +260,65 @@ fn import_layer(
         name,
     })?;
     write_document(output, format, session.document())
+}
+
+fn generate_file(
+    input: &Path,
+    prompt: &str,
+    reference: bool,
+    output: &Path,
+    format: Option<ImageFormat>,
+    provider: &dyn ImageProvider,
+    cancel: &AtomicBool,
+) -> Result<(), CliError> {
+    let format = output_format(output, format)?;
+    let document = open_document(input)?;
+    let document = generate_into(document, prompt, reference, provider, cancel)?;
+    write_document(output, format, &document)
+}
+
+fn generate_into(
+    document: Document,
+    prompt: &str,
+    reference: bool,
+    provider: &dyn ImageProvider,
+    cancel: &AtomicBool,
+) -> Result<Document, CliError> {
+    layer_name_from_prompt(prompt).map_err(|error| CliError::Generate(error.to_string()))?;
+    let above = document.layer_ids().last().expect("a document has a layer");
+    let (width, height) = output_size(document.width(), document.height());
+    let reference_png = if reference {
+        Some(png_bytes(&document)?)
+    } else {
+        None
+    };
+    let png = provider
+        .generate(
+            &GenerationRequest {
+                prompt: prompt.to_string(),
+                reference_png,
+                width,
+                height,
+            },
+            cancel,
+        )
+        .map_err(|error| CliError::Generate(error.to_string()))?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(CliError::Generate(ProviderError::Cancelled.to_string()));
+    }
+    let planned = plan_raster(prompt, &png, document.width(), document.height())
+        .map_err(|error| CliError::Generate(error.to_string()))?;
+    let mut session = Session::new(document);
+    session.execute(Command::InsertRasterLayer {
+        above,
+        x: planned.x,
+        y: planned.y,
+        width: planned.width,
+        height: planned.height,
+        pixels: planned.pixels,
+        name: planned.name,
+    })?;
+    Ok(session.document().clone())
 }
 
 fn layer_name_from_image(path: &Path) -> Result<String, CliError> {
@@ -384,4 +482,161 @@ fn write_document(path: &Path, format: ImageFormat, document: &Document) -> Resu
         path: path.to_path_buf(),
         source,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicBool;
+
+    use lascaux_engine::{Document, Rgba, document_from_project, png_bytes, project_bytes};
+    use lascaux_generate::{ProviderError, ScriptedProvider};
+
+    use super::*;
+
+    fn canvas() -> Document {
+        let mut document = Document::new(4, 2).unwrap();
+        let id = document.layer_ids().next().unwrap();
+        document
+            .set_pixel(
+                id,
+                0,
+                0,
+                Rgba {
+                    r: 10,
+                    g: 20,
+                    b: 30,
+                    a: 255,
+                },
+            )
+            .unwrap();
+        document
+    }
+
+    fn dot(pixel: Rgba) -> Vec<u8> {
+        let mut document = Document::new(1, 1).unwrap();
+        let id = document.layer_ids().next().unwrap();
+        document.set_pixel(id, 0, 0, pixel).unwrap();
+        png_bytes(&document).unwrap()
+    }
+
+    #[test]
+    fn generate_inserts_a_layer_and_keeps_it_in_the_project() {
+        let color = Rgba {
+            r: 9,
+            g: 8,
+            b: 7,
+            a: 255,
+        };
+        let provider = ScriptedProvider::new(Ok(dot(color)));
+        let source = canvas();
+        let before = source.layer_ids().count();
+        let document = generate_into(
+            source,
+            "  red   circle ",
+            false,
+            &provider,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(document.layer_ids().count(), before + 1);
+        let id = document.layer_ids().last().unwrap();
+        assert_eq!(document.layer_name(id).unwrap(), "red circle");
+        assert_eq!(document.pixel(id, 0, 0).unwrap(), Some(color));
+        assert_eq!(document.pixel(id, 1, 0).unwrap(), Some(color));
+        assert_eq!(
+            (provider.calls()[0].width, provider.calls()[0].height),
+            lascaux_generate::output_size(4, 2)
+        );
+        assert!(provider.calls()[0].reference_png.is_none());
+        let opened = document_from_project(&project_bytes(&document).unwrap()).unwrap();
+        let opened_id = opened.layer_ids().last().unwrap();
+        assert_eq!(opened.pixel(opened_id, 0, 0).unwrap(), Some(color));
+
+        let again = ScriptedProvider::new(Ok(dot(Rgba {
+            r: 1,
+            g: 2,
+            b: 3,
+            a: 255,
+        })));
+        let twice =
+            generate_into(document, "second", false, &again, &AtomicBool::new(false)).unwrap();
+        assert_eq!(twice.layer_ids().count(), before + 2);
+        assert_eq!(twice.pixel(id, 0, 0).unwrap(), Some(color));
+    }
+
+    #[test]
+    fn generate_sends_the_flattened_input_when_asked() {
+        let source = canvas();
+        let flat = png_bytes(&source).unwrap();
+        let provider = ScriptedProvider::new(Ok(dot(Rgba {
+            r: 1,
+            g: 0,
+            b: 0,
+            a: 255,
+        })));
+        generate_into(
+            source,
+            "from this",
+            true,
+            &provider,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(
+            provider.calls()[0].reference_png.as_deref(),
+            Some(flat.as_slice())
+        );
+    }
+
+    #[test]
+    fn a_failed_generation_does_not_write_a_file() {
+        let dir = std::env::temp_dir().join(format!("lascaux-generate-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("in.png");
+        fs::write(&input, png_bytes(&canvas()).unwrap()).unwrap();
+        let output = dir.join("out.lascaux");
+        let provider = ScriptedProvider::new(Err(ProviderError::Failed(
+            "the image service rejected the request".to_string(),
+        )));
+        let error = generate_file(
+            &input,
+            "a circle",
+            false,
+            &output,
+            None,
+            &provider,
+            &AtomicBool::new(false),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("rejected"));
+        assert!(!output.exists());
+
+        let cancelled = ScriptedProvider::new(Ok(dot(Rgba::TRANSPARENT)));
+        let error =
+            generate_into(canvas(), "   ", false, &cancelled, &AtomicBool::new(false)).unwrap_err();
+        assert!(error.to_string().contains("prompt"));
+        assert!(cancelled.calls().is_empty());
+
+        let malformed = ScriptedProvider::new(Ok(b"not a png".to_vec()));
+        assert!(
+            generate_into(
+                canvas(),
+                "a circle",
+                false,
+                &malformed,
+                &AtomicBool::new(false),
+            )
+            .is_err()
+        );
+        let cancel = AtomicBool::new(true);
+        let skipped = ScriptedProvider::new(Ok(dot(Rgba {
+            r: 1,
+            g: 1,
+            b: 1,
+            a: 255,
+        })));
+        assert!(generate_into(canvas(), "a circle", false, &skipped, &cancel).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

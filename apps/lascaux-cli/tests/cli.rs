@@ -1174,3 +1174,27 @@ fn import_layer_failures_leave_the_output_absent() {
     );
     assert!(!scratch.path().join("bad-out.lascaux").exists());
 }
+
+#[test]
+fn generate_without_a_key_writes_nothing() {
+    let scratch = Scratch::new("generate-no-key");
+    write_sample(scratch.path());
+    let output = Command::new(env!("CARGO_BIN_EXE_lascaux-cli"))
+        .current_dir(scratch.path())
+        .args([
+            "generate",
+            "in.png",
+            "--prompt",
+            "a red circle",
+            "-o",
+            "out.lascaux",
+        ])
+        .env_remove("OPENAI_API_KEY")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("OPENAI_API_KEY is not set"), "{stderr}");
+    assert!(!stderr.contains("sk-"), "{stderr}");
+    assert!(!scratch.path().join("out.lascaux").exists());
+}

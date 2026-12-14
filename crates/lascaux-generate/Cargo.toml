@@ -1,0 +1,18 @@
+[package]
+name = "lascaux-generate"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+base64 = "0.22"
+lascaux-core = { path = "../lascaux-core" }
+serde_json = "1"
+thiserror = "2"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+
+[lints]
+workspace = true

@@ -9,6 +9,7 @@ rust-version.workspace = true
 eframe = "0.38"
 egui = "0.38"
 lascaux-engine = { path = "../lascaux-engine" }
+lascaux-generate = { path = "../lascaux-generate" }
 
 [lints]
 workspace = true

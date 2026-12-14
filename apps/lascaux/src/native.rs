@@ -2,10 +2,15 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use lascaux_ui::{FileEvent, Platform, ProjectSave, Reply};
+use lascaux_generate::{ImageProvider, OpenAiProvider};
+use lascaux_ui::{
+    FileEvent, GenerationAvailability, GenerationReply, GenerationRequest, Platform, ProjectSave,
+    Reply,
+};
 use rfd::{AsyncFileDialog, FileHandle};
 
 struct ProjectPaths {
@@ -93,6 +98,44 @@ impl Platform for NativePlatform {
                 }
             };
             reply.send(event);
+        });
+    }
+
+    fn generation_availability(&self) -> GenerationAvailability {
+        if OpenAiProvider::credentials_available() {
+            GenerationAvailability::Available
+        } else {
+            GenerationAvailability::Unavailable(
+                "Set OPENAI_API_KEY to generate images in this window.",
+            )
+        }
+    }
+
+    fn start_generation(
+        &self,
+        request: GenerationRequest,
+        cancel: Arc<AtomicBool>,
+        reply: GenerationReply,
+    ) {
+        thread::spawn(move || {
+            if cancel.load(Ordering::Relaxed) {
+                reply.fail("generation was cancelled");
+                return;
+            }
+            let result = match OpenAiProvider::from_env() {
+                Ok(provider) => provider
+                    .generate(&request, &cancel)
+                    .map_err(|error| error.to_string()),
+                Err(error) => Err(error.to_string()),
+            };
+            if cancel.load(Ordering::Relaxed) {
+                reply.fail("generation was cancelled");
+                return;
+            }
+            match result {
+                Ok(png) => reply.succeed(png),
+                Err(message) => reply.fail(message),
+            }
         });
     }
 
