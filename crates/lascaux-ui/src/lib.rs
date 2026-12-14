@@ -220,6 +220,20 @@ impl LascauxApp {
         self.tool
     }
 
+    fn set_focused_status(&mut self, status: String) {
+        if let Some(id) = self.document_id
+            && let Some(context) = self.contexts.get_mut(&id)
+        {
+            context.status = status;
+        } else {
+            self.window_status = status;
+        }
+    }
+
+    fn clear_focused_status(&mut self) {
+        self.set_focused_status(String::new());
+    }
+
     fn set_context_status(&mut self, id: DocumentId, status: String) {
         if let Some(context) = self.contexts.get_mut(&id) {
             context.status = status;
@@ -484,7 +498,7 @@ impl LascauxApp {
             width_text: width.to_string(),
             height_text: height.to_string(),
         };
-        self.context_mut().status.clear();
+        self.clear_focused_status();
     }
 
     fn create_document(&mut self) {
@@ -498,13 +512,13 @@ impl LascauxApp {
         let (width, height) = match parse_size(width_text, height_text) {
             Ok(size) => size,
             Err(message) => {
-                self.context_mut().status = message.to_string();
+                self.set_focused_status(message.to_string());
                 return;
             }
         };
         match Document::new(width, height) {
             Ok(document) => self.install(document, UNTITLED.to_string(), false),
-            Err(error) => self.context_mut().status = error.to_string(),
+            Err(error) => self.set_focused_status(error.to_string()),
         }
     }
 
@@ -517,14 +531,17 @@ impl LascauxApp {
             width_text: document.width().to_string(),
             height_text: document.height().to_string(),
         };
-        self.context_mut().status.clear();
+        self.clear_focused_status();
     }
 
     fn open_blur(&mut self) {
+        if self.document_id.is_none() {
+            return;
+        }
         self.modal = Modal::Blur {
             radius_text: "1".to_string(),
         };
-        self.context_mut().status.clear();
+        self.clear_focused_status();
     }
 
     fn confirm_resize(&mut self) {
@@ -537,7 +554,7 @@ impl LascauxApp {
         };
         match parsed {
             Ok((width, height)) => self.finish_edit(Command::Resize { width, height }),
-            Err(message) => self.context_mut().status = message.to_string(),
+            Err(message) => self.set_focused_status(message.to_string()),
         }
     }
 
@@ -548,11 +565,15 @@ impl LascauxApp {
         };
         match parsed {
             Ok(radius) => self.finish_edit(Command::GaussianBlur { radius }),
-            Err(_) => self.context_mut().status = "blur radius must be a number".to_string(),
+            Err(_) => self.set_focused_status("blur radius must be a number".to_string()),
         }
     }
 
     fn finish_edit(&mut self, command: Command) {
+        if self.document_id.is_none() {
+            self.modal = Modal::None;
+            return;
+        }
         self.execute(command);
         if self.context().status.is_empty() {
             self.modal = Modal::None;
@@ -561,7 +582,7 @@ impl LascauxApp {
 
     fn cancel_resize_or_blur(&mut self) {
         self.modal = Modal::None;
-        self.context_mut().status.clear();
+        self.clear_focused_status();
     }
 
     fn open(&mut self) {
@@ -642,8 +663,8 @@ impl LascauxApp {
             (FileTask::Opening, FileEvent::Opened { file_name, bytes }) => {
                 self.open_bytes(file_name, &bytes);
             }
-            (FileTask::Opening, FileEvent::Cancelled) => self.context_mut().status.clear(),
-            (FileTask::Opening, FileEvent::Failed(message)) => self.context_mut().status = message,
+            (FileTask::Opening, FileEvent::Cancelled) => self.clear_focused_status(),
+            (FileTask::Opening, FileEvent::Failed(message)) => self.set_focused_status(message),
             (FileTask::Importing { document }, FileEvent::Opened { file_name, bytes }) => {
                 self.import_into(document, &file_name, &bytes);
             }
@@ -783,7 +804,7 @@ impl LascauxApp {
             match document_from_png(bytes) {
                 Ok(document) => self.install(document, file_name, false),
                 Err(error) => {
-                    self.context_mut().status = format!("could not open {file_name}: {error}")
+                    self.set_focused_status(format!("could not open {file_name}: {error}"))
                 }
             }
             return;
@@ -792,16 +813,14 @@ impl LascauxApp {
             match document_from_project(bytes) {
                 Ok(document) => self.install(document, file_name, true),
                 Err(error) => {
-                    self.context_mut().status = format!("could not open {file_name}: {error}")
+                    self.set_focused_status(format!("could not open {file_name}: {error}"))
                 }
             }
             return;
         }
         match document_from_png(bytes) {
             Ok(document) => self.install(document, file_name, false),
-            Err(error) => {
-                self.context_mut().status = format!("could not open {file_name}: {error}")
-            }
+            Err(error) => self.set_focused_status(format!("could not open {file_name}: {error}")),
         }
     }
 
@@ -1004,7 +1023,8 @@ impl LascauxApp {
             | shortcuts::Action::SaveAs => {}
             shortcuts::Action::Undo => self.undo(),
             shortcuts::Action::Redo => self.redo(),
-            shortcuts::Action::FitOnScreen => self.view_mut().fit(),
+            shortcuts::Action::FitOnScreen if self.document_id.is_some() => self.view_mut().fit(),
+            shortcuts::Action::FitOnScreen => {}
             shortcuts::Action::ActualSize => self.show_actual_size(),
             shortcuts::Action::SelectTool(tool) => self.select_tool(tool),
             shortcuts::Action::SelectAll => self.select_all(),
@@ -2065,6 +2085,59 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_studio_can_create_and_open_another_document() {
+        let (mut app, platform) = app();
+        app.close_document();
+        assert!(app.document_id.is_none());
+        assert_eq!(app.studio.documents().count(), 0);
+
+        app.new_document();
+        assert!(matches!(
+            &app.modal,
+            Modal::NewDocument { width_text, height_text }
+                if width_text == "256" && height_text == "256"
+        ));
+        set_new_size(&mut app, "0", "1");
+        app.create_document();
+        assert!(app.document_id.is_none());
+        assert!(!app.status().is_empty());
+        assert!(matches!(app.modal, Modal::NewDocument { .. }));
+        set_new_size(&mut app, "4", "3");
+        app.create_document();
+        assert_eq!(app.session().document().width(), 4);
+        assert_eq!(app.session().document().height(), 3);
+        assert!(app.status().is_empty());
+
+        app.close_document();
+        app.open_blur();
+        assert!(matches!(app.modal, Modal::None));
+        app.open();
+        platform.take_open().send(FileEvent::Cancelled);
+        app.receive_file_events();
+        assert!(app.document_id.is_none());
+        assert!(app.status().is_empty());
+
+        let message = "could not read painting.png: permission denied";
+        open_with(&mut app, &platform, FileEvent::Failed(message.to_string()));
+        assert!(app.document_id.is_none());
+        assert_eq!(app.status(), message);
+
+        open_with(
+            &mut app,
+            &platform,
+            opened("broken.png", b"not a png".to_vec()),
+        );
+        assert!(app.document_id.is_none());
+        assert!(app.status().contains("could not open broken.png"));
+
+        open_with(&mut app, &platform, opened("painting.png", photo_png()));
+        assert!(app.document_id.is_some());
+        assert_eq!(app.file_name(), "painting.png");
+        assert!(app.status().is_empty());
+        assert_eq!(app.studio.documents().count(), 1);
+    }
+
+    #[test]
     fn a_project_destination_belongs_to_one_document() {
         let mut studio = super::Studio::new();
         let first = studio.open(Document::new(1, 1).unwrap());
@@ -2090,6 +2163,13 @@ mod tests {
         );
         destinations.release(second);
         assert!(destinations.destination(second).is_none());
+        destinations.remember(second, "painting-b-again.lascaux".to_string());
+        assert!(destinations.destination(second).is_none());
+        destinations.remember(first, "painting-a-again.lascaux".to_string());
+        assert_eq!(
+            destinations.destination(first).map(String::as_str),
+            Some("painting-a-again.lascaux")
+        );
     }
 
     fn layered_document() -> Document {

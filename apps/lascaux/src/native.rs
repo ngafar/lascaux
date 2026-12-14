@@ -71,20 +71,22 @@ impl Platform for NativePlatform {
 
     fn save_project(&self, save: ProjectSave, bytes: Vec<u8>, reply: Reply) {
         let paths = Arc::clone(&self.paths);
+        let document = save.document();
+        let suggested = match &save {
+            ProjectSave::Save { suggested_name, .. }
+            | ProjectSave::SaveAs { suggested_name, .. } => suggested_name.clone(),
+        };
+        // The path belongs to the request. Closing the document later must not
+        // send this write somewhere else, and must not look the path up again.
+        let current = match &save {
+            ProjectSave::Save { .. } => paths
+                .lock()
+                .expect("project path lock")
+                .destination(document)
+                .cloned(),
+            ProjectSave::SaveAs { .. } => None,
+        };
         thread::spawn(move || {
-            let document = save.document();
-            let suggested = match &save {
-                ProjectSave::Save { suggested_name, .. }
-                | ProjectSave::SaveAs { suggested_name, .. } => suggested_name.clone(),
-            };
-            let current = match &save {
-                ProjectSave::Save { .. } => paths
-                    .lock()
-                    .expect("project path lock")
-                    .destination(document)
-                    .cloned(),
-                ProjectSave::SaveAs { .. } => None,
-            };
             let event = if let Some(path) = current {
                 store_project(&paths, document, &path, &bytes)
             } else {
@@ -378,6 +380,17 @@ mod tests {
         ));
         assert_eq!(fs::read(&path_a).unwrap(), b"a-newer");
         assert_eq!(fs::read(&path_b).unwrap(), b"b-new");
+        paths.lock().unwrap().release(painting_a);
+        assert!(matches!(
+            store_project(&paths, painting_a, &path_a, b"a-after-close"),
+            FileEvent::ProjectSaved { .. }
+        ));
+        assert_eq!(fs::read(&path_a).unwrap(), b"a-after-close");
+        assert!(paths.lock().unwrap().destination(painting_a).is_none());
+        assert_eq!(
+            paths.lock().unwrap().destination(painting_b).unwrap(),
+            &path_b
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

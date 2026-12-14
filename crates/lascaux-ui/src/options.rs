@@ -44,7 +44,7 @@ pub(crate) fn show(app: &mut LascauxApp, ui: &mut egui::Ui) {
             );
         }
     });
-    if fit {
+    if fit && app.document_id.is_some() {
         app.view_mut().fit();
     }
     if actual {

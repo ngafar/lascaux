@@ -76,6 +76,9 @@ impl GenerateUi {
 
 impl LascauxApp {
     pub(crate) fn open_generate(&mut self) {
+        if self.document_id.is_none() {
+            return;
+        }
         self.generate.open = true;
     }
 

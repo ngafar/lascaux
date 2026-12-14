@@ -10,7 +10,11 @@ The native path and the browser writable handle are stored per document. Save wr
 
 Every open document has the same context: file name, saved revision, status, active layer, and the drafts for that layer. The window keeps one view per document and remembers which view is focused. A view that is not focused drops its texture, checkerboard, and selection outline. Zoom and pan stay. The tool, the brush, and the selection mode belong to the window. Opening or switching a document does not change them.
 
-The open sessions share one history budget, the same 512 MiB a single session uses on its own. Each document's limit is that budget divided by the number of open documents. Opening another document shrinks the sessions already open, and history that no longer fits is dropped. Closing a document gives the remaining sessions a larger share. The CLI still uses one session and the full budget.
+The open sessions share one history budget, the same 512 MiB a single session uses on its own. Each document's limit is that budget divided by the number of open documents. Opening another document shrinks the sessions already open, and history that no longer fits is dropped. Closing a document gives the remaining sessions a larger share. A new edit trims the same way. Undo and redo do not. Restoring a smaller document can leave a larger redo above that share until the next edit or the next time the share changes. The CLI still uses one session and the full budget.
+
+Closing the last document leaves the window empty. New and Open still work. A message that does not belong to a document, such as a failed open, is kept on the window. Resize, blur, save, and the other document commands do nothing until a document is open.
+
+A save copies its destination when the request starts. Closing that document does not retarget the write. A save that finishes after the document has closed does not put the path or handle back.
 
 ## What owns which state
 

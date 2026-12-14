@@ -22,6 +22,9 @@ pub(crate) fn properties(ui: &mut egui::Ui, app: &mut LascauxApp) {
 pub(crate) fn center(ui: &mut egui::Ui, app: &mut LascauxApp) {
     if app.document_id.is_none() {
         ui.label("No open document");
+        if !app.status().is_empty() {
+            ui.label(app.status());
+        }
         return;
     }
     let available = ui.available_rect_before_wrap();

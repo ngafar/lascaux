@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, mpsc};
 
@@ -45,8 +45,10 @@ impl ProjectSave {
 ///
 /// `pending` is the path or handle from an open that has not been bound yet.
 /// Binding one document does not change another document's destination.
+/// A finished save records a destination only while that document is still open.
 pub struct ProjectDestinations<T> {
     destinations: BTreeMap<u64, T>,
+    open: BTreeSet<u64>,
     pending: Option<T>,
 }
 
@@ -54,6 +56,7 @@ impl<T> Default for ProjectDestinations<T> {
     fn default() -> Self {
         Self {
             destinations: BTreeMap::new(),
+            open: BTreeSet::new(),
             pending: None,
         }
     }
@@ -72,7 +75,9 @@ impl<T> ProjectDestinations<T> {
 
     /// `bound` stores the pending file on `document`. Otherwise that document
     /// has no project file, and the pending file is dropped.
+    /// Either way, `document` is open and a later save may record its file.
     pub fn bind(&mut self, document: DocumentId, bound: bool) {
+        self.open.insert(document.raw());
         if bound {
             if let Some(value) = self.pending.take() {
                 self.destinations.insert(document.raw(), value);
@@ -89,12 +94,16 @@ impl<T> ProjectDestinations<T> {
     }
 
     /// Records the file a successful save wrote for `document`.
+    /// A document that has already closed does not get the entry back.
     pub fn remember(&mut self, document: DocumentId, value: T) {
-        self.destinations.insert(document.raw(), value);
+        if self.open.contains(&document.raw()) {
+            self.destinations.insert(document.raw(), value);
+        }
     }
 
     /// Forgets `document` after it closes.
     pub fn release(&mut self, document: DocumentId) {
+        self.open.remove(&document.raw());
         self.destinations.remove(&document.raw());
     }
 }

@@ -4,6 +4,8 @@ use super::shortcuts::{self, Action};
 pub(crate) fn show(app: &mut LascauxApp, ui: &mut egui::Ui) {
     egui::MenuBar::new().ui(ui, |ui| {
         let enabled = app.file_menu_enabled();
+        let has_document = app.document_id.is_some();
+        let document_ready = enabled && has_document;
         ui.menu_button("File", |ui| {
             if item(ui, enabled, "New…", Action::NewDocument) {
                 app.new_document();
@@ -11,57 +13,57 @@ pub(crate) fn show(app: &mut LascauxApp, ui: &mut egui::Ui) {
             if item(ui, enabled, "Open…", Action::Open) {
                 app.open();
             }
-            if plain(ui, app.document_id.is_some(), "Close") {
+            if plain(ui, has_document, "Close") {
                 app.close_document();
             }
-            if plain(ui, enabled, "Import as Layer…") {
+            if plain(ui, document_ready, "Import as Layer…") {
                 app.import_layer();
             }
-            if item(ui, enabled, "Save", Action::Save) {
+            if item(ui, document_ready, "Save", Action::Save) {
                 app.save(false);
             }
-            if item(ui, enabled, "Save As…", Action::SaveAs) {
+            if item(ui, document_ready, "Save As…", Action::SaveAs) {
                 app.save(true);
             }
-            if plain(ui, enabled, "Export PNG…") {
+            if plain(ui, document_ready, "Export PNG…") {
                 app.export();
             }
         });
         ui.menu_button("Edit", |ui| {
-            if item(ui, true, "Undo", Action::Undo) {
+            if item(ui, has_document, "Undo", Action::Undo) {
                 app.undo();
             }
-            if item(ui, true, "Redo", Action::Redo) {
+            if item(ui, has_document, "Redo", Action::Redo) {
                 app.redo();
             }
         });
         ui.menu_button("Select", |ui| {
-            if item(ui, true, "All", Action::SelectAll) {
+            if item(ui, has_document, "All", Action::SelectAll) {
                 app.select_all();
             }
-            if item(ui, true, "Deselect", Action::Deselect) {
+            if item(ui, has_document, "Deselect", Action::Deselect) {
                 app.deselect();
             }
-            if item(ui, true, "Inverse", Action::InvertSelection) {
+            if item(ui, has_document, "Inverse", Action::InvertSelection) {
                 app.invert_selection();
             }
         });
         ui.menu_button("Image", |ui| {
-            if plain(ui, true, "Resize…") {
+            if plain(ui, has_document, "Resize…") {
                 app.open_resize();
             }
-            if plain(ui, true, "Rotate 90") {
+            if plain(ui, has_document, "Rotate 90") {
                 app.rotate();
             }
-            if plain(ui, true, "Blur…") {
+            if plain(ui, has_document, "Blur…") {
                 app.open_blur();
             }
-            if plain(ui, true, "Generate…") {
+            if plain(ui, has_document, "Generate…") {
                 app.open_generate();
             }
         });
         ui.menu_button("View", |ui| {
-            if item(ui, true, "Fit on Screen", Action::FitOnScreen) {
+            if item(ui, has_document, "Fit on Screen", Action::FitOnScreen) {
                 app.view_mut().fit();
             }
             let mut button = egui::Button::new("Actual Size");
@@ -69,7 +71,7 @@ pub(crate) fn show(app: &mut LascauxApp, ui: &mut egui::Ui) {
                 button =
                     button.shortcut_text(format!("100%  {}", ui.ctx().format_shortcut(&shortcut)));
             }
-            if clicked(ui, true, button) {
+            if clicked(ui, has_document, button) {
                 app.show_actual_size();
             }
         });
