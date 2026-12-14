@@ -11,6 +11,8 @@
 //! is an egui type or a GPU handle. Step 12 can store this model. This step does
 //! not write it to disk.
 
+use serde::{Deserialize, Serialize};
+
 use crate::DocumentId;
 
 /// Height of the grabbable title strip, in workspace points.
@@ -56,10 +58,15 @@ impl ViewId {
     pub fn raw(self) -> u64 {
         self.0
     }
+
+    pub fn from_raw(raw: u64) -> Self {
+        Self(raw)
+    }
 }
 
 /// What a floating object is for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ObjectRole {
     Toolbar,
     ToolOptions,
@@ -191,7 +198,7 @@ pub struct GestureState {
     pub kind: GestureKind,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Gesture {
     object: ObjectId,
     kind: GestureKind,
@@ -221,7 +228,7 @@ pub enum WorldError {
     NoArtwork,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct SpatialObject {
     id: ObjectId,
     role: ObjectRole,
@@ -241,7 +248,7 @@ struct SpatialObject {
 /// by [`World::bounds`]. Objects may hang past that edge while their title is
 /// still inside. A workspace resize pulls a title back when it would be left
 /// fully outside.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct World {
     bounds: WorldRect,
     next_object: u64,
@@ -253,6 +260,8 @@ pub struct World {
     /// Focusing the toolbar does not change it.
     artwork_focus: Option<ObjectId>,
     gesture: Option<Gesture>,
+    /// A persisted field changed. Gestures themselves are not persisted.
+    changed: bool,
 }
 
 impl World {
@@ -267,6 +276,7 @@ impl World {
             focus: None,
             artwork_focus: None,
             gesture: None,
+            changed: false,
         };
         world.ensure_chrome();
         world.place_chrome();
@@ -285,7 +295,129 @@ impl World {
         self.bounds = bounds;
         if resized {
             self.recover_offscreen();
+            self.changed = true;
         }
+    }
+
+    /// Whether frames, visibility, focus, or stack changed since the last take.
+    pub fn take_changed(&mut self) -> bool {
+        std::mem::take(&mut self.changed)
+    }
+
+    pub(crate) fn record(&self) -> WorldRecord {
+        WorldRecord {
+            bounds: record_rect(self.bounds),
+            next_object: self.next_object,
+            next_view: self.next_view,
+            next_z: self.next_z,
+            focus: self.focus.map(|id| id.raw()),
+            artwork_focus: self.artwork_focus.map(|id| id.raw()),
+            objects: self
+                .objects
+                .iter()
+                .map(|object| ObjectRecord {
+                    id: object.id.raw(),
+                    role: object.role,
+                    document: object.document.map(|id| id.raw()),
+                    view: object.view.map(|id| id.raw()),
+                    frame: record_rect(object.frame),
+                    visible: object.visible,
+                    z: object.z,
+                    focus_eligible: object.focus_eligible,
+                    maximized: object.maximized,
+                    restore: object.restore.map(record_rect),
+                })
+                .collect(),
+        }
+    }
+
+    pub(crate) fn from_record(record: WorldRecord) -> Result<Self, String> {
+        if !finite_rect(record.bounds) {
+            return Err("studio layout has a frame that is not finite".to_string());
+        }
+        let mut seen_objects = std::collections::BTreeSet::new();
+        let mut seen_views = std::collections::BTreeSet::new();
+        let mut toolbar = false;
+        let mut options = false;
+        let mut layers = false;
+        for object in &record.objects {
+            if !seen_objects.insert(object.id) || object.id == 0 || object.id >= record.next_object
+            {
+                return Err("studio layout has an invalid object id".to_string());
+            }
+            if !finite_rect(object.frame) {
+                return Err("studio layout has a frame that is not finite".to_string());
+            }
+            if object.restore.is_some_and(|rect| !finite_rect(rect)) {
+                return Err("studio layout has a frame that is not finite".to_string());
+            }
+            match object.role {
+                ObjectRole::Artwork => {
+                    let Some(view) = object.view else {
+                        return Err("an artwork window is missing its view".to_string());
+                    };
+                    if object.document.is_none()
+                        || view == 0
+                        || view >= record.next_view
+                        || !seen_views.insert(view)
+                    {
+                        return Err("an artwork window has an invalid view".to_string());
+                    }
+                }
+                role => {
+                    if object.document.is_some() || object.view.is_some() {
+                        return Err("a tool window is tied to a painting".to_string());
+                    }
+                    let slot = match role {
+                        ObjectRole::Toolbar => &mut toolbar,
+                        ObjectRole::ToolOptions => &mut options,
+                        ObjectRole::Layers => &mut layers,
+                        ObjectRole::Artwork => unreachable!(),
+                    };
+                    if *slot {
+                        return Err("studio layout has a duplicate tool window".to_string());
+                    }
+                    *slot = true;
+                }
+            }
+        }
+        if !toolbar || !options || !layers {
+            return Err("studio layout is missing a tool window".to_string());
+        }
+        if record.objects.iter().any(|object| object.z > record.next_z) {
+            return Err("studio layout has an invalid stack".to_string());
+        }
+        let known = |id: Option<u64>| id.is_none_or(|id| seen_objects.contains(&id));
+        if !known(record.focus) || !known(record.artwork_focus) {
+            return Err("studio layout focus does not match a window".to_string());
+        }
+        let objects = record
+            .objects
+            .into_iter()
+            .map(|object| SpatialObject {
+                id: ObjectId(object.id),
+                role: object.role,
+                document: object.document.map(DocumentId::from_raw),
+                view: object.view.map(ViewId),
+                frame: rect_from(object.frame),
+                visible: object.visible,
+                z: object.z,
+                focus_eligible: object.focus_eligible,
+                maximized: object.maximized,
+                restore: object.restore.map(rect_from),
+            })
+            .collect();
+        Ok(Self {
+            bounds: rect_from(record.bounds),
+            next_object: record.next_object,
+            next_view: record.next_view,
+            next_z: record.next_z,
+            objects,
+            focus: record.focus.map(ObjectId),
+            artwork_focus: record.artwork_focus.map(ObjectId),
+            gesture: None,
+            changed: false,
+        })
     }
 
     pub fn role(&self, id: ObjectId) -> Option<ObjectRole> {
@@ -354,6 +486,7 @@ impl World {
         });
         self.focus = Some(id);
         self.artwork_focus = Some(id);
+        self.changed = true;
         OpenedView { object: id, view }
     }
 
@@ -430,6 +563,7 @@ impl World {
         if !visible {
             self.note_hidden(id);
         }
+        self.changed = true;
         Ok(())
     }
 
@@ -449,6 +583,7 @@ impl World {
         if role == ObjectRole::Artwork {
             self.artwork_focus = Some(id);
         }
+        self.changed = true;
         Ok(())
     }
 
@@ -532,6 +667,7 @@ impl World {
         object.frame = frame;
         object.maximized = false;
         object.restore = None;
+        self.changed = true;
         Ok(())
     }
 
@@ -545,6 +681,7 @@ impl World {
             .object_for_view(view)
             .ok_or(WorldError::UnknownObject)?;
         self.remove_object(id);
+        self.changed = true;
         Ok(())
     }
 
@@ -560,6 +697,7 @@ impl World {
         for (id, _) in doomed {
             self.remove_object(id);
         }
+        self.changed = true;
         views
     }
 
@@ -577,6 +715,7 @@ impl World {
                 park_title_inside(&mut object.frame, bounds);
             }
         }
+        self.changed = true;
     }
 
     /// Puts every remaining object back on the default layout and shows tools.
@@ -611,6 +750,7 @@ impl World {
                 object.visible = true;
             }
         }
+        self.changed = true;
     }
 
     /// Raises the focused artwork, or the top one, and parks its title inside.
@@ -624,7 +764,9 @@ impl World {
             .or_else(|| self.any_artwork())
             .ok_or(WorldError::NoArtwork)?;
         self.reveal(id)?;
-        self.focus(id)
+        self.focus(id)?;
+        self.changed = true;
+        Ok(())
     }
 
     /// Toggles the focused artwork between its frame and the whole workspace.
@@ -643,6 +785,7 @@ impl World {
             object.frame = bounds;
             object.maximized = true;
         }
+        self.changed = true;
         Ok(())
     }
 
@@ -976,4 +1119,62 @@ fn best_correction(edges: &[f32], guides: &[f32]) -> f32 {
         }
     }
     correction
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WorldRecord {
+    pub bounds: RectRecord,
+    pub next_object: u64,
+    pub next_view: u64,
+    pub next_z: u32,
+    pub focus: Option<u64>,
+    pub artwork_focus: Option<u64>,
+    pub objects: Vec<ObjectRecord>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ObjectRecord {
+    pub id: u64,
+    pub role: ObjectRole,
+    pub document: Option<u64>,
+    pub view: Option<u64>,
+    pub frame: RectRecord,
+    pub visible: bool,
+    pub z: u32,
+    pub focus_eligible: bool,
+    pub maximized: bool,
+    pub restore: Option<RectRecord>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RectRecord {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+fn record_rect(rect: WorldRect) -> RectRecord {
+    RectRecord {
+        x: rect.x,
+        y: rect.y,
+        width: rect.width,
+        height: rect.height,
+    }
+}
+
+fn rect_from(rect: RectRecord) -> WorldRect {
+    WorldRect::new(rect.x, rect.y, rect.width, rect.height)
+}
+
+fn finite_rect(rect: RectRecord) -> bool {
+    rect.x.is_finite()
+        && rect.y.is_finite()
+        && rect.width.is_finite()
+        && rect.height.is_finite()
+        && rect.width > 0.0
+        && rect.height > 0.0
 }

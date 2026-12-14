@@ -2,7 +2,7 @@
 
 `lascaux-studio` owns the open editing sessions and the workspace that places them. `lascaux-engine` still owns one document's pixels, selection, and history. Each open painting has its own window. New and Open add a session and a view. File → Close removes the session. Closing a view removes only that window. Each document keeps its own undo, and each view keeps its own zoom and pan. The windows are described in [docs/workspace.md](workspace.md).
 
-A `DocumentId` is minted by one `Studio`, starting at 1. Close does not reuse it. The next open gets a new id. Layer ids and revisions start over in each session, so a cache key or a finished command names the document as well as the local value (`DocumentScope`). The canvas texture uses the document id and the revision for that reason. A `.lascaux` file does not store the id. When residency is added, it has to persist the open ids and the next id the studio would mint, so a restored id is not minted again.
+A `DocumentId` is minted by one `Studio`, starting at 1. Close does not reuse it. The next open gets a new id. Layer ids and revisions start over in each session, so a cache key or a finished command names the document as well as the local value (`DocumentScope`). The canvas texture uses the document id and the revision for that reason. A `.lascaux` file does not store the id. The studio snapshot does: open ids and the next id the studio would mint, so a restored id is not minted again. [Studio residency](residency.md) describes that snapshot.
 
 Commands go to `Studio::execute` with the id captured when the work started. The active document is not read at completion. A save, export, import, or generation whose document has since been closed does not change the document now on screen.
 
@@ -14,7 +14,7 @@ The open sessions share one history budget, the same 512 MiB a single session us
 
 Closing the last document leaves the workspace without a painting. New and Open still work. A message that does not belong to a document, such as a failed open, is kept on the window. Resize, blur, save, and the other document commands do nothing until a painting is in front.
 
-A save copies its destination when the request starts. Closing that document does not retarget the write. A save that finishes after the document has closed does not put the path or handle back. Every document is registered when it is created, including the startup document and a browser project that does not yet have a writable handle, so the first successful save can be reused.
+A save copies its destination when the request starts. Closing that document does not retarget the write. A save that finishes after the document has closed does not put the path or handle back. Every document is registered when it is created, including a browser project that does not yet have a writable handle, so the first successful save can be reused. The desktop and browser shells restore the stored studio instead of creating a document on launch. [Studio residency](residency.md) separates that store from the project file.
 
 ## What owns which state
 
@@ -33,4 +33,4 @@ The studio crate does not depend on egui, a window, a browser, or file storage. 
 
 ## Later
 
-Saved studio layout, an object system, inspectors, scripting, and instruments are not part of this runtime. `Studio::documents` is the open order. Zoom and pan stay on the view, outside the session. The world model is plain data and is not written to disk yet.
+The open studio is stored by the shell, as [studio residency](residency.md) describes. An object system, inspectors, scripting, and instruments are not part of this runtime. `Studio::documents` is the open order. Zoom and pan stay on the view, outside the session. The world model is plain data, and the snapshot stores those frames without egui types or GPU handles.

@@ -191,6 +191,7 @@ pub(crate) struct Canvas {
     texture: Option<DocumentTexture>,
     checkerboard: Option<egui::TextureHandle>,
     outline: Option<OutlineCache>,
+    changed: bool,
 }
 
 struct OutlineCache {
@@ -220,7 +221,36 @@ impl Canvas {
             texture: None,
             checkerboard: None,
             outline: None,
+            changed: false,
         }
+    }
+
+    pub(crate) fn export_camera(&self) -> (bool, f32, f32, f32) {
+        match self.viewport {
+            Viewport::Fit => (true, 1.0, 0.0, 0.0),
+            Viewport::Fixed(view) => (
+                false,
+                view.zoom,
+                view.document_center.x,
+                view.document_center.y,
+            ),
+        }
+    }
+
+    pub(crate) fn import_camera(&mut self, fit: bool, zoom: f32, center_x: f32, center_y: f32) {
+        self.viewport = if fit {
+            Viewport::Fit
+        } else {
+            Viewport::Fixed(View {
+                zoom: clamp_zoom(zoom),
+                document_center: Pos2::new(center_x, center_y),
+            })
+        };
+        self.changed = false;
+    }
+
+    pub(crate) fn take_changed(&mut self) -> bool {
+        std::mem::take(&mut self.changed)
     }
 
     /// Drops textures for a view that is not on screen. Zoom and pan stay.
@@ -232,6 +262,7 @@ impl Canvas {
 
     pub fn fit(&mut self) {
         self.viewport = Viewport::Fit;
+        self.changed = true;
     }
 
     pub fn actual_size(&mut self, width: u32, height: u32) {
@@ -244,6 +275,7 @@ impl Canvas {
             zoom: 1.0,
             document_center,
         });
+        self.changed = true;
     }
 
     pub fn show(
@@ -668,6 +700,7 @@ impl Canvas {
         }
         if view != before {
             self.viewport = Viewport::Fixed(view);
+            self.changed = true;
         }
         view
     }

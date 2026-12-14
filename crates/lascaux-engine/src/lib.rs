@@ -3,17 +3,17 @@
 use std::mem::replace;
 
 use lascaux_core::{
-    Opacity, combine, full as full_mask, gaussian_blur, invert, polygon, rectangle, resize,
+    combine, full as full_mask, gaussian_blur, invert, polygon, rectangle, resize,
     retained_mask_bytes, retained_pixel_bytes, rotate_clockwise,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use lascaux_core::{
-    CoverageMask, Document, DocumentError, LayerId, PaintError, PngError, PreviewPatch,
-    ProjectError, Rgba, Selection, SelectionError, SelectionMode, Stroke, StrokePreview,
-    StrokeStyle, StrokeTool, document_from_png, document_from_project, paint_stroke, png_bytes,
-    png_preserves_layers, project_bytes, raster_from_png,
+    CoverageMask, Document, DocumentError, LayerId, Opacity, PaintError, PngError, PreviewPatch,
+    ProjectError, Rgba, Selection, SelectionError, SelectionMode, SharedLayer, Stroke,
+    StrokePreview, StrokeStyle, StrokeTool, document_from_png, document_from_project, paint_stroke,
+    png_bytes, png_preserves_layers, project_bytes, raster_from_png,
 };
 
 /// Failure from running or parsing a command.
@@ -236,7 +236,37 @@ fn invalid_command(error: serde_json::Error) -> EngineError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Revision(u64);
 
-#[derive(Debug)]
+impl Revision {
+    /// The integer stored with this revision.
+    pub fn raw(self) -> u64 {
+        self.0
+    }
+
+    /// A revision from the integer stored for it.
+    pub fn from_raw(raw: u64) -> Self {
+        Self(raw)
+    }
+}
+
+/// One stored state of a session, including the selection.
+#[derive(Clone, Debug)]
+pub struct StateSnapshot {
+    pub revision: u64,
+    pub document: Document,
+    pub selection: Selection,
+}
+
+/// A session's pixels, selection, and undo stacks, sharing pixel allocations.
+#[derive(Clone, Debug)]
+pub struct SessionSnapshot {
+    pub history_budget: u64,
+    pub next_revision: u64,
+    pub current: StateSnapshot,
+    pub undo: Vec<StateSnapshot>,
+    pub redo: Vec<StateSnapshot>,
+}
+
+#[derive(Clone, Debug)]
 struct State {
     document: Document,
     revision: Revision,
@@ -251,7 +281,7 @@ pub const DEFAULT_HISTORY_BUDGET: u64 = 512 * 1024 * 1024;
 /// The history budget limits bytes those stacks hold. Pixel bytes the current
 /// document still shares do not count. Mask bytes the current selection still
 /// shares do not count. An inactive selection holds no mask bytes.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Session {
     current: State,
     undo: Vec<State>,
@@ -625,6 +655,41 @@ impl Session {
             .is_some_and(|bytes| bytes <= self.history_budget)
     }
 
+    /// Copies the session. Pixel buffers and masks stay shared.
+    pub fn capture(&self) -> SessionSnapshot {
+        SessionSnapshot {
+            history_budget: self.history_budget,
+            next_revision: self.next_revision,
+            current: snapshot_state(&self.current),
+            undo: self.undo.iter().map(snapshot_state).collect(),
+            redo: self.redo.iter().map(snapshot_state).collect(),
+        }
+    }
+
+    /// Rebuilds a session from [`Session::capture`].
+    ///
+    /// `next_revision` stays above every stored revision. Undo and redo are kept
+    /// as captured, including a redo that sits above the history budget until
+    /// the next edit.
+    pub fn restore(snapshot: SessionSnapshot) -> Self {
+        let mut next_revision = snapshot.next_revision;
+        for state in snapshot
+            .undo
+            .iter()
+            .chain(snapshot.redo.iter())
+            .chain(std::iter::once(&snapshot.current))
+        {
+            next_revision = next_revision.max(state.revision.saturating_add(1));
+        }
+        Self {
+            current: state_from(snapshot.current),
+            undo: snapshot.undo.into_iter().map(state_from).collect(),
+            redo: snapshot.redo.into_iter().map(state_from).collect(),
+            next_revision,
+            history_budget: snapshot.history_budget,
+        }
+    }
+
     fn undo(&mut self) -> Result<(), EngineError> {
         let Some(mut previous) = self.undo.pop() else {
             return Err(EngineError::EmptyHistory);
@@ -641,6 +706,22 @@ impl Session {
         share_high_water(&mut self.current.document, &mut next.document);
         self.undo.push(replace(&mut self.current, next));
         Ok(())
+    }
+}
+
+fn snapshot_state(state: &State) -> StateSnapshot {
+    StateSnapshot {
+        revision: state.revision.0,
+        document: state.document.clone(),
+        selection: state.selection.clone(),
+    }
+}
+
+fn state_from(state: StateSnapshot) -> State {
+    State {
+        document: state.document,
+        revision: Revision(state.revision),
+        selection: state.selection,
     }
 }
 

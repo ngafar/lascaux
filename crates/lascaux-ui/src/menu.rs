@@ -28,6 +28,13 @@ pub(crate) fn show(app: &mut LascauxApp, ui: &mut egui::Ui) {
             if plain(ui, document_ready, "Export PNG…") {
                 app.export();
             }
+            ui.separator();
+            if plain(ui, enabled, "Backup Studio…") {
+                app.backup_studio();
+            }
+            if plain(ui, enabled, "Restore Studio…") {
+                app.restore_studio_file();
+            }
         });
         ui.menu_button("Edit", |ui| {
             if item(ui, has_document, "Undo", Action::Undo) {

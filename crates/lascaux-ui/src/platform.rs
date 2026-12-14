@@ -3,7 +3,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, mpsc};
 
 pub use lascaux_generate::GenerationRequest;
-use lascaux_studio::DocumentId;
+use lascaux_studio::{DocumentId, EncodedStudio, FileAssociation, StudioImage};
 
 /// Whether this shell can send a prompt to an image provider.
 pub enum GenerationAvailability {
@@ -88,6 +88,14 @@ impl<T> ProjectDestinations<T> {
         }
     }
 
+    /// Open documents that have a stored destination.
+    pub fn stored(&self) -> Vec<(u64, &T)> {
+        self.destinations
+            .iter()
+            .map(|(id, value)| (*id, value))
+            .collect()
+    }
+
     /// The file Save should overwrite for `document`.
     pub fn destination(&self, document: DocumentId) -> Option<&T> {
         self.destinations.get(&document.raw())
@@ -101,10 +109,23 @@ impl<T> ProjectDestinations<T> {
         }
     }
 
+    /// Records `value` for an open document, including one restored from the studio.
+    pub fn insert(&mut self, document: DocumentId, value: T) {
+        self.open.insert(document.raw());
+        self.destinations.insert(document.raw(), value);
+    }
+
     /// Forgets `document` after it closes.
     pub fn release(&mut self, document: DocumentId) {
         self.open.remove(&document.raw());
         self.destinations.remove(&document.raw());
+    }
+
+    /// Drops every destination. The next studio must register its own files.
+    pub fn clear(&mut self) {
+        self.destinations.clear();
+        self.open.clear();
+        self.pending = None;
     }
 }
 
@@ -156,6 +177,142 @@ pub trait Platform {
         reply: GenerationReply,
     ) {
         reply.fail("Image generation is not available in this build.");
+    }
+
+    /// The shell keeps a studio across launches. The test shell does not.
+    fn stores_studio(&self) -> bool {
+        false
+    }
+
+    /// The studio from the last successful store, or nothing on a first launch.
+    /// `generation` is the newest checkpoint generation the store has seen.
+    fn load_studio(&self) -> Result<Option<LoadedStudio>, String> {
+        Ok(None)
+    }
+
+    /// This process may write the studio. A second window returns false.
+    fn studio_is_writer(&self) -> bool {
+        true
+    }
+
+    /// Stores the studio without blocking the window. `reply` is answered once.
+    fn save_studio(&self, generation: u64, _encoded: EncodedStudio, reply: PersistReply) {
+        let _ = generation;
+        reply.fail("studio storage is not available");
+    }
+
+    /// Stores the studio before the window closes.
+    /// [`StudioStored::Stale`] means nothing was written.
+    fn save_studio_now(
+        &self,
+        _generation: u64,
+        _encoded: EncodedStudio,
+    ) -> Result<StudioStored, String> {
+        Err("studio storage is not available".to_string())
+    }
+
+    /// The external project file for `document`, if this shell has one.
+    fn file_association(&self, _document: DocumentId) -> FileAssociation {
+        FileAssociation::None
+    }
+
+    /// Puts a restored association back. `false` means the external file is missing.
+    fn restore_file(&self, _document: DocumentId, _association: &FileAssociation) -> bool {
+        true
+    }
+
+    /// Writes a portable studio file the user chooses. The live studio stays.
+    fn save_backup(&self, _file_name: String, _bytes: Vec<u8>, reply: Reply) {
+        reply.send(FileEvent::Cancelled);
+    }
+
+    /// Asks for a portable studio file.
+    fn open_backup(&self, reply: Reply) {
+        reply.send(FileEvent::Cancelled);
+    }
+
+    /// Drops file destinations from the studio that is being replaced.
+    fn retire_studio(&self) {}
+
+    /// The shell cannot finish a studio write before the call returns.
+    fn studio_write_is_async(&self) -> bool {
+        false
+    }
+}
+
+/// The answer to one studio write.
+pub struct PersistReply {
+    generation: u64,
+    sender: Option<mpsc::Sender<PersistResult>>,
+    ctx: egui::Context,
+}
+
+/// One finished studio write.
+pub struct PersistResult {
+    pub generation: u64,
+    pub result: Result<StudioStored, String>,
+}
+
+/// A studio read back from the store, with the generation the next write must pass.
+pub struct LoadedStudio {
+    pub image: StudioImage,
+    pub generation: u64,
+}
+
+/// Whether a studio write replaced the stored checkpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StudioStored {
+    Stored,
+    /// An older write was ignored. `committed` is the generation that remains stored.
+    Stale {
+        committed: u64,
+    },
+}
+
+impl PersistReply {
+    pub(crate) fn new(
+        generation: u64,
+        sender: mpsc::Sender<PersistResult>,
+        ctx: egui::Context,
+    ) -> Self {
+        Self {
+            generation,
+            sender: Some(sender),
+            ctx,
+        }
+    }
+
+    pub fn succeed(mut self) {
+        self.deliver(Ok(StudioStored::Stored));
+    }
+
+    pub fn stale(mut self, committed: u64) {
+        self.deliver(Ok(StudioStored::Stale { committed }));
+    }
+
+    pub fn fail(mut self, message: impl Into<String>) {
+        self.deliver(Err(message.into()));
+    }
+
+    fn deliver(&mut self, result: Result<StudioStored, String>) {
+        let Some(sender) = self.sender.take() else {
+            return;
+        };
+        if sender
+            .send(PersistResult {
+                generation: self.generation,
+                result,
+            })
+            .is_ok()
+        {
+            self.ctx.request_repaint();
+        }
+    }
+}
+
+impl Drop for PersistReply {
+    fn drop(&mut self) {
+        self.deliver(Err("the studio write was dropped".to_string()));
     }
 }
 

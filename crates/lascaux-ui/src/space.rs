@@ -21,6 +21,7 @@ pub(crate) fn show(app: &mut LascauxApp, ui: &mut egui::Ui) {
     } else {
         app.world.set_bounds(bounds);
         app.world.reset_layout();
+        let _ = app.world.take_changed();
         app.arranged = true;
     }
     // Menus, popups, and windows such as Generate live on other egui layers.
