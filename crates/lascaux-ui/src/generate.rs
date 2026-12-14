@@ -12,6 +12,7 @@ use lascaux_generate::{
 };
 
 use super::LascauxApp;
+use super::dialogs::Modal;
 use super::platform::{GenerationAvailability, GenerationDone, GenerationReply};
 
 pub(crate) struct GenerateUi {
@@ -24,7 +25,10 @@ pub(crate) struct GenerateUi {
 
 enum Activity {
     Idle,
+    /// One request is in flight. A second submit is ignored until it finishes.
     Pending(Pending),
+    /// The image is back. Insertion waits until the active gesture or dialog ends.
+    Held(Held),
 }
 
 struct Pending {
@@ -33,6 +37,13 @@ struct Pending {
     above: LayerId,
     prompt: String,
     cancel: Arc<AtomicBool>,
+}
+
+struct Held {
+    epoch: u64,
+    above: LayerId,
+    prompt: String,
+    png: Vec<u8>,
 }
 
 impl GenerateUi {
@@ -46,6 +57,10 @@ impl GenerateUi {
         }
     }
 
+    fn is_busy(&self) -> bool {
+        !matches!(self.activity, Activity::Idle)
+    }
+
     fn is_pending(&self) -> bool {
         matches!(self.activity, Activity::Pending(_))
     }
@@ -57,7 +72,8 @@ impl LascauxApp {
     }
 
     pub(crate) fn submit_generation(&mut self) {
-        if self.generate.is_pending() {
+        // One generation at a time, including an image waiting out a gesture.
+        if self.generate.is_busy() {
             return;
         }
         if let GenerationAvailability::Unavailable(message) =
@@ -113,8 +129,11 @@ impl LascauxApp {
         if let Activity::Pending(pending) = &self.generate.activity {
             pending.cancel.store(true, Ordering::Relaxed);
         }
+        // Dropping a held image skips the insert. The HTTP call is not aborted,
+        // so the service may still finish the request and bill it.
         self.generate.activity = Activity::Idle;
-        self.generate.note = "Generation cancelled.".to_string();
+        self.generate.note =
+            "Generation cancelled. The image service may still finish this request.".to_string();
     }
 
     pub(crate) fn receive_generation(&mut self) {
@@ -143,16 +162,6 @@ impl LascauxApp {
             self.generate.note = "Generation cancelled.".to_string();
             return;
         }
-        let layers: Vec<LayerId> = self.session.document().layer_ids().collect();
-        if let Err(reason) = target_still_valid(
-            DocumentEpoch::new(pending.epoch),
-            DocumentEpoch::new(self.document_epoch),
-            pending.above,
-            layers,
-        ) {
-            self.reject_generation(skip_message(reason));
-            return;
-        }
         let png = match done.result {
             Ok(png) => png,
             Err(message) => {
@@ -160,7 +169,54 @@ impl LascauxApp {
                 return;
             }
         };
-        let planned = match plan_raster(&pending.prompt, &png) {
+        self.hold_or_insert(Held {
+            epoch: pending.epoch,
+            above: pending.above,
+            prompt: pending.prompt,
+            png,
+        });
+    }
+
+    pub(crate) fn commit_held_generation(&mut self) {
+        if self.edit_in_progress() {
+            return;
+        }
+        let Activity::Held(held) = replace(&mut self.generate.activity, Activity::Idle) else {
+            return;
+        };
+        self.insert_held(held);
+    }
+
+    fn hold_or_insert(&mut self, held: Held) {
+        if self.edit_in_progress() {
+            self.generate.activity = Activity::Held(held);
+            self.generate.note =
+                "The image will be inserted when the current edit finishes.".to_string();
+            return;
+        }
+        self.insert_held(held);
+    }
+
+    fn edit_in_progress(&self) -> bool {
+        self.painting.is_drawing()
+            || self.selecting.is_gesturing()
+            || !matches!(self.modal, Modal::None)
+    }
+
+    fn insert_held(&mut self, held: Held) {
+        let layers: Vec<LayerId> = self.session.document().layer_ids().collect();
+        if let Err(reason) = target_still_valid(
+            DocumentEpoch::new(held.epoch),
+            DocumentEpoch::new(self.document_epoch),
+            held.above,
+            layers,
+        ) {
+            self.reject_generation(skip_message(reason));
+            return;
+        }
+        let width = self.session.document().width();
+        let height = self.session.document().height();
+        let planned = match plan_raster(&held.prompt, &held.png, width, height) {
             Ok(planned) => planned,
             Err(error) => {
                 self.reject_generation(plan_message(error));
@@ -171,7 +227,7 @@ impl LascauxApp {
         let revision = self.session.revision();
         self.clear_drafts();
         self.execute(Command::InsertRasterLayer {
-            above: pending.above,
+            above: held.above,
             x: planned.x,
             y: planned.y,
             width: planned.width,
@@ -223,7 +279,8 @@ pub(crate) fn show(app: &mut LascauxApp, ctx: &egui::Context) {
     let mut open = app.generate.open;
     let mut prompt = app.generate.prompt.clone();
     let mut reference = app.generate.reference;
-    let pending = app.generate.is_pending();
+    let pending = app.generate.is_busy();
+    let waiting = app.generate.is_pending();
     let note = app.generate.note.clone();
     let availability = app.platform.generation_availability();
     let mut submit = false;
@@ -263,7 +320,7 @@ pub(crate) fn show(app: &mut LascauxApp, ctx: &egui::Context) {
                     });
                 },
             );
-            if pending {
+            if waiting {
                 ui.label("Generating…");
             }
             if !note.is_empty() {

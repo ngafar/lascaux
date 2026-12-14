@@ -1,6 +1,7 @@
 //! OpenAI Images API. Native only. The key is read from the environment and
 //! is not stored on the request.
 
+use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -8,12 +9,15 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 
+use crate::plan::flare_size_ok;
 use crate::{GenerationRequest, ImageProvider, ProviderError, redact};
 
 const MODEL: &str = "gpt-image-2.5-flare";
 const DEFAULT_BASE: &str = "https://api.openai.com/v1";
 /// `image_url` accepts at most this many characters, including the data-URL prefix.
 const MAX_IMAGE_URL_CHARS: usize = 20_971_520;
+/// Response JSON, including the base64 image, is not read past this many bytes.
+const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 
 pub struct OpenAiProvider {
     api_key: String,
@@ -71,6 +75,8 @@ impl ImageProvider for OpenAiProvider {
         }
         let (path, body) = request_json(request)?;
         let url = format!("{}/{}", self.base.trim_end_matches('/'), path);
+        // Cancel is checked around the request. The socket is not aborted, so a
+        // request the service has accepted may still be billed.
         let response = self
             .client
             .post(url)
@@ -82,9 +88,10 @@ impl ImageProvider for OpenAiProvider {
             return Err(ProviderError::Cancelled);
         }
         let status = response.status();
-        let text = response
-            .text()
-            .map_err(|error| failed(&self.api_key, &error.to_string()))?;
+        let text = read_body(response).map_err(|error| match error {
+            ProviderError::Failed(message) => failed(&self.api_key, &message),
+            other => other,
+        })?;
         if cancel.load(Ordering::Relaxed) {
             return Err(ProviderError::Cancelled);
         }
@@ -117,6 +124,11 @@ fn leaks_credential(text: &str, secret: &str) -> bool {
 
 /// Generations for a prompt. Edits when a reference PNG is attached.
 fn request_json(request: &GenerationRequest) -> Result<(&'static str, Value), ProviderError> {
+    if !flare_size_ok(request.width, request.height) {
+        return Err(ProviderError::Failed(
+            "the requested size is not supported by the image service".to_string(),
+        ));
+    }
     let size = format!("{}x{}", request.width, request.height);
     let mut body = json!({
         "model": MODEL,
@@ -156,13 +168,41 @@ pub(crate) fn png_from_images_body(body: &str) -> Result<Vec<u8>, ProviderError>
     else {
         return Err(ProviderError::Malformed);
     };
+    let encoded = b64.trim();
+    if encoded.len() / 4 * 3 > MAX_RESPONSE_BYTES {
+        return Err(ProviderError::Failed(
+            "the image service returned a response that is too large".to_string(),
+        ));
+    }
     let bytes = STANDARD
-        .decode(b64.trim())
+        .decode(encoded)
         .map_err(|_| ProviderError::Malformed)?;
     if bytes.is_empty() {
         return Err(ProviderError::Malformed);
     }
     Ok(bytes)
+}
+
+fn read_body(response: reqwest::blocking::Response) -> Result<String, ProviderError> {
+    if response
+        .content_length()
+        .is_some_and(|len| len > MAX_RESPONSE_BYTES as u64)
+    {
+        return Err(ProviderError::Failed(
+            "the image service returned a response that is too large".to_string(),
+        ));
+    }
+    let mut body = Vec::new();
+    response
+        .take(MAX_RESPONSE_BYTES as u64 + 1)
+        .read_to_end(&mut body)
+        .map_err(|error| ProviderError::Failed(error.to_string()))?;
+    if body.len() > MAX_RESPONSE_BYTES {
+        return Err(ProviderError::Failed(
+            "the image service returned a response that is too large".to_string(),
+        ));
+    }
+    String::from_utf8(body).map_err(|_| ProviderError::Malformed)
 }
 
 fn error_message(body: &str) -> Option<String> {
@@ -227,8 +267,8 @@ mod tests {
         let prompt = GenerationRequest {
             prompt: "a red circle".to_string(),
             reference_png: None,
-            width: 256,
-            height: 256,
+            width: 1024,
+            height: 1024,
         };
         let (path, body) = request_json(&prompt).unwrap();
         assert_eq!(path, "images/generations");
@@ -247,6 +287,14 @@ mod tests {
         let url = body["images"][0]["image_url"].as_str().unwrap();
         assert!(url.starts_with("data:image/png;base64,"));
         assert!(!body.to_string().contains(secret));
+
+        let illegal = GenerationRequest {
+            prompt: "a red circle".to_string(),
+            reference_png: None,
+            width: 704,
+            height: 704,
+        };
+        assert!(request_json(&illegal).is_err());
     }
 
     #[test]
@@ -258,8 +306,8 @@ mod tests {
         let request = GenerationRequest {
             prompt: "a red circle".to_string(),
             reference_png: None,
-            width: 256,
-            height: 256,
+            width: 1024,
+            height: 1024,
         };
         let cancelled = provider
             .generate(&request, &AtomicBool::new(true))
@@ -294,5 +342,147 @@ mod tests {
         assert_eq!(hidden, "the image service rejected the credentials");
         assert!(!hidden.contains(&secret[..8]));
         assert!(!hidden.contains(&secret[secret.len() - 4..]));
+    }
+
+    #[test]
+    fn generations_and_edits_round_trip_on_a_local_server() {
+        let secret = "test-key-value";
+        let png = tiny_png();
+        let (base, requests) = exchange(200, &image_json(&png), None);
+        let provider = OpenAiProvider::with_endpoint(secret.to_string(), base).unwrap();
+        let request = GenerationRequest {
+            prompt: "a red circle".to_string(),
+            reference_png: None,
+            width: 1024,
+            height: 1024,
+        };
+        let returned = provider
+            .generate(&request, &AtomicBool::new(false))
+            .unwrap();
+        assert_eq!(returned, png);
+        let recorded = requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (headers, payload) = split_request(&recorded);
+        assert!(headers.contains("POST /v1/images/generations"), "{headers}");
+        assert!(
+            headers
+                .to_ascii_lowercase()
+                .contains(&format!("authorization: bearer {secret}")),
+            "{headers}"
+        );
+        assert!(payload.contains("gpt-image-2.5-flare"));
+        assert!(payload.contains("1024x1024"));
+        assert!(!payload.contains(secret));
+
+        let (base, requests) = exchange(200, &image_json(&png), None);
+        let provider = OpenAiProvider::with_endpoint(secret.to_string(), base).unwrap();
+        let request = GenerationRequest {
+            reference_png: Some(png.clone()),
+            ..request
+        };
+        let returned = provider
+            .generate(&request, &AtomicBool::new(false))
+            .unwrap();
+        assert_eq!(returned, png);
+        let recorded = requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (headers, payload) = split_request(&recorded);
+        assert!(headers.contains("POST /v1/images/edits"), "{headers}");
+        assert!(payload.contains("data:image/png;base64,"));
+        assert!(!payload.contains(secret));
+    }
+
+    #[test]
+    fn a_live_error_and_an_oversized_body_do_not_return_the_key_or_the_body() {
+        let secret = "test-key-value";
+        let body = format!(r#"{{"error":{{"message":"Incorrect API key provided: {secret}"}}}}"#);
+        let (base, _requests) = exchange(401, &body, None);
+        let provider = OpenAiProvider::with_endpoint(secret.to_string(), base).unwrap();
+        let request = GenerationRequest {
+            prompt: "a red circle".to_string(),
+            reference_png: None,
+            width: 1024,
+            height: 1024,
+        };
+        let error = provider
+            .generate(&request, &AtomicBool::new(false))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error, "the image service rejected the credentials");
+        assert!(!error.contains(secret));
+
+        let (base, _requests) = exchange(200, "x", Some(40_000_000));
+        let provider = OpenAiProvider::with_endpoint(secret.to_string(), base).unwrap();
+        let error = provider
+            .generate(&request, &AtomicBool::new(false))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("too large"), "{error}");
+        assert!(!error.contains(secret));
+    }
+
+    fn image_json(png: &[u8]) -> String {
+        format!(r#"{{"data":[{{"b64_json":"{}"}}]}}"#, STANDARD.encode(png))
+    }
+
+    fn exchange(
+        status: u16,
+        body: &str,
+        content_length: Option<usize>,
+    ) -> (String, std::sync::mpsc::Receiver<String>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = body.to_string();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 8192];
+            let mut header_end = None;
+            let mut length = None;
+            loop {
+                let read = match stream.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(_) => break,
+                };
+                request.extend_from_slice(&chunk[..read]);
+                if header_end.is_none()
+                    && let Some(position) =
+                        request.windows(4).position(|window| window == b"\r\n\r\n")
+                {
+                    header_end = Some(position + 4);
+                    let headers = String::from_utf8_lossy(&request[..position]);
+                    for line in headers.lines() {
+                        let Some(value) = line.split_once(':') else {
+                            continue;
+                        };
+                        if value.0.eq_ignore_ascii_case("content-length") {
+                            length = value.1.trim().parse::<usize>().ok();
+                        }
+                    }
+                }
+                if let (Some(end), Some(length)) = (header_end, length)
+                    && request.len() >= end + length
+                {
+                    break;
+                }
+            }
+            let _ = sender.send(String::from_utf8_lossy(&request).into_owned());
+            let length = content_length.unwrap_or(body.len());
+            let reason = if status == 200 { "OK" } else { "Error" };
+            let header = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(header.as_bytes());
+            let _ = stream.write_all(body.as_bytes());
+        });
+        (format!("http://{addr}/v1"), receiver)
+    }
+
+    fn split_request(request: &str) -> (&str, &str) {
+        request.split_once("\r\n\r\n").unwrap_or((request, ""))
     }
 }

@@ -625,6 +625,7 @@ impl LascauxApp {
             .show(ui, |ui| panels::center(ui, self));
         dialogs::show(self, ui.ctx());
         generate::show(self, ui.ctx());
+        self.commit_held_generation();
         self.platform.set_unsaved(self.unsaved());
     }
 
@@ -3050,7 +3051,10 @@ mod tests {
         };
         let (request, reply) = begin_generation(&mut app, &platform, "  red   circle ");
         assert!(request.reference_png.is_none());
-        assert_eq!((request.width, request.height), (256, 256));
+        assert_eq!(
+            (request.width, request.height),
+            lascaux_generate::output_size(4, 4)
+        );
         assert_eq!(platform.generation_count(), 0);
         finish_generation(&mut app, reply, colored_png(1, 1, color));
         let inserted = app.active;
@@ -3065,7 +3069,7 @@ mod tests {
         );
         assert_eq!(
             app.session.document().pixel(inserted, 1, 0).unwrap(),
-            Some(Rgba::TRANSPARENT)
+            Some(color)
         );
         assert_eq!(app.generate.note, "Inserted a layer.");
         let saved = project_bytes(app.session.document()).unwrap();
@@ -3103,12 +3107,12 @@ mod tests {
     }
 
     #[test]
-    fn a_larger_image_is_placed_at_the_top_left() {
+    fn a_returned_image_covers_the_canvas() {
         let (mut app, platform) = app();
         let (_request, reply) = begin_generation(&mut app, &platform, "wide");
         let mut source = Document::new(8, 8).unwrap();
         let source_id = source.layer_ids().next().unwrap();
-        let corner = Rgba {
+        let near = Rgba {
             r: 4,
             g: 5,
             b: 6,
@@ -3120,22 +3124,130 @@ mod tests {
             b: 9,
             a: 255,
         };
-        source.set_pixel(source_id, 3, 3, corner).unwrap();
-        source.set_pixel(source_id, 7, 7, far).unwrap();
+        source.set_pixel(source_id, 0, 0, near).unwrap();
+        source.set_pixel(source_id, 6, 6, far).unwrap();
         finish_generation(&mut app, reply, png_bytes(&source).unwrap());
         let inserted = app.active;
+        assert_eq!(app.session.document().width(), 4);
+        assert_eq!(app.session.document().height(), 4);
+        assert_eq!(
+            app.session.document().pixel(inserted, 0, 0).unwrap(),
+            Some(near)
+        );
         assert_eq!(
             app.session.document().pixel(inserted, 3, 3).unwrap(),
-            Some(corner)
+            Some(far)
         );
-        assert_eq!(app.session.document().width(), 4);
-        assert!(
-            app.session
-                .document()
-                .pixel(inserted, 7, 7)
-                .unwrap()
-                .is_none()
+    }
+
+    #[test]
+    fn a_result_during_a_stroke_waits_and_both_steps_undo() {
+        let (mut app, platform) = placed_app();
+        press(&mut app, egui::Key::B, egui::Modifiers::NONE);
+        let from = placement(&app).1.rect.center();
+        let to = from + egui::vec2(40.0, 12.0);
+        send(&mut app, vec![egui::Event::PointerMoved(from)]);
+        send(&mut app, vec![button(from, true)]);
+        send(&mut app, vec![egui::Event::PointerMoved(to)]);
+        assert!(app.painting.is_drawing());
+        let snapshot = app.session.document().composite_rgba8();
+        let (_request, reply) = begin_generation(&mut app, &platform, "during the stroke");
+        finish_generation(
+            &mut app,
+            reply,
+            colored_png(
+                1,
+                1,
+                Rgba {
+                    r: 9,
+                    g: 1,
+                    b: 1,
+                    a: 255,
+                },
+            ),
         );
+        assert!(app.painting.is_drawing());
+        assert_eq!(app.session.document().layer_ids().count(), 1);
+        assert_eq!(app.session.document().composite_rgba8(), snapshot);
+        assert_eq!(
+            app.generate.note,
+            "The image will be inserted when the current edit finishes."
+        );
+        send(&mut app, vec![button(to, false)]);
+        assert!(!app.painting.is_drawing());
+        assert_eq!(app.session.document().layer_ids().count(), 2);
+        assert_eq!(app.generate.note, "Inserted a layer.");
+        app.undo();
+        assert_eq!(app.session.document().layer_ids().count(), 1);
+        assert_ne!(app.session.document().composite_rgba8(), snapshot);
+        app.undo();
+        assert_eq!(app.session.document().composite_rgba8(), snapshot);
+    }
+
+    #[test]
+    fn a_result_during_a_marquee_waits_until_the_selection_ends() {
+        let (mut app, platform) = placed_app();
+        press(&mut app, egui::Key::M, egui::Modifiers::NONE);
+        let from = placement(&app).1.rect.center();
+        let to = from + egui::vec2(30.0, 20.0);
+        send(&mut app, vec![egui::Event::PointerMoved(from)]);
+        send(&mut app, vec![button(from, true)]);
+        send(&mut app, vec![egui::Event::PointerMoved(to)]);
+        assert!(app.selecting.is_gesturing());
+        let (_request, reply) = begin_generation(&mut app, &platform, "during the marquee");
+        finish_generation(
+            &mut app,
+            reply,
+            colored_png(
+                1,
+                1,
+                Rgba {
+                    r: 4,
+                    g: 0,
+                    b: 0,
+                    a: 255,
+                },
+            ),
+        );
+        assert!(app.selecting.is_gesturing());
+        assert_eq!(app.session.document().layer_ids().count(), 1);
+        send(&mut app, vec![button(to, false)]);
+        assert!(!app.selecting.is_gesturing());
+        assert_eq!(app.session.document().layer_ids().count(), 2);
+        assert!(matches!(app.session.selection(), Selection::Active(_)));
+        app.undo();
+        assert_eq!(app.session.document().layer_ids().count(), 1);
+        assert!(matches!(app.session.selection(), Selection::Active(_)));
+        app.undo();
+        assert!(matches!(app.session.selection(), Selection::Inactive));
+    }
+
+    #[test]
+    fn a_result_during_a_dialog_waits_until_the_dialog_closes() {
+        let (mut app, platform) = app();
+        let (_request, reply) = begin_generation(&mut app, &platform, "during the dialog");
+        app.open_resize();
+        let revision = app.session.revision();
+        finish_generation(
+            &mut app,
+            reply,
+            colored_png(
+                1,
+                1,
+                Rgba {
+                    r: 3,
+                    g: 2,
+                    b: 1,
+                    a: 255,
+                },
+            ),
+        );
+        assert_eq!(app.session.revision(), revision);
+        assert_eq!(app.session.document().layer_ids().count(), 1);
+        app.cancel_resize_or_blur();
+        frame_uploads(&mut app);
+        assert_eq!(app.session.document().layer_ids().count(), 2);
+        assert_eq!(app.generate.note, "Inserted a layer.");
     }
 
     #[test]
@@ -3226,7 +3338,10 @@ mod tests {
         let layers = app.session.document().layer_ids().count();
         let (_request, reply) = begin_generation(&mut app, &platform, "cancel me");
         app.cancel_generation();
-        assert_eq!(app.generate.note, "Generation cancelled.");
+        assert_eq!(
+            app.generate.note,
+            "Generation cancelled. The image service may still finish this request."
+        );
         reply.succeed(colored_png(
             1,
             1,

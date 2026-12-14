@@ -306,8 +306,8 @@ fn generate_into(
     if cancel.load(Ordering::Relaxed) {
         return Err(CliError::Generate(ProviderError::Cancelled.to_string()));
     }
-    let planned =
-        plan_raster(prompt, &png).map_err(|error| CliError::Generate(error.to_string()))?;
+    let planned = plan_raster(prompt, &png, document.width(), document.height())
+        .map_err(|error| CliError::Generate(error.to_string()))?;
     let mut session = Session::new(document);
     session.execute(Command::InsertRasterLayer {
         above,
@@ -542,7 +542,11 @@ mod tests {
         let id = document.layer_ids().last().unwrap();
         assert_eq!(document.layer_name(id).unwrap(), "red circle");
         assert_eq!(document.pixel(id, 0, 0).unwrap(), Some(color));
-        assert_eq!(document.pixel(id, 1, 0).unwrap(), Some(Rgba::TRANSPARENT));
+        assert_eq!(document.pixel(id, 1, 0).unwrap(), Some(color));
+        assert_eq!(
+            (provider.calls()[0].width, provider.calls()[0].height),
+            lascaux_generate::output_size(4, 2)
+        );
         assert!(provider.calls()[0].reference_png.is_none());
         let opened = document_from_project(&project_bytes(&document).unwrap()).unwrap();
         let opened_id = opened.layer_ids().last().unwrap();
