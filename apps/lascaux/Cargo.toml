@@ -9,6 +9,7 @@ rust-version.workspace = true
 lascaux-ui = { path = "../../crates/lascaux-ui" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+lascaux-generate = { path = "../../crates/lascaux-generate" }
 pollster = "1"
 rfd = "0.18"
 tempfile = "3.23"

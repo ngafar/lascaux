@@ -1,0 +1,282 @@
+//! Generate panel. The network call belongs to the shell. This module captures
+//! the document and inserts one layer when the image comes back.
+
+use std::mem::replace;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use lascaux_engine::{Command, LayerId, png_bytes};
+use lascaux_generate::{
+    DocumentEpoch, GenerationRequest, PlanError, SkipReason, layer_name_from_prompt, output_size,
+    plan_raster, target_still_valid,
+};
+
+use super::LascauxApp;
+use super::platform::{GenerationAvailability, GenerationDone, GenerationReply};
+
+pub(crate) struct GenerateUi {
+    open: bool,
+    pub(crate) prompt: String,
+    pub(crate) reference: bool,
+    pub(crate) note: String,
+    activity: Activity,
+}
+
+enum Activity {
+    Idle,
+    Pending(Pending),
+}
+
+struct Pending {
+    id: u64,
+    epoch: u64,
+    above: LayerId,
+    prompt: String,
+    cancel: Arc<AtomicBool>,
+}
+
+impl GenerateUi {
+    pub(crate) fn new() -> Self {
+        Self {
+            open: false,
+            prompt: String::new(),
+            reference: false,
+            note: String::new(),
+            activity: Activity::Idle,
+        }
+    }
+
+    fn is_pending(&self) -> bool {
+        matches!(self.activity, Activity::Pending(_))
+    }
+}
+
+impl LascauxApp {
+    pub(crate) fn open_generate(&mut self) {
+        self.generate.open = true;
+    }
+
+    pub(crate) fn submit_generation(&mut self) {
+        if self.generate.is_pending() {
+            return;
+        }
+        if let GenerationAvailability::Unavailable(message) =
+            self.platform.generation_availability()
+        {
+            self.reject_generation(message);
+            return;
+        }
+        let prompt = self.generate.prompt.clone();
+        if layer_name_from_prompt(&prompt).is_err() {
+            self.reject_generation("Enter a prompt.");
+            return;
+        }
+        let reference_png = if self.generate.reference {
+            match png_bytes(self.session.document()) {
+                Ok(bytes) => Some(bytes),
+                Err(error) => {
+                    self.reject_generation(&error.to_string());
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let (width, height) = output_size(
+            self.session.document().width(),
+            self.session.document().height(),
+        );
+        let id = self.next_generation;
+        self.next_generation += 1;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.generate.activity = Activity::Pending(Pending {
+            id,
+            epoch: self.document_epoch,
+            above: self.active,
+            prompt: prompt.clone(),
+            cancel: Arc::clone(&cancel),
+        });
+        self.generate.note = "Generating…".to_string();
+        self.platform.start_generation(
+            GenerationRequest {
+                prompt,
+                reference_png,
+                width,
+                height,
+            },
+            cancel,
+            GenerationReply::new(id, self.gen_sender.clone(), self.ctx.clone()),
+        );
+    }
+
+    pub(crate) fn cancel_generation(&mut self) {
+        if let Activity::Pending(pending) = &self.generate.activity {
+            pending.cancel.store(true, Ordering::Relaxed);
+        }
+        self.generate.activity = Activity::Idle;
+        self.generate.note = "Generation cancelled.".to_string();
+    }
+
+    pub(crate) fn receive_generation(&mut self) {
+        while let Ok(done) = self.gen_events.try_recv() {
+            self.complete_generation(done);
+        }
+    }
+
+    fn reject_generation(&mut self, message: &str) {
+        self.generate.note = message.to_string();
+        self.status = message.to_string();
+    }
+
+    fn complete_generation(&mut self, done: GenerationDone) {
+        let Activity::Pending(current) = &self.generate.activity else {
+            return;
+        };
+        if current.id != done.id {
+            return;
+        }
+        let Activity::Pending(pending) = replace(&mut self.generate.activity, Activity::Idle)
+        else {
+            return;
+        };
+        if pending.cancel.load(Ordering::Relaxed) {
+            self.generate.note = "Generation cancelled.".to_string();
+            return;
+        }
+        let layers: Vec<LayerId> = self.session.document().layer_ids().collect();
+        if let Err(reason) = target_still_valid(
+            DocumentEpoch::new(pending.epoch),
+            DocumentEpoch::new(self.document_epoch),
+            pending.above,
+            layers,
+        ) {
+            self.reject_generation(skip_message(reason));
+            return;
+        }
+        let png = match done.result {
+            Ok(png) => png,
+            Err(message) => {
+                self.reject_generation(&message);
+                return;
+            }
+        };
+        let planned = match plan_raster(&pending.prompt, &png) {
+            Ok(planned) => planned,
+            Err(error) => {
+                self.reject_generation(plan_message(error));
+                return;
+            }
+        };
+        let before: Vec<LayerId> = self.session.document().layer_ids().collect();
+        let revision = self.session.revision();
+        self.clear_drafts();
+        self.execute(Command::InsertRasterLayer {
+            above: pending.above,
+            x: planned.x,
+            y: planned.y,
+            width: planned.width,
+            height: planned.height,
+            pixels: planned.pixels,
+            name: planned.name,
+        });
+        if self.session.revision() == revision {
+            self.generate.note = self.status.clone();
+            return;
+        }
+        if let Some(added) = self
+            .session
+            .document()
+            .layer_ids()
+            .find(|id| !before.contains(id))
+        {
+            self.active = added;
+        }
+        self.generate.note = "Inserted a layer.".to_string();
+    }
+}
+
+fn skip_message(reason: SkipReason) -> &'static str {
+    match reason {
+        SkipReason::Cancelled => "Generation cancelled.",
+        SkipReason::StaleDocument => {
+            "The generation was discarded because that document is no longer open."
+        }
+        SkipReason::MissingLayer => {
+            "The generation was discarded because its target layer is gone."
+        }
+    }
+}
+
+fn plan_message(error: PlanError) -> &'static str {
+    match error {
+        PlanError::EmptyPrompt => "Enter a prompt.",
+        PlanError::MalformedImage => {
+            "The image service returned a file that is not a usable image."
+        }
+    }
+}
+
+pub(crate) fn show(app: &mut LascauxApp, ctx: &egui::Context) {
+    if !app.generate.open {
+        return;
+    }
+    let mut open = app.generate.open;
+    let mut prompt = app.generate.prompt.clone();
+    let mut reference = app.generate.reference;
+    let pending = app.generate.is_pending();
+    let note = app.generate.note.clone();
+    let availability = app.platform.generation_availability();
+    let mut submit = false;
+    let mut cancel = false;
+    egui::Window::new("Generate")
+        .collapsible(false)
+        .resizable(true)
+        .default_width(280.0)
+        .open(&mut open)
+        .show(ctx, |ui| {
+            if let GenerationAvailability::Unavailable(message) = availability {
+                ui.label(message);
+            }
+            ui.label("Prompt");
+            ui.add_enabled_ui(
+                matches!(availability, GenerationAvailability::Available),
+                |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut prompt)
+                            .desired_rows(3)
+                            .hint_text("Describe the image"),
+                    );
+                    ui.checkbox(&mut reference, "Use current canvas as reference");
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(!pending, egui::Button::new("Generate"))
+                            .clicked()
+                        {
+                            submit = true;
+                        }
+                        if ui
+                            .add_enabled(pending, egui::Button::new("Cancel"))
+                            .clicked()
+                        {
+                            cancel = true;
+                        }
+                    });
+                },
+            );
+            if pending {
+                ui.label("Generating…");
+            }
+            if !note.is_empty() {
+                ui.label(note);
+            }
+        });
+    app.generate.open = open;
+    app.generate.prompt = prompt;
+    app.generate.reference = reference;
+    if cancel {
+        app.cancel_generation();
+    }
+    if submit {
+        app.submit_generation();
+    }
+}

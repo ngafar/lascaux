@@ -1,4 +1,20 @@
-use std::sync::mpsc;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, mpsc};
+
+pub use lascaux_generate::GenerationRequest;
+
+/// Whether this shell can send a prompt to an image provider.
+pub enum GenerationAvailability {
+    Available,
+    /// Shown as-is. The browser build uses this so the API key never enters the page.
+    Unavailable(&'static str),
+}
+
+/// The image a provider returned for one request.
+pub(crate) struct GenerationDone {
+    pub id: u64,
+    pub result: Result<Vec<u8>, String>,
+}
 
 /// The shell keeps the real path or browser file handle. The window only
 /// supplies the name to suggest.
@@ -35,6 +51,25 @@ pub trait Platform {
 
     /// The browser shell warns before the tab closes while this is true.
     fn set_unsaved(&self, _unsaved: bool) {}
+
+    /// The desktop shell can generate when `OPENAI_API_KEY` is set.
+    /// The browser shell is unavailable and does not read that variable.
+    fn generation_availability(&self) -> GenerationAvailability {
+        GenerationAvailability::Unavailable(
+            "Image generation runs in the desktop app and the CLI. This build does not send the canvas or the prompt to OpenAI.",
+        )
+    }
+
+    /// Starts one generation. The shell answers `reply` once, from any thread.
+    /// `cancel` is set when the user cancels. A set flag must not insert a layer.
+    fn start_generation(
+        &self,
+        _request: GenerationRequest,
+        _cancel: Arc<AtomicBool>,
+        reply: GenerationReply,
+    ) {
+        reply.fail("Image generation is not available in this build.");
+    }
 }
 
 /// The answer to one [`Platform`] request.
@@ -82,5 +117,51 @@ impl Reply {
 impl Drop for Reply {
     fn drop(&mut self) {
         self.deliver(FileEvent::Cancelled);
+    }
+}
+
+/// One answer to one generation. Dropping it unsent reports cancellation.
+pub struct GenerationReply {
+    id: u64,
+    sender: Option<mpsc::Sender<GenerationDone>>,
+    ctx: egui::Context,
+}
+
+impl GenerationReply {
+    pub(crate) fn new(id: u64, sender: mpsc::Sender<GenerationDone>, ctx: egui::Context) -> Self {
+        Self {
+            sender: Some(sender),
+            ctx,
+            id,
+        }
+    }
+
+    pub fn succeed(mut self, png: Vec<u8>) {
+        self.deliver(Ok(png));
+    }
+
+    pub fn fail(mut self, message: impl Into<String>) {
+        self.deliver(Err(message.into()));
+    }
+
+    fn deliver(&mut self, result: Result<Vec<u8>, String>) {
+        let Some(sender) = self.sender.take() else {
+            return;
+        };
+        if sender
+            .send(GenerationDone {
+                id: self.id,
+                result,
+            })
+            .is_ok()
+        {
+            self.ctx.request_repaint();
+        }
+    }
+}
+
+impl Drop for GenerationReply {
+    fn drop(&mut self) {
+        self.deliver(Err("generation was cancelled".to_string()));
     }
 }
