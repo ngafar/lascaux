@@ -575,13 +575,29 @@ impl Session {
         self.push_state(next);
     }
 
+    /// Changes the history budget and drops the oldest stored states that no longer fit.
+    ///
+    /// Undo states go first. Redo states go when undo is already within the budget
+    /// and the redo stack still exceeds it.
+    pub fn set_history_budget(&mut self, history_budget: u64) {
+        self.history_budget = history_budget;
+        self.trim_history();
+    }
+
     fn push_state(&mut self, next: State) {
         let mut previous = replace(&mut self.current, next);
         share_high_water(&mut self.current.document, &mut previous.document);
         self.undo.push(previous);
         self.redo.clear();
+        self.trim_history();
+    }
+
+    fn trim_history(&mut self) {
         while !self.undo.is_empty() && !self.retained_fits_budget() {
             self.undo.remove(0);
+        }
+        while !self.redo.is_empty() && !self.retained_fits_budget() {
+            self.redo.remove(0);
         }
     }
 

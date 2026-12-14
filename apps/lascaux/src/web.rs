@@ -6,7 +6,10 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use lascaux_ui::{FileEvent, GenerationAvailability, Platform, ProjectSave, Reply, WebRunner};
+use lascaux_ui::{
+    DocumentId, FileEvent, GenerationAvailability, Platform, ProjectDestinations, ProjectSave,
+    Reply, WebRunner,
+};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::prelude::wasm_bindgen;
 use wasm_bindgen::{JsCast as _, JsValue};
@@ -101,9 +104,9 @@ fn canvas() -> web_sys::HtmlCanvasElement {
 /// Browser file access. The page warns before it closes while edits are unsaved.
 struct WebPlatform {
     unsaved: Rc<Cell<bool>>,
-    /// Writable handle from a confirmed project save. Opening a file through
-    /// the file input does not produce one.
-    project: Rc<RefCell<Option<web_sys::FileSystemFileHandle>>>,
+    /// Writable handle from a confirmed project save, one per document.
+    /// Opening a file through the file input does not produce one.
+    project: Rc<RefCell<ProjectDestinations<web_sys::FileSystemFileHandle>>>,
 }
 
 impl WebPlatform {
@@ -127,7 +130,7 @@ impl WebPlatform {
         warn.forget();
         Ok(Self {
             unsaved,
-            project: Rc::new(RefCell::new(None)),
+            project: Rc::new(RefCell::new(ProjectDestinations::default())),
         })
     }
 }
@@ -166,15 +169,15 @@ impl Platform for WebPlatform {
     }
 
     fn save_project(&self, save: ProjectSave, bytes: Vec<u8>, reply: Reply) {
+        let document = save.document();
         let suggested = match &save {
-            ProjectSave::Save { suggested_name } | ProjectSave::SaveAs { suggested_name } => {
-                suggested_name.clone()
-            }
+            ProjectSave::Save { suggested_name, .. }
+            | ProjectSave::SaveAs { suggested_name, .. } => suggested_name.clone(),
         };
         let overwrite = matches!(save, ProjectSave::Save { .. });
         let project = Rc::clone(&self.project);
         let existing = if overwrite {
-            project.borrow().clone()
+            project.borrow().destination(document).cloned()
         } else {
             None
         };
@@ -202,7 +205,7 @@ impl Platform for WebPlatform {
             {
                 PickerStore::Stored(handle) => {
                     let file_name = handle_name(&handle);
-                    *project.borrow_mut() = Some(handle);
+                    project.borrow_mut().remember(document, handle);
                     FileEvent::ProjectSaved { file_name }
                 }
                 PickerStore::Cancelled => FileEvent::Cancelled,
@@ -215,9 +218,15 @@ impl Platform for WebPlatform {
         });
     }
 
-    fn bind_opened_project(&self, _bound: bool) {
-        // The file input does not grant a writable handle, so the next Save asks again.
-        *self.project.borrow_mut() = None;
+    fn bind_opened_project(&self, document: DocumentId, bound: bool) {
+        // The file input does not grant a writable handle. Registering the
+        // document anyway lets a later save keep the handle the user picks.
+        // A project open does not take another document's handle.
+        self.project.borrow_mut().bind(document, bound);
+    }
+
+    fn release_document(&self, document: DocumentId) {
+        self.project.borrow_mut().release(document);
     }
 
     fn set_unsaved(&self, unsaved: bool) {

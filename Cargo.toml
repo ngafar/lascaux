@@ -4,6 +4,7 @@ members = [
     "crates/lascaux-core",
     "crates/lascaux-engine",
     "crates/lascaux-generate",
+    "crates/lascaux-studio",
     "crates/lascaux-ui",
     "apps/lascaux",
     "apps/lascaux-cli",

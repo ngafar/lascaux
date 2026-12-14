@@ -1,7 +1,9 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, mpsc};
 
 pub use lascaux_generate::GenerationRequest;
+use lascaux_studio::DocumentId;
 
 /// Whether this shell can send a prompt to an image provider.
 pub enum GenerationAvailability {
@@ -16,13 +18,94 @@ pub(crate) struct GenerationDone {
     pub result: Result<Vec<u8>, String>,
 }
 
-/// The shell keeps the real path or browser file handle. The window only
-/// supplies the name to suggest.
+/// The shell keeps one project path or browser file handle per document.
+/// The window supplies the document and the name to suggest.
 pub enum ProjectSave {
-    /// Overwrite the shell's current project, or ask when it has none.
-    Save { suggested_name: String },
-    /// Always ask for a new file.
-    SaveAs { suggested_name: String },
+    /// Overwrite this document's project, or ask when it has none.
+    Save {
+        document: DocumentId,
+        suggested_name: String,
+    },
+    /// Always ask for a new file for this document.
+    SaveAs {
+        document: DocumentId,
+        suggested_name: String,
+    },
+}
+
+impl ProjectSave {
+    pub fn document(&self) -> DocumentId {
+        match self {
+            Self::Save { document, .. } | Self::SaveAs { document, .. } => *document,
+        }
+    }
+}
+
+/// Project destinations for the open documents.
+///
+/// `pending` is the path or handle from an open that has not been bound yet.
+/// Binding one document does not change another document's destination.
+/// A finished save records a destination only while that document is still open.
+pub struct ProjectDestinations<T> {
+    destinations: BTreeMap<u64, T>,
+    open: BTreeSet<u64>,
+    pending: Option<T>,
+}
+
+impl<T> Default for ProjectDestinations<T> {
+    fn default() -> Self {
+        Self {
+            destinations: BTreeMap::new(),
+            open: BTreeSet::new(),
+            pending: None,
+        }
+    }
+}
+
+impl<T> ProjectDestinations<T> {
+    /// Remembers the file chosen by an in-flight open.
+    pub fn remember_pending(&mut self, value: T) {
+        self.pending = Some(value);
+    }
+
+    /// Drops an in-flight open that did not become a document.
+    pub fn clear_pending(&mut self) {
+        self.pending = None;
+    }
+
+    /// `bound` stores the pending file on `document`. Otherwise that document
+    /// has no project file, and the pending file is dropped.
+    /// Either way, `document` is open and a later save may record its file.
+    pub fn bind(&mut self, document: DocumentId, bound: bool) {
+        self.open.insert(document.raw());
+        if bound {
+            if let Some(value) = self.pending.take() {
+                self.destinations.insert(document.raw(), value);
+            }
+        } else {
+            self.pending = None;
+            self.destinations.remove(&document.raw());
+        }
+    }
+
+    /// The file Save should overwrite for `document`.
+    pub fn destination(&self, document: DocumentId) -> Option<&T> {
+        self.destinations.get(&document.raw())
+    }
+
+    /// Records the file a successful save wrote for `document`.
+    /// A document that has already closed does not get the entry back.
+    pub fn remember(&mut self, document: DocumentId, value: T) {
+        if self.open.contains(&document.raw()) {
+            self.destinations.insert(document.raw(), value);
+        }
+    }
+
+    /// Forgets `document` after it closes.
+    pub fn release(&mut self, document: DocumentId) {
+        self.open.remove(&document.raw());
+        self.destinations.remove(&document.raw());
+    }
 }
 
 /// File access the desktop or browser shell supplies.
@@ -47,7 +130,11 @@ pub trait Platform {
 
     /// `bound` is true when the window installed a `.lascaux` file from the last open.
     /// `bound` is false when the window installed a PNG or a new document.
-    fn bind_opened_project(&self, bound: bool);
+    /// Either call changes only `document`'s destination.
+    fn bind_opened_project(&self, document: DocumentId, bound: bool);
+
+    /// Drops the project destination for a document that closed.
+    fn release_document(&self, _document: DocumentId) {}
 
     /// The browser shell warns before the tab closes while this is true.
     fn set_unsaved(&self, _unsaved: bool) {}

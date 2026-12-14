@@ -1,8 +1,9 @@
 //! Editor window for Lascaux.
 //!
-//! The window shows the current document. Resize, rotate, blur, layer edits, paint, selection,
-//! undo, and redo call [`Session::execute`]. New and Open replace the document and its history.
-//! The active layer belongs to the window. Choosing a layer leaves the session unchanged.
+//! The window shows one document from a [`Studio`] and can keep others open. Resize, rotate,
+//! blur, layer edits, paint, selection, undo, and redo call [`Studio::execute`] for the document
+//! on screen. New and Open add a document. Close removes one. The active layer belongs to that
+//! document. Choosing a layer leaves the session unchanged.
 //! Open, Import as Layer, Save, Save As, and Export reach files through the shell's [`Platform`].
 //! Saving a project does not add a history entry.
 
@@ -19,52 +20,62 @@ mod selection;
 mod shortcuts;
 mod toolbar;
 
+use std::collections::BTreeMap;
 use std::mem::replace;
 use std::sync::mpsc;
 
 use lascaux_engine::{
-    Command, Document, LayerId, Revision, Rgba, SelectionMode, Session, document_from_png,
+    Command, Document, LayerId, Revision, Rgba, SelectionMode, document_from_png,
     document_from_project, png_bytes, project_bytes, raster_from_png,
 };
+pub use lascaux_studio::DocumentId;
+use lascaux_studio::Studio;
 
 use canvas::Canvas;
 pub(crate) use dialogs::{Discard, Modal};
 use painting::{BrushSettings, Painting};
 pub use platform::{
-    FileEvent, GenerationAvailability, GenerationReply, GenerationRequest, Platform, ProjectSave,
-    Reply,
+    FileEvent, GenerationAvailability, GenerationReply, GenerationRequest, Platform,
+    ProjectDestinations, ProjectSave, Reply,
 };
 use selection::Selecting;
 
 const UNTITLED: &str = "untitled.png";
 
-struct LascauxApp {
-    session: Session,
-    platform: Box<dyn Platform>,
-    /// Name shown in the window. A project name when one is open, otherwise the PNG name.
+/// File name, saved revision, and the layer being edited for one open document.
+///
+/// Every open document has one of these, whether or not it is on screen.
+struct DocumentContext {
     file_name: String,
     export_name: String,
-    /// File name of the open project, when the last confirmed project save or open set one.
     project_name: Option<String>,
     /// Revision last opened, created, or written by a confirmed project save.
-    /// Export does not change it. Any other revision is unsaved.
     saved: Revision,
     status: String,
-    /// Layer the window is editing. Not stored in the document.
     active: LayerId,
-    /// Name typed for [`Self::active`], kept until Enter or until the field loses focus.
     name_draft: Option<String>,
-    /// Opacity slider value while it is being edited. The document changes on release.
     opacity_draft: Option<f32>,
+}
+
+struct LascauxApp {
+    /// Open editing sessions. `document_id` is the one on screen.
+    studio: Studio,
+    document_id: Option<DocumentId>,
+    /// One context per open document. Visibility does not change the shape.
+    contexts: BTreeMap<DocumentId, DocumentContext>,
+    /// Zoom, pan, and textures for each open document. The tool is `tool`.
+    views: BTreeMap<DocumentId, Canvas>,
+    platform: Box<dyn Platform>,
+    /// The tool the artist is holding. It is not stored on a canvas.
+    tool: canvas::Tool,
+    /// Status when no document is open, such as a result for a document that closed.
+    window_status: String,
     brush: BrushSettings,
     painting: Painting,
     selection_mode: SelectionMode,
     selecting: Selecting,
-    canvas: Canvas,
     file_task: Option<FileTask>,
     modal: Modal,
-    /// Changes when the window installs a different document. Edits keep it.
-    document_epoch: u64,
     next_generation: u64,
     generate: generate::GenerateUi,
     ctx: egui::Context,
@@ -78,37 +89,62 @@ struct LascauxApp {
 /// The platform request whose [`Reply`] has not arrived. At most one at a time.
 enum FileTask {
     Opening,
-    Importing,
-    Exporting,
-    Saving { revision: Revision },
+    Importing {
+        document: DocumentId,
+    },
+    Exporting {
+        document: DocumentId,
+    },
+    Saving {
+        document: DocumentId,
+        revision: Revision,
+    },
 }
 
 impl LascauxApp {
     fn new(platform: Box<dyn Platform>, ctx: egui::Context) -> Self {
-        let session = Session::new(startup_document());
+        let mut studio = Studio::new();
+        let document_id = studio.open(startup_document());
+        let session = studio
+            .session(document_id)
+            .expect("the window document is open");
         let saved = session.revision();
         let active = top_layer(session.document());
         let (sender, events) = mpsc::channel();
         let (gen_sender, gen_events) = mpsc::channel();
+        let mut contexts = BTreeMap::new();
+        contexts.insert(
+            document_id,
+            DocumentContext {
+                file_name: UNTITLED.to_string(),
+                export_name: UNTITLED.to_string(),
+                project_name: None,
+                saved,
+                status: String::new(),
+                active,
+                name_draft: None,
+                opacity_draft: None,
+            },
+        );
+        let mut views = BTreeMap::new();
+        views.insert(document_id, Canvas::new());
+        // The startup document has no file yet. It still has to be registered
+        // so the first successful save can keep its destination.
+        platform.bind_opened_project(document_id, false);
         Self {
-            session,
+            studio,
+            document_id: Some(document_id),
+            contexts,
+            views,
             platform,
-            file_name: UNTITLED.to_string(),
-            export_name: UNTITLED.to_string(),
-            project_name: None,
-            saved,
-            status: String::new(),
-            active,
-            name_draft: None,
-            opacity_draft: None,
+            tool: canvas::Tool::default(),
+            window_status: String::new(),
             brush: BrushSettings::default(),
             painting: Painting::new(),
             selection_mode: SelectionMode::Replace,
             selecting: Selecting::new(),
-            canvas: Canvas::new(),
             file_task: None,
             modal: Modal::None,
-            document_epoch: 1,
             next_generation: 1,
             generate: generate::GenerateUi::new(),
             ctx,
@@ -120,8 +156,141 @@ impl LascauxApp {
         }
     }
 
+    fn context(&self) -> &DocumentContext {
+        let id = self.document_id.expect("a document is open");
+        self.contexts
+            .get(&id)
+            .expect("an open document keeps its context")
+    }
+
+    fn context_mut(&mut self) -> &mut DocumentContext {
+        let id = self.document_id.expect("a document is open");
+        self.contexts
+            .get_mut(&id)
+            .expect("an open document keeps its context")
+    }
+
+    fn context_for_mut(&mut self, id: DocumentId) -> Option<&mut DocumentContext> {
+        if self.studio.is_open(id) {
+            self.contexts.get_mut(&id)
+        } else {
+            None
+        }
+    }
+
+    fn view_mut(&mut self) -> &mut Canvas {
+        let id = self.document_id.expect("a document is open");
+        self.views
+            .get_mut(&id)
+            .expect("an open document keeps its view")
+    }
+
+    #[cfg(test)]
+    fn view(&self) -> &Canvas {
+        let id = self.document_id.expect("a document is open");
+        self.views
+            .get(&id)
+            .expect("an open document keeps its view")
+    }
+
+    pub(crate) fn file_name(&self) -> &str {
+        self.context().file_name.as_str()
+    }
+
+    pub(crate) fn status(&self) -> &str {
+        if self.document_id.is_some() {
+            self.context().status.as_str()
+        } else {
+            self.window_status.as_str()
+        }
+    }
+
+    pub(crate) fn active(&self) -> LayerId {
+        self.context().active
+    }
+
+    #[cfg(test)]
+    fn export_name(&self) -> &str {
+        self.context().export_name.as_str()
+    }
+
+    #[cfg(test)]
+    fn project_name(&self) -> Option<&str> {
+        self.context().project_name.as_deref()
+    }
+
+    pub(crate) fn tool(&self) -> canvas::Tool {
+        self.tool
+    }
+
+    fn set_focused_status(&mut self, status: String) {
+        if let Some(id) = self.document_id
+            && let Some(context) = self.contexts.get_mut(&id)
+        {
+            context.status = status;
+        } else {
+            self.window_status = status;
+        }
+    }
+
+    fn clear_focused_status(&mut self) {
+        self.set_focused_status(String::new());
+    }
+
+    fn set_context_status(&mut self, id: DocumentId, status: String) {
+        if let Some(context) = self.contexts.get_mut(&id) {
+            context.status = status;
+        } else if self.document_id.is_none() {
+            self.window_status = status;
+        }
+    }
+
+    fn session(&self) -> &lascaux_engine::Session {
+        let id = self.document_id.expect("a document is open");
+        self.studio
+            .session(id)
+            .expect("the window document is open")
+    }
+
+    pub(crate) fn show_actual_size(&mut self) {
+        if self.document_id.is_none() {
+            return;
+        }
+        let width = self.session().document().width();
+        let height = self.session().document().height();
+        self.view_mut().actual_size(width, height);
+    }
+
     fn unsaved(&self) -> bool {
-        self.session.revision() != self.saved
+        self.document_id
+            .is_some_and(|id| self.document_is_unsaved(id))
+    }
+
+    fn document_is_unsaved(&self, id: DocumentId) -> bool {
+        let Some(context) = self.contexts.get(&id) else {
+            return false;
+        };
+        self.studio
+            .session(id)
+            .is_ok_and(|session| session.revision() != context.saved)
+    }
+
+    fn unsaved_names(&self) -> Vec<String> {
+        self.studio
+            .documents()
+            .filter(|id| self.document_is_unsaved(*id))
+            .filter_map(|id| {
+                self.contexts
+                    .get(&id)
+                    .map(|context| context.file_name.clone())
+            })
+            .collect()
+    }
+
+    fn any_unsaved(&self) -> bool {
+        self.studio
+            .documents()
+            .any(|id| self.document_is_unsaved(id))
     }
 
     fn file_menu_enabled(&self) -> bool {
@@ -158,86 +327,106 @@ impl LascauxApp {
     }
 
     fn execute(&mut self, command: Command) {
+        let Some(id) = self.document_id else {
+            return;
+        };
         self.cancel_gestures();
-        match self.session.execute(command) {
+        match self.studio.execute(id, command) {
             Ok(()) => {
-                self.status.clear();
+                self.context_mut().status.clear();
                 self.ensure_active();
             }
-            Err(error) => self.status = error.to_string(),
+            Err(error) => self.context_mut().status = error.to_string(),
         }
     }
 
     fn ensure_active(&mut self) {
-        if self
-            .session
+        let id = self.document_id.expect("a document is open");
+        let active = self.contexts[&id].active;
+        let still_there = self
+            .studio
+            .session(id)
+            .expect("the window document is open")
             .document()
             .layer_ids()
-            .any(|id| id == self.active)
-        {
+            .any(|layer| layer == active);
+        if still_there {
             return;
         }
-        self.active = top_layer(self.session.document());
-        self.clear_drafts();
+        let top = top_layer(
+            self.studio
+                .session(id)
+                .expect("the window document is open")
+                .document(),
+        );
+        let context = self.contexts.get_mut(&id).expect("context");
+        context.active = top;
+        context.name_draft = None;
+        context.opacity_draft = None;
     }
 
     fn clear_drafts(&mut self) {
-        self.name_draft = None;
-        self.opacity_draft = None;
+        self.context_mut().name_draft = None;
+        self.context_mut().opacity_draft = None;
     }
 
     fn select_layer(&mut self, id: LayerId) {
-        if !self.session.document().layer_ids().any(|layer| layer == id) {
+        if !self
+            .session()
+            .document()
+            .layer_ids()
+            .any(|layer| layer == id)
+        {
             return;
         }
-        if self.active != id {
+        if self.context().active != id {
             self.clear_drafts();
             self.cancel_gestures();
-            self.active = id;
+            self.context_mut().active = id;
         }
     }
 
     fn select_tool(&mut self, tool: canvas::Tool) {
-        if self.canvas.tool() != tool {
+        if self.tool != tool {
             self.cancel_gestures();
         }
-        self.canvas.set_tool(tool);
+        self.tool = tool;
     }
 
     fn add_layer(&mut self) {
-        let before: Vec<LayerId> = self.session.document().layer_ids().collect();
+        let before: Vec<LayerId> = self.session().document().layer_ids().collect();
         self.clear_drafts();
         self.execute(Command::AddLayer);
         let Some(added) = self
-            .session
+            .session()
             .document()
             .layer_ids()
             .find(|id| !before.contains(id))
         else {
             return;
         };
-        self.active = added;
+        self.context_mut().active = added;
     }
 
     fn duplicate_layer(&mut self) {
-        let source = self.active;
-        let before: Vec<LayerId> = self.session.document().layer_ids().collect();
+        let source = self.context().active;
+        let before: Vec<LayerId> = self.session().document().layer_ids().collect();
         self.clear_drafts();
         self.execute(Command::DuplicateLayer { id: source });
         let Some(added) = self
-            .session
+            .session()
             .document()
             .layer_ids()
             .find(|id| !before.contains(id))
         else {
             return;
         };
-        self.active = added;
+        self.context_mut().active = added;
     }
 
     fn delete_layer(&mut self) {
-        let id = self.active;
-        let ids: Vec<LayerId> = self.session.document().layer_ids().collect();
+        let id = self.context().active;
+        let ids: Vec<LayerId> = self.session().document().layer_ids().collect();
         let successor = ids.iter().position(|layer| *layer == id).and_then(|index| {
             ids.get(index + 1).copied().or_else(|| {
                 index
@@ -247,16 +436,21 @@ impl LascauxApp {
         });
         self.clear_drafts();
         self.execute(Command::DeleteLayer { id });
-        if self.session.document().layer_ids().any(|layer| layer == id) {
+        if self
+            .session()
+            .document()
+            .layer_ids()
+            .any(|layer| layer == id)
+        {
             return;
         }
         if let Some(successor) = successor {
-            self.active = successor;
+            self.context_mut().active = successor;
         }
     }
 
     fn rename_layer(&mut self, id: LayerId, name: String) {
-        let Ok(current) = self.session.document().layer_name(id) else {
+        let Ok(current) = self.session().document().layer_name(id) else {
             return;
         };
         if name == current {
@@ -268,7 +462,7 @@ impl LascauxApp {
     }
 
     fn move_layer(&mut self, id: LayerId, delta: i32) {
-        let ids: Vec<LayerId> = self.session.document().layer_ids().collect();
+        let ids: Vec<LayerId> = self.session().document().layer_ids().collect();
         let Some(index) = ids.iter().position(|layer| *layer == id) else {
             return;
         };
@@ -292,17 +486,22 @@ impl LascauxApp {
     }
 
     fn set_layer_opacity(&mut self, opacity: f32) {
-        let id = self.active;
+        let id = self.context().active;
         self.execute(Command::SetLayerOpacity { id, opacity });
     }
 
     fn new_document(&mut self) {
-        let document = self.session.document();
-        self.modal = Modal::NewDocument {
-            width_text: document.width().to_string(),
-            height_text: document.height().to_string(),
+        let (width, height) = if self.document_id.is_some() {
+            let document = self.session().document();
+            (document.width(), document.height())
+        } else {
+            (256, 256)
         };
-        self.status.clear();
+        self.modal = Modal::NewDocument {
+            width_text: width.to_string(),
+            height_text: height.to_string(),
+        };
+        self.clear_focused_status();
     }
 
     fn create_document(&mut self) {
@@ -316,30 +515,36 @@ impl LascauxApp {
         let (width, height) = match parse_size(width_text, height_text) {
             Ok(size) => size,
             Err(message) => {
-                self.status = message.to_string();
+                self.set_focused_status(message.to_string());
                 return;
             }
         };
         match Document::new(width, height) {
-            Ok(document) => self.offer(document, UNTITLED.to_string(), false),
-            Err(error) => self.status = error.to_string(),
+            Ok(document) => self.install(document, UNTITLED.to_string(), false),
+            Err(error) => self.set_focused_status(error.to_string()),
         }
     }
 
     fn open_resize(&mut self) {
-        let document = self.session.document();
+        if self.document_id.is_none() {
+            return;
+        }
+        let document = self.session().document();
         self.modal = Modal::Resize {
             width_text: document.width().to_string(),
             height_text: document.height().to_string(),
         };
-        self.status.clear();
+        self.clear_focused_status();
     }
 
     fn open_blur(&mut self) {
+        if self.document_id.is_none() {
+            return;
+        }
         self.modal = Modal::Blur {
             radius_text: "1".to_string(),
         };
-        self.status.clear();
+        self.clear_focused_status();
     }
 
     fn confirm_resize(&mut self) {
@@ -352,7 +557,7 @@ impl LascauxApp {
         };
         match parsed {
             Ok((width, height)) => self.finish_edit(Command::Resize { width, height }),
-            Err(message) => self.status = message.to_string(),
+            Err(message) => self.set_focused_status(message.to_string()),
         }
     }
 
@@ -363,20 +568,24 @@ impl LascauxApp {
         };
         match parsed {
             Ok(radius) => self.finish_edit(Command::GaussianBlur { radius }),
-            Err(_) => self.status = "blur radius must be a number".to_string(),
+            Err(_) => self.set_focused_status("blur radius must be a number".to_string()),
         }
     }
 
     fn finish_edit(&mut self, command: Command) {
+        if self.document_id.is_none() {
+            self.modal = Modal::None;
+            return;
+        }
         self.execute(command);
-        if self.status.is_empty() {
+        if self.context().status.is_empty() {
             self.modal = Modal::None;
         }
     }
 
     fn cancel_resize_or_blur(&mut self) {
         self.modal = Modal::None;
-        self.status.clear();
+        self.clear_focused_status();
     }
 
     fn open(&mut self) {
@@ -385,38 +594,53 @@ impl LascauxApp {
     }
 
     fn import_layer(&mut self) {
-        self.file_task = Some(FileTask::Importing);
+        let Some(document) = self.document_id else {
+            return;
+        };
+        self.file_task = Some(FileTask::Importing { document });
         self.platform.import_png(self.reply());
     }
 
     fn save(&mut self, save_as: bool) {
-        match project_bytes(self.session.document()) {
+        let Some(document) = self.document_id else {
+            return;
+        };
+        match project_bytes(self.session().document()) {
             Ok(bytes) => {
-                let revision = self.session.revision();
-                let suggested_name = self
+                let revision = self.session().revision();
+                let suggested_name = self.contexts[&document]
                     .project_name
                     .clone()
-                    .unwrap_or_else(|| lascaux_name_for(&self.export_name));
-                self.file_task = Some(FileTask::Saving { revision });
+                    .unwrap_or_else(|| lascaux_name_for(&self.contexts[&document].export_name));
+                self.file_task = Some(FileTask::Saving { document, revision });
                 let save = if save_as {
-                    ProjectSave::SaveAs { suggested_name }
+                    ProjectSave::SaveAs {
+                        document,
+                        suggested_name,
+                    }
                 } else {
-                    ProjectSave::Save { suggested_name }
+                    ProjectSave::Save {
+                        document,
+                        suggested_name,
+                    }
                 };
                 self.platform.save_project(save, bytes, self.reply());
             }
-            Err(error) => self.status = error.to_string(),
+            Err(error) => self.context_mut().status = error.to_string(),
         }
     }
 
     fn export(&mut self) {
-        match png_bytes(self.session.document()) {
+        let Some(document) = self.document_id else {
+            return;
+        };
+        match png_bytes(self.session().document()) {
             Ok(bytes) => {
-                self.file_task = Some(FileTask::Exporting);
+                self.file_task = Some(FileTask::Exporting { document });
                 self.platform
-                    .export_png(self.export_name.clone(), bytes, self.reply());
+                    .export_png(self.context().export_name.clone(), bytes, self.reply());
             }
-            Err(error) => self.status = error.to_string(),
+            Err(error) => self.context_mut().status = error.to_string(),
         }
     }
 
@@ -442,56 +666,111 @@ impl LascauxApp {
             (FileTask::Opening, FileEvent::Opened { file_name, bytes }) => {
                 self.open_bytes(file_name, &bytes);
             }
-            (FileTask::Importing, FileEvent::Opened { file_name, bytes }) => {
-                self.import_opened(&file_name, &bytes);
+            (FileTask::Opening, FileEvent::Cancelled) => self.clear_focused_status(),
+            (FileTask::Opening, FileEvent::Failed(message)) => self.set_focused_status(message),
+            (FileTask::Importing { document }, FileEvent::Opened { file_name, bytes }) => {
+                self.import_into(document, &file_name, &bytes);
             }
-            (FileTask::Importing, FileEvent::Cancelled) => self.status.clear(),
-            (FileTask::Exporting, FileEvent::Exported { file_name }) => {
-                self.export_name = file_name.clone();
-                if self.project_name.is_none() {
-                    self.file_name = file_name;
-                }
+            (FileTask::Importing { document }, FileEvent::Cancelled) => {
+                self.set_status(document, String::new());
             }
-            (FileTask::Saving { revision }, FileEvent::ProjectSaved { file_name }) => {
-                self.saved = revision;
-                if self.session.revision() == revision {
-                    self.status.clear();
-                } else {
-                    self.status = format!("saved {file_name}. Newer edits are still unsaved.");
-                }
-                if self.export_name == UNTITLED {
-                    self.export_name = png_name_for(&file_name);
-                }
-                self.project_name = Some(file_name.clone());
-                self.file_name = file_name;
+            (FileTask::Exporting { document }, FileEvent::Exported { file_name }) => {
+                self.note_export(document, file_name);
             }
-            (_, FileEvent::DownloadStarted { file_name }) => {
-                self.status = format!(
-                    "{file_name} was downloaded. The document stays unsaved until that file is kept."
+            (FileTask::Saving { document, revision }, FileEvent::ProjectSaved { file_name }) => {
+                self.note_save(document, revision, file_name);
+            }
+            (
+                FileTask::Importing { document } | FileTask::Exporting { document },
+                FileEvent::DownloadStarted { file_name },
+            )
+            | (FileTask::Saving { document, .. }, FileEvent::DownloadStarted { file_name }) => {
+                self.set_status(
+                    document,
+                    format!(
+                        "{file_name} was downloaded. The document stays unsaved until that file is kept."
+                    ),
                 );
             }
-            (_, FileEvent::Failed(message)) => self.status = message,
+            (
+                FileTask::Importing { document } | FileTask::Exporting { document },
+                FileEvent::Failed(message),
+            )
+            | (FileTask::Saving { document, .. }, FileEvent::Failed(message)) => {
+                self.set_status(document, message);
+            }
             _ => {}
         }
     }
 
-    fn import_opened(&mut self, file_name: &str, bytes: &[u8]) {
+    fn set_status(&mut self, id: DocumentId, status: String) {
+        self.set_context_status(id, status);
+    }
+
+    fn note_export(&mut self, id: DocumentId, file_name: String) {
+        let Some(context) = self.context_for_mut(id) else {
+            return;
+        };
+        context.export_name = file_name.clone();
+        if context.project_name.is_none() {
+            context.file_name = file_name;
+        }
+    }
+
+    fn note_save(&mut self, id: DocumentId, revision: Revision, file_name: String) {
+        let current = self.studio.session(id).map(|session| session.revision());
+        let Some(context) = self.context_for_mut(id) else {
+            return;
+        };
+        context.status = if current == Ok(revision) {
+            String::new()
+        } else {
+            format!("saved {file_name}. Newer edits are still unsaved.")
+        };
+        if context.export_name == UNTITLED {
+            context.export_name = png_name_for(&file_name);
+        }
+        context.project_name = Some(file_name.clone());
+        context.file_name = file_name;
+        context.saved = revision;
+    }
+
+    fn import_into(&mut self, id: DocumentId, file_name: &str, bytes: &[u8]) {
+        if !self.studio.is_open(id) {
+            return;
+        }
         let (width, height, pixels) = match raster_from_png(bytes) {
             Ok(decoded) => decoded,
             Err(error) => {
-                self.status = format!("could not import {file_name}: {error}");
+                self.set_status(id, format!("could not import {file_name}: {error}"));
                 return;
             }
         };
-        let name = imported_layer_name(file_name, self.session.document().layer_ids().count());
-        let above = self.active;
-        let before: Vec<LayerId> = self.session.document().layer_ids().collect();
+        let layer_count = self
+            .studio
+            .session(id)
+            .expect("the targeted document is open")
+            .document()
+            .layer_ids()
+            .count();
+        let name = imported_layer_name(file_name, layer_count);
+        let above = self
+            .contexts
+            .get(&id)
+            .expect("an open document keeps its context")
+            .active;
+        let before: Vec<LayerId> = self
+            .studio
+            .session(id)
+            .expect("the targeted document is open")
+            .document()
+            .layer_ids()
+            .collect();
         let pixels = pixels
             .into_iter()
             .map(|pixel| [pixel.r, pixel.g, pixel.b, pixel.a])
             .collect();
-        self.clear_drafts();
-        self.execute(Command::InsertRasterLayer {
+        let command = Command::InsertRasterLayer {
             above,
             x: 0,
             y: 0,
@@ -499,71 +778,173 @@ impl LascauxApp {
             height,
             pixels,
             name,
-        });
+        };
+        if self.document_id == Some(id) {
+            self.clear_drafts();
+        }
+        if let Err(error) = self.studio.execute(id, command) {
+            self.set_status(id, error.to_string());
+            return;
+        }
         let Some(added) = self
-            .session
+            .studio
+            .session(id)
+            .expect("the targeted document is open")
             .document()
             .layer_ids()
-            .find(|id| !before.contains(id))
+            .find(|layer| !before.contains(layer))
         else {
             return;
         };
-        self.active = added;
+        if let Some(context) = self.contexts.get_mut(&id) {
+            context.active = added;
+            context.status.clear();
+        }
     }
 
     fn open_bytes(&mut self, file_name: String, bytes: &[u8]) {
         if is_png(bytes) {
             match document_from_png(bytes) {
-                Ok(document) => self.offer(document, file_name, false),
-                Err(error) => self.status = format!("could not open {file_name}: {error}"),
+                Ok(document) => self.install(document, file_name, false),
+                Err(error) => {
+                    self.set_focused_status(format!("could not open {file_name}: {error}"))
+                }
             }
             return;
         }
         if is_zip(bytes) || has_extension(&file_name, "lascaux") {
             match document_from_project(bytes) {
-                Ok(document) => self.offer(document, file_name, true),
-                Err(error) => self.status = format!("could not open {file_name}: {error}"),
+                Ok(document) => self.install(document, file_name, true),
+                Err(error) => {
+                    self.set_focused_status(format!("could not open {file_name}: {error}"))
+                }
             }
             return;
         }
         match document_from_png(bytes) {
-            Ok(document) => self.offer(document, file_name, false),
-            Err(error) => self.status = format!("could not open {file_name}: {error}"),
+            Ok(document) => self.install(document, file_name, false),
+            Err(error) => self.set_focused_status(format!("could not open {file_name}: {error}")),
         }
     }
 
-    /// Installs `document`, or asks first when that would discard unsaved edits.
-    fn offer(&mut self, document: Document, file_name: String, project: bool) {
-        if self.unsaved() {
-            self.modal = Modal::ConfirmDiscard(Discard::Replace {
-                document,
-                file_name,
-                project,
-            });
-        } else {
-            self.modal = Modal::None;
-            self.install(document, file_name, project);
-        }
-    }
-
+    /// Adds `document` and shows it. Other open documents stay open.
     fn install(&mut self, document: Document, file_name: String, project: bool) {
-        self.document_epoch = self.document_epoch.wrapping_add(1);
-        self.session.replace_document(document);
-        self.active = top_layer(self.session.document());
-        self.clear_drafts();
         self.cancel_gestures();
-        self.saved = self.session.revision();
-        if project {
-            self.project_name = Some(file_name.clone());
-            self.export_name = png_name_for(&file_name);
+        self.release_focused_presentation();
+        let id = self.studio.open(document);
+        let session = self.studio.session(id).expect("the new document is open");
+        let saved = session.revision();
+        let active = top_layer(session.document());
+        let (project_name, export_name) = if project {
+            (Some(file_name.clone()), png_name_for(&file_name))
         } else {
-            self.project_name = None;
-            self.export_name = file_name.clone();
+            (None, file_name.clone())
+        };
+        self.contexts.insert(
+            id,
+            DocumentContext {
+                file_name,
+                export_name,
+                project_name,
+                saved,
+                status: String::new(),
+                active,
+                name_draft: None,
+                opacity_draft: None,
+            },
+        );
+        let mut canvas = Canvas::new();
+        canvas.fit();
+        self.views.insert(id, canvas);
+        self.document_id = Some(id);
+        self.modal = Modal::None;
+        self.platform.bind_opened_project(id, project);
+    }
+
+    fn release_focused_presentation(&mut self) {
+        let Some(id) = self.document_id else {
+            return;
+        };
+        if let Some(view) = self.views.get_mut(&id) {
+            view.release_presentation();
         }
-        self.file_name = file_name;
-        self.status.clear();
-        self.canvas.fit();
-        self.platform.bind_opened_project(project);
+    }
+
+    pub(crate) fn switch_to(&mut self, id: DocumentId) {
+        if self.document_id == Some(id) || !self.studio.is_open(id) {
+            return;
+        }
+        // A dialog belongs to the document on screen. Leave it there.
+        if !matches!(self.modal, Modal::None) {
+            return;
+        }
+        self.cancel_gestures();
+        self.release_focused_presentation();
+        self.studio.switch(id).expect("the document is open");
+        self.document_id = Some(id);
+    }
+
+    pub(crate) fn close_document(&mut self) {
+        if self.document_id.is_none() || !matches!(self.modal, Modal::None) {
+            return;
+        }
+        if self.unsaved() {
+            self.modal = Modal::ConfirmDiscard(Discard::CloseDocument);
+        } else {
+            self.close_active();
+        }
+    }
+
+    fn close_active(&mut self) {
+        let Some(id) = self.document_id else {
+            return;
+        };
+        self.cancel_gestures();
+        self.studio.close(id).expect("the window document is open");
+        self.contexts.remove(&id);
+        self.views.remove(&id);
+        self.platform.release_document(id);
+        self.document_id = self.studio.active();
+        self.window_status.clear();
+    }
+
+    fn tab_label(&self, id: DocumentId) -> String {
+        let context = self
+            .contexts
+            .get(&id)
+            .expect("an open document keeps its name");
+        let revision = self
+            .studio
+            .session(id)
+            .expect("the document is open")
+            .revision();
+        let star = if revision != context.saved { "*" } else { "" };
+        format!("{}{star}", context.file_name)
+    }
+
+    pub(crate) fn discard_prompt(&self) -> String {
+        let Modal::ConfirmDiscard(discard) = &self.modal else {
+            return "Discard unsaved changes?".to_string();
+        };
+        match discard {
+            Discard::CloseDocument => {
+                let name = self
+                    .document_id
+                    .and_then(|id| self.contexts.get(&id))
+                    .map(|context| context.file_name.as_str())
+                    .unwrap_or("this document");
+                format!("Discard unsaved changes to {name}?")
+            }
+            Discard::Close => match self.unsaved_names().as_slice() {
+                [] => "Discard unsaved changes?".to_string(),
+                [name] => format!("Discard unsaved changes to {name}?"),
+                names => format!(
+                    "Discard unsaved changes to {} documents ({})?",
+                    names.len(),
+                    names.join(", ")
+                ),
+            },
+        }
     }
 
     fn confirm_discard(&mut self) {
@@ -571,11 +952,7 @@ impl LascauxApp {
             return;
         };
         match discard {
-            Discard::Replace {
-                document,
-                file_name,
-                project,
-            } => self.install(document, file_name, project),
+            Discard::CloseDocument => self.close_active(),
             Discard::Close => {
                 self.close_confirmed = true;
                 self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -590,7 +967,7 @@ impl LascauxApp {
     /// Keeps the window open and asks first when closing would discard unsaved edits.
     fn guard_close(&mut self, ctx: &egui::Context) {
         let close_requested = ctx.input(|input| input.viewport().close_requested());
-        if close_requested && self.unsaved() && !self.close_confirmed {
+        if close_requested && self.any_unsaved() && !self.close_confirmed {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.modal = Modal::ConfirmDiscard(Discard::Close);
         }
@@ -602,6 +979,7 @@ impl LascauxApp {
         self.receive_generation();
         self.guard_close(ui.ctx());
         egui::Panel::top("menu").show(ui, |ui| menu::show(self, ui));
+        egui::Panel::top("tabs").show(ui, |ui| show_tabs(self, ui));
         if let Some(action) = self.pressed_action(ui.ctx()) {
             self.perform(action);
         }
@@ -626,7 +1004,7 @@ impl LascauxApp {
         dialogs::show(self, ui.ctx());
         generate::show(self, ui.ctx());
         self.commit_held_generation();
-        self.platform.set_unsaved(self.unsaved());
+        self.platform.set_unsaved(self.any_unsaved());
     }
 
     fn pressed_action(&self, ctx: &egui::Context) -> Option<shortcuts::Action> {
@@ -648,14 +1026,28 @@ impl LascauxApp {
             | shortcuts::Action::SaveAs => {}
             shortcuts::Action::Undo => self.undo(),
             shortcuts::Action::Redo => self.redo(),
-            shortcuts::Action::FitOnScreen => self.canvas.fit(),
-            shortcuts::Action::ActualSize => self.canvas.actual_size(self.session.document()),
+            shortcuts::Action::FitOnScreen if self.document_id.is_some() => self.view_mut().fit(),
+            shortcuts::Action::FitOnScreen => {}
+            shortcuts::Action::ActualSize => self.show_actual_size(),
             shortcuts::Action::SelectTool(tool) => self.select_tool(tool),
             shortcuts::Action::SelectAll => self.select_all(),
             shortcuts::Action::Deselect => self.deselect(),
             shortcuts::Action::InvertSelection => self.invert_selection(),
         }
     }
+}
+
+fn show_tabs(app: &mut LascauxApp, ui: &mut egui::Ui) {
+    ui.horizontal_wrapped(|ui| {
+        let ids: Vec<_> = app.studio.documents().collect();
+        for id in ids {
+            let label = app.tab_label(id);
+            let selected = app.document_id == Some(id);
+            if ui.selectable_label(selected, label).clicked() {
+                app.switch_to(id);
+            }
+        }
+    });
 }
 
 fn theme(ctx: &egui::Context) {
@@ -908,7 +1300,7 @@ mod tests {
                 .push(Request::Save { save, bytes, reply });
         }
 
-        fn bind_opened_project(&self, _bound: bool) {
+        fn bind_opened_project(&self, _document: super::DocumentId, _bound: bool) {
             self.bind_count.set(self.bind_count.get() + 1);
         }
 
@@ -996,7 +1388,7 @@ mod tests {
     }
 
     fn canvas_size(app: &LascauxApp) -> (u32, u32) {
-        let document = app.session.document();
+        let document = app.session().document();
         (document.width(), document.height())
     }
 
@@ -1010,7 +1402,7 @@ mod tests {
     }
 
     fn current(app: &LascauxApp) -> (u32, u32, Vec<u8>) {
-        snapshot(app.session.document())
+        snapshot(app.session().document())
     }
 
     fn photo() -> Document {
@@ -1094,7 +1486,7 @@ mod tests {
         input.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size));
         let ctx = app.ctx.clone();
         let mut output = ctx.run_ui(input, |ui| app.show(ui));
-        let document_texture = app.canvas.document_texture();
+        let document_texture = app.view_mut().document_texture();
         let uploads = output
             .textures_delta
             .set
@@ -1129,7 +1521,7 @@ mod tests {
         };
         let ctx = app.ctx.clone();
         let mut output = ctx.run_ui(input, |ui| app.show(ui));
-        let document_texture = app.canvas.document_texture();
+        let document_texture = app.view_mut().document_texture();
         let deltas = output
             .textures_delta
             .set
@@ -1196,8 +1588,11 @@ mod tests {
     }
 
     fn placement(app: &LascauxApp) -> (View, Screen) {
-        let view = app.canvas.view(app.session.document()).unwrap();
-        (view, app.canvas.screen().unwrap())
+        let width = app.session().document().width();
+        let height = app.session().document().height();
+        let canvas = app.view();
+        let view = canvas.view(width, height).unwrap();
+        (view, canvas.screen().unwrap())
     }
 
     fn document_point(app: &LascauxApp, pos: egui::Pos2) -> egui::Pos2 {
@@ -1353,8 +1748,8 @@ mod tests {
         );
         assert_ne!(snapshot(expected.document()), snapshot(&photo()));
         assert!(app.unsaved());
-        assert_eq!(app.file_name, "photo-blur.png");
-        assert!(app.status.is_empty());
+        assert_eq!(app.file_name(), "photo-blur.png");
+        assert!(app.status().is_empty());
         frame_uploads(&mut app);
         assert!(platform.unsaved.get());
     }
@@ -1371,42 +1766,33 @@ mod tests {
         assert_eq!(current(&app), snapshot(&photo()));
 
         app.undo();
-        assert_eq!(app.status, EngineError::EmptyHistory.to_string());
+        assert_eq!(app.status(), EngineError::EmptyHistory.to_string());
         assert_eq!(current(&app), snapshot(&photo()));
         app.redo();
-        assert_eq!(app.status, EngineError::EmptyHistory.to_string());
+        assert_eq!(app.status(), EngineError::EmptyHistory.to_string());
         assert_eq!(current(&app), snapshot(&photo()));
     }
 
     #[test]
-    fn unsaved_edits_ask_before_open_replaces_them() {
+    fn open_adds_a_document_and_keeps_unsaved_edits() {
         let (mut app, platform) = app();
         app.rotate();
         let edited = current(&app);
+        let original = app.document_id.unwrap();
 
         open_with(&mut app, &platform, opened("photo.png", photo_png()));
-        assert!(matches!(
-            app.modal,
-            Modal::ConfirmDiscard(Discard::Replace { .. })
-        ));
-        assert_eq!(current(&app), edited);
-
-        app.close_modal();
-        assert!(matches!(app.modal, Modal::None));
-        assert_eq!(current(&app), edited);
-        assert!(app.unsaved());
-        assert_eq!(app.file_name, "untitled.png");
-
-        open_with(&mut app, &platform, opened("photo.png", photo_png()));
-        assert!(matches!(
-            app.modal,
-            Modal::ConfirmDiscard(Discard::Replace { .. })
-        ));
-        app.confirm_discard();
         assert!(matches!(app.modal, Modal::None));
         assert_eq!(current(&app), snapshot(&photo()));
-        assert_eq!(app.file_name, "photo.png");
+        assert_eq!(app.file_name(), "photo.png");
         assert!(!app.unsaved());
+        assert!(app.studio.is_open(original));
+
+        app.switch_to(original);
+        assert_eq!(current(&app), edited);
+        assert!(app.unsaved());
+        assert_eq!(app.file_name(), "untitled.png");
+        app.undo();
+        assert_ne!(current(&app), edited);
     }
 
     #[test]
@@ -1418,7 +1804,7 @@ mod tests {
         open_with(&mut app, &platform, opened("photo.png", photo_png()));
         assert!(matches!(app.modal, Modal::None));
         assert_eq!(current(&app), snapshot(&photo()));
-        assert_eq!(app.file_name, "photo.png");
+        assert_eq!(app.file_name(), "photo.png");
     }
 
     #[test]
@@ -1433,7 +1819,7 @@ mod tests {
         platform.take_open().send(FileEvent::Cancelled);
         app.receive_file_events();
         assert_eq!(current(&app), edited);
-        assert!(app.status.is_empty());
+        assert!(app.status().is_empty());
         assert!(matches!(app.modal, Modal::None));
         assert!(app.file_menu_enabled());
 
@@ -1442,7 +1828,7 @@ mod tests {
         drop(platform.take_open());
         app.receive_file_events();
         assert_eq!(current(&app), edited);
-        assert!(app.status.is_empty());
+        assert!(app.status().is_empty());
         assert!(matches!(app.modal, Modal::None));
         assert!(app.file_menu_enabled());
 
@@ -1459,7 +1845,7 @@ mod tests {
 
         let message = "could not read /photos/photo.png: permission denied";
         open_with(&mut app, &platform, FileEvent::Failed(message.to_string()));
-        assert_eq!(app.status, message);
+        assert_eq!(app.status(), message);
         assert_eq!(current(&app), edited);
         assert!(app.file_menu_enabled());
 
@@ -1468,15 +1854,15 @@ mod tests {
             &platform,
             opened("broken.png", b"not a png".to_vec()),
         );
-        assert!(app.status.contains("broken.png"), "{}", app.status);
+        assert!(app.status().contains("broken.png"), "{}", app.status());
         assert!(
-            app.status.contains(&PngError::MalformedBytes.to_string()),
+            app.status().contains(&PngError::MalformedBytes.to_string()),
             "{}",
-            app.status
+            app.status()
         );
         assert!(matches!(app.modal, Modal::None));
         assert_eq!(current(&app), edited);
-        assert_eq!(app.file_name, "untitled.png");
+        assert_eq!(app.file_name(), "untitled.png");
 
         app.undo();
         assert_eq!(current(&app), start);
@@ -1499,7 +1885,7 @@ mod tests {
         for (width, height) in [("0", "3"), ("many", "3"), ("9000", "9000")] {
             set_new_size(&mut app, width, height);
             app.create_document();
-            assert!(!app.status.is_empty(), "{width} x {height}");
+            assert!(!app.status().is_empty(), "{width} x {height}");
             assert!(matches!(app.modal, Modal::NewDocument { .. }));
             assert_eq!(current(&app), edited);
         }
@@ -1508,8 +1894,8 @@ mod tests {
         app.create_document();
         app.confirm_discard();
         assert_eq!(current(&app), snapshot(&Document::new(5, 2).unwrap()));
-        assert_eq!(app.file_name, "untitled.png");
-        assert!(app.status.is_empty());
+        assert_eq!(app.file_name(), "untitled.png");
+        assert!(app.status().is_empty());
         assert!(!app.unsaved());
         app.open_resize();
         assert!(matches!(
@@ -1519,7 +1905,7 @@ mod tests {
         app.cancel_resize_or_blur();
 
         app.undo();
-        assert_eq!(app.status, EngineError::EmptyHistory.to_string());
+        assert_eq!(app.status(), EngineError::EmptyHistory.to_string());
         assert_eq!(current(&app), snapshot(&Document::new(5, 2).unwrap()));
     }
 
@@ -1534,8 +1920,8 @@ mod tests {
         reply.send(FileEvent::Failed(message.to_string()));
         app.receive_file_events();
         assert!(app.unsaved());
-        assert_eq!(app.status, message);
-        assert_eq!(app.file_name, "untitled.png");
+        assert_eq!(app.status(), message);
+        assert_eq!(app.file_name(), "untitled.png");
         assert!(app.file_menu_enabled());
 
         app.export();
@@ -1551,7 +1937,7 @@ mod tests {
         flat.rotate();
         confirm_export(&mut flat, &platform, "flat.png");
         assert!(flat.unsaved());
-        assert_eq!(flat.file_name, "flat.png");
+        assert_eq!(flat.file_name(), "flat.png");
         flat.undo();
         assert!(!flat.unsaved());
 
@@ -1559,25 +1945,34 @@ mod tests {
         stacked.add_layer();
         confirm_export(&mut stacked, &platform, "artwork.png");
         assert!(stacked.unsaved());
-        assert_eq!(stacked.file_name, "artwork.png");
-        assert_eq!(stacked.session.document().layer_ids().count(), 2);
+        assert_eq!(stacked.file_name(), "artwork.png");
+        assert_eq!(stacked.session().document().layer_ids().count(), 2);
         let asked = close_requested_frame(&mut stacked);
         assert!(asked.commands.contains(&egui::ViewportCommand::CancelClose));
         stacked.undo();
         assert!(!stacked.unsaved());
 
         let (mut renamed, platform) = app();
-        let id = renamed.active;
+        let id = renamed.active();
         renamed.rename_layer(id, "Sketch".into());
         confirm_export(&mut renamed, &platform, "sketch.png");
         assert!(renamed.unsaved());
-        assert_eq!(renamed.session.document().layer_name(id).unwrap(), "Sketch");
+        assert_eq!(
+            renamed.session().document().layer_name(id).unwrap(),
+            "Sketch"
+        );
 
         let (mut hidden, platform) = app();
-        hidden.set_layer_visible(hidden.active, false);
+        hidden.set_layer_visible(hidden.active(), false);
         confirm_export(&mut hidden, &platform, "hidden.png");
         assert!(hidden.unsaved());
-        assert!(!hidden.session.document().is_visible(hidden.active).unwrap());
+        assert!(
+            !hidden
+                .session()
+                .document()
+                .is_visible(hidden.active())
+                .unwrap()
+        );
 
         let (mut faded, platform) = app();
         faded.set_layer_opacity(0.4);
@@ -1585,9 +1980,9 @@ mod tests {
         assert!(faded.unsaved());
         assert_eq!(
             faded
-                .session
+                .session()
                 .document()
-                .opacity(faded.active)
+                .opacity(faded.active())
                 .unwrap()
                 .value(),
             0.4
@@ -1608,6 +2003,214 @@ mod tests {
             Some(Request::Save { save, bytes, reply }) => (save, bytes, reply),
             _ => panic!("expected a project save"),
         }
+    }
+
+    #[test]
+    fn each_save_writes_the_document_on_screen() {
+        let (mut app, platform) = app();
+        let startup = app.document_id.unwrap();
+        open_with(
+            &mut app,
+            &platform,
+            opened("painting-b.lascaux", project_bytes(&photo()).unwrap()),
+        );
+        let other = app.document_id.unwrap();
+        assert_ne!(startup, other);
+
+        app.switch_to(startup);
+        app.rotate();
+        let startup_bytes = project_bytes(app.session().document()).unwrap();
+        app.save(false);
+        let (save, bytes, reply) = take_save(&platform);
+        assert_eq!(save.document(), startup);
+        assert_eq!(bytes, startup_bytes);
+        reply.send(FileEvent::ProjectSaved {
+            file_name: "untitled.lascaux".to_string(),
+        });
+        app.receive_file_events();
+
+        app.switch_to(other);
+        app.rotate();
+        let other_bytes = project_bytes(app.session().document()).unwrap();
+        assert_ne!(startup_bytes, other_bytes);
+        app.save(false);
+        let (save, bytes, reply) = take_save(&platform);
+        assert_eq!(save.document(), other);
+        assert_eq!(bytes, other_bytes);
+        reply.send(FileEvent::ProjectSaved {
+            file_name: "painting-b.lascaux".to_string(),
+        });
+        app.receive_file_events();
+
+        app.switch_to(startup);
+        assert_eq!(app.file_name(), "untitled.lascaux");
+        assert!(!app.unsaved());
+        app.switch_to(other);
+        assert_eq!(app.file_name(), "painting-b.lascaux");
+        assert!(!app.unsaved());
+    }
+
+    #[test]
+    fn closing_the_window_names_every_unsaved_document() {
+        let (mut app, _platform) = app();
+        app.rotate();
+        app.install(
+            Document::new(2, 2).unwrap(),
+            "second.png".to_string(),
+            false,
+        );
+        app.rotate();
+        app.install(Document::new(3, 3).unwrap(), "third.png".to_string(), false);
+        app.rotate();
+        let blocked = close_requested_frame(&mut app);
+        assert!(
+            blocked
+                .commands
+                .contains(&egui::ViewportCommand::CancelClose)
+        );
+        let prompt = app.discard_prompt();
+        assert!(prompt.contains("3 documents"), "{prompt}");
+        assert!(prompt.contains("untitled.png"), "{prompt}");
+        assert!(prompt.contains("second.png"), "{prompt}");
+        assert!(prompt.contains("third.png"), "{prompt}");
+    }
+
+    #[test]
+    fn the_tool_stays_when_another_document_opens() {
+        let (mut app, _platform) = app();
+        let first = app.document_id.unwrap();
+        app.select_tool(Tool::Zoom);
+        app.install(Document::new(2, 2).unwrap(), "other.png".to_string(), false);
+        assert_eq!(app.tool(), Tool::Zoom);
+        app.switch_to(first);
+        assert_eq!(app.tool(), Tool::Zoom);
+        assert_eq!(app.file_name(), "untitled.png");
+    }
+
+    #[test]
+    fn an_empty_studio_can_create_and_open_another_document() {
+        let (mut app, platform) = app();
+        app.close_document();
+        assert!(app.document_id.is_none());
+        assert_eq!(app.studio.documents().count(), 0);
+
+        app.new_document();
+        assert!(matches!(
+            &app.modal,
+            Modal::NewDocument { width_text, height_text }
+                if width_text == "256" && height_text == "256"
+        ));
+        set_new_size(&mut app, "0", "1");
+        app.create_document();
+        assert!(app.document_id.is_none());
+        assert!(!app.status().is_empty());
+        assert!(matches!(app.modal, Modal::NewDocument { .. }));
+        set_new_size(&mut app, "4", "3");
+        app.create_document();
+        assert_eq!(app.session().document().width(), 4);
+        assert_eq!(app.session().document().height(), 3);
+        assert!(app.status().is_empty());
+
+        app.close_document();
+        app.open_blur();
+        assert!(matches!(app.modal, Modal::None));
+        app.open();
+        platform.take_open().send(FileEvent::Cancelled);
+        app.receive_file_events();
+        assert!(app.document_id.is_none());
+        assert!(app.status().is_empty());
+
+        let message = "could not read painting.png: permission denied";
+        open_with(&mut app, &platform, FileEvent::Failed(message.to_string()));
+        assert!(app.document_id.is_none());
+        assert_eq!(app.status(), message);
+
+        open_with(
+            &mut app,
+            &platform,
+            opened("broken.png", b"not a png".to_vec()),
+        );
+        assert!(app.document_id.is_none());
+        assert!(app.status().contains("could not open broken.png"));
+
+        open_with(&mut app, &platform, opened("painting.png", photo_png()));
+        assert!(app.document_id.is_some());
+        assert_eq!(app.file_name(), "painting.png");
+        assert!(app.status().is_empty());
+        assert_eq!(app.studio.documents().count(), 1);
+    }
+
+    #[test]
+    fn a_project_destination_belongs_to_one_document() {
+        let mut studio = super::Studio::new();
+        let first = studio.open(Document::new(1, 1).unwrap());
+        let second = studio.open(Document::new(1, 1).unwrap());
+        let mut destinations = super::ProjectDestinations::default();
+        destinations.remember_pending("painting-a.lascaux".to_string());
+        destinations.bind(first, true);
+        destinations.remember_pending("painting-b.lascaux".to_string());
+        destinations.bind(second, true);
+        assert_eq!(
+            destinations.destination(first).map(String::as_str),
+            Some("painting-a.lascaux")
+        );
+        assert_eq!(
+            destinations.destination(second).map(String::as_str),
+            Some("painting-b.lascaux")
+        );
+        destinations.bind(first, false);
+        assert!(destinations.destination(first).is_none());
+        assert_eq!(
+            destinations.destination(second).map(String::as_str),
+            Some("painting-b.lascaux")
+        );
+        destinations.release(second);
+        assert!(destinations.destination(second).is_none());
+        destinations.remember(second, "painting-b-again.lascaux".to_string());
+        assert!(destinations.destination(second).is_none());
+        destinations.remember(first, "painting-a-again.lascaux".to_string());
+        assert_eq!(
+            destinations.destination(first).map(String::as_str),
+            Some("painting-a-again.lascaux")
+        );
+    }
+
+    #[test]
+    fn a_startup_document_and_a_browser_project_keep_their_save_destination() {
+        let mut studio = super::Studio::new();
+        let startup = studio.open(Document::new(1, 1).unwrap());
+        let project = studio.open(Document::new(1, 1).unwrap());
+        let mut destinations = super::ProjectDestinations::default();
+
+        destinations.bind(startup, false);
+        assert!(destinations.destination(startup).is_none());
+        destinations.remember(startup, "untitled.lascaux".to_string());
+        assert_eq!(
+            destinations.destination(startup).map(String::as_str),
+            Some("untitled.lascaux")
+        );
+
+        destinations.bind(project, true);
+        assert!(destinations.destination(project).is_none());
+        destinations.remember(project, "painting.lascaux".to_string());
+        assert_eq!(
+            destinations.destination(project).map(String::as_str),
+            Some("painting.lascaux")
+        );
+
+        destinations.release(project);
+        destinations.remember(project, "painting-again.lascaux".to_string());
+        assert!(destinations.destination(project).is_none());
+        assert_eq!(
+            destinations.destination(startup).map(String::as_str),
+            Some("untitled.lascaux")
+        );
+    }
+
+    #[test]
+    fn the_startup_document_is_registered_when_the_window_opens() {
+        let (_app, platform) = app();
+        assert_eq!(platform.binds(), 1);
     }
 
     fn layered_document() -> Document {
@@ -1657,23 +2260,23 @@ mod tests {
     fn save_confirms_only_the_revision_that_was_written() {
         let (mut app, platform) = app();
         app.install(layered_document(), "artwork.png".into(), false);
-        let before = app.session.revision();
+        let before = app.session().revision();
         app.save(false);
         let (save, bytes, reply) = take_save(&platform);
         assert!(matches!(save, ProjectSave::Save { .. }));
-        assert_eq!(app.session.revision(), before);
+        assert_eq!(app.session().revision(), before);
         assert!(!app.file_menu_enabled());
 
         app.add_layer();
-        let during = app.session.revision();
+        let during = app.session().revision();
         reply.send(FileEvent::ProjectSaved {
             file_name: "artwork.lascaux".into(),
         });
         app.receive_file_events();
-        assert_eq!(app.session.revision(), during);
+        assert_eq!(app.session().revision(), during);
         assert!(app.unsaved());
-        assert_eq!(app.file_name, "artwork.lascaux");
-        assert_eq!(app.session.document().layer_ids().count(), 3);
+        assert_eq!(app.file_name(), "artwork.lascaux");
+        assert_eq!(app.session().document().layer_ids().count(), 3);
         let opened = lascaux_engine::document_from_project(&bytes).unwrap();
         assert_eq!(opened.layer_ids().count(), 2);
         assert!(app.file_menu_enabled());
@@ -1686,8 +2289,8 @@ mod tests {
         });
         app.receive_file_events();
         assert!(!app.unsaved());
-        assert_eq!(app.file_name, "kept.lascaux");
-        assert_eq!(app.export_name, "artwork.png");
+        assert_eq!(app.file_name(), "kept.lascaux");
+        assert_eq!(app.export_name(), "artwork.png");
         let opened = lascaux_engine::document_from_project(&bytes).unwrap();
         let bottom = opened.layer_ids().next().unwrap();
         assert_eq!(opened.layer_name(bottom).unwrap(), "Under");
@@ -1699,10 +2302,10 @@ mod tests {
     #[test]
     fn a_save_records_the_written_revision_when_later_edits_exist() {
         let (mut app, platform) = app();
-        let id = app.active;
-        let original = app.session.document().pixel(id, 0, 0).unwrap();
+        let id = app.active();
+        let original = app.session().document().pixel(id, 0, 0).unwrap();
         app.rotate();
-        let rotated = app.session.document().pixel(id, 0, 0).unwrap();
+        let rotated = app.session().document().pixel(id, 0, 0).unwrap();
         assert_ne!(original, rotated);
         app.save(false);
         app.add_layer();
@@ -1712,23 +2315,23 @@ mod tests {
         });
         app.receive_file_events();
         assert!(app.unsaved());
-        assert!(app.status.contains("Newer edits are still unsaved."));
+        assert!(app.status().contains("Newer edits are still unsaved."));
         let written = lascaux_engine::document_from_project(&bytes).unwrap();
         assert_eq!(written.layer_ids().count(), 1);
         assert_eq!(written.pixel(id, 0, 0).unwrap(), rotated);
 
         app.undo();
         assert!(!app.unsaved());
-        assert_eq!(app.session.document().pixel(id, 0, 0).unwrap(), rotated);
+        assert_eq!(app.session().document().pixel(id, 0, 0).unwrap(), rotated);
 
         app.undo();
         assert!(app.unsaved());
-        assert_eq!(app.session.document().pixel(id, 0, 0).unwrap(), original);
+        assert_eq!(app.session().document().pixel(id, 0, 0).unwrap(), original);
         app.redo();
         assert!(!app.unsaved());
         app.redo();
         assert!(app.unsaved());
-        assert_eq!(app.session.document().layer_ids().count(), 2);
+        assert_eq!(app.session().document().layer_ids().count(), 2);
     }
 
     #[test]
@@ -1742,7 +2345,7 @@ mod tests {
         app.receive_file_events();
         assert!(app.unsaved());
         assert_eq!(current(&app), edited);
-        assert_eq!(app.file_name, "untitled.png");
+        assert_eq!(app.file_name(), "untitled.png");
 
         app.save(false);
         let (_, _, reply) = take_save(&platform);
@@ -1751,7 +2354,7 @@ mod tests {
         ));
         app.receive_file_events();
         assert!(app.unsaved());
-        assert_eq!(app.status, "could not write project: disk full");
+        assert_eq!(app.status(), "could not write project: disk full");
         assert_eq!(current(&app), edited);
 
         app.save(false);
@@ -1761,8 +2364,8 @@ mod tests {
         });
         app.receive_file_events();
         assert!(app.unsaved());
-        assert_eq!(app.file_name, "untitled.png");
-        assert!(app.status.contains("untitled.lascaux"));
+        assert_eq!(app.file_name(), "untitled.png");
+        assert!(app.status().contains("untitled.lascaux"));
     }
 
     #[test]
@@ -1777,9 +2380,9 @@ mod tests {
             opened("painting.lascaux", bytes.clone()),
         );
         assert!(!app.unsaved());
-        assert_eq!(app.file_name, "painting.lascaux");
-        assert_eq!(app.export_name, "painting.png");
-        let opened_doc = app.session.document();
+        assert_eq!(app.file_name(), "painting.lascaux");
+        assert_eq!(app.export_name(), "painting.png");
+        let opened_doc = app.session().document();
         assert_eq!(opened_doc.layer_name(bottom).unwrap(), "Under");
         assert!(!opened_doc.is_visible(bottom).unwrap());
         assert_eq!(
@@ -1807,8 +2410,8 @@ mod tests {
             opened("broken.lascaux", b"PK\x03\x04not a zip".to_vec()),
         );
         assert_eq!(current(&app), edited);
-        assert!(app.status.contains("broken.lascaux"));
-        assert_eq!(app.file_name, "painting.lascaux");
+        assert!(app.status().contains("broken.lascaux"));
+        assert_eq!(app.file_name(), "painting.lascaux");
     }
 
     #[test]
@@ -1822,8 +2425,8 @@ mod tests {
         });
         app.receive_file_events();
         assert!(app.unsaved());
-        assert_eq!(app.file_name, "untitled.png");
-        assert!(app.status.contains("untitled.png"));
+        assert_eq!(app.file_name(), "untitled.png");
+        assert!(app.status().contains("untitled.png"));
     }
 
     #[test]
@@ -1864,26 +2467,26 @@ mod tests {
 
         assert_eq!(
             frame_uploads(&mut app),
-            [document_pixels(app.session.document())]
+            [document_pixels(app.session().document())]
         );
         assert_eq!(frame_uploads(&mut app), []);
 
         app.rotate();
         assert_eq!(
             frame_uploads(&mut app),
-            [document_pixels(app.session.document())]
+            [document_pixels(app.session().document())]
         );
         assert_eq!(frame_uploads(&mut app), []);
 
         app.undo();
         assert_eq!(
             frame_uploads(&mut app),
-            [document_pixels(app.session.document())]
+            [document_pixels(app.session().document())]
         );
         assert_eq!(frame_uploads(&mut app), []);
 
         app.undo();
-        assert!(!app.status.is_empty());
+        assert!(!app.status().is_empty());
         assert_eq!(frame_uploads(&mut app), []);
 
         open_with(&mut app, &platform, opened("photo.png", photo_png()));
@@ -1895,7 +2498,7 @@ mod tests {
     fn resize_undo_restores_canvas_size() {
         let (mut app, _platform) = app();
         assert_eq!(canvas_size(&app), (4, 4));
-        let bytes = app.session.document().composite_rgba8();
+        let bytes = app.session().document().composite_rgba8();
         let opaque = bytes.chunks(4).filter(|pixel| pixel[3] != 0).count();
         assert!(opaque >= 2, "startup canvas needs opaque pixels");
 
@@ -1966,7 +2569,7 @@ mod tests {
     #[test]
     fn space_drag_pans_and_a_zoom_tool_drag_does_not() {
         let (mut app, _platform) = placed_app();
-        app.canvas.set_tool(Tool::Zoom);
+        app.select_tool(Tool::Zoom);
         let (fitted, screen) = placement(&app);
         let from = screen.rect.center() + egui::vec2(-20.0, 10.0);
         let to = from + egui::vec2(70.0, -30.0);
@@ -1984,7 +2587,7 @@ mod tests {
     #[test]
     fn zoom_tool_click_steps_in_and_alt_click_steps_out() {
         let (mut app, _platform) = placed_app();
-        app.canvas.set_tool(Tool::Zoom);
+        app.select_tool(Tool::Zoom);
         let (fitted, screen) = placement(&app);
         assert_eq!(fitted.zoom(), 2.0, "the test document fits at 200%");
         let target = screen.rect.center() + egui::vec2(-80.0, 35.0);
@@ -2007,7 +2610,7 @@ mod tests {
         let blank = current(&app);
         app.rotate();
         frame_uploads(&mut app);
-        let revision = app.session.revision();
+        let revision = app.session().revision();
         let edited = current(&app);
         assert!(app.unsaved());
         let (_, screen) = placement(&app);
@@ -2022,22 +2625,22 @@ mod tests {
         );
         uploads.extend(pinch(&mut app, point, 0.5));
         uploads.extend(drag(&mut app, point, point + egui::vec2(40.0, 25.0), true));
-        app.canvas.set_tool(Tool::Zoom);
+        app.select_tool(Tool::Zoom);
         uploads.extend(click(&mut app, point, egui::Modifiers::NONE));
-        app.canvas.fit();
+        app.view_mut().fit();
         uploads.extend(frame_uploads(&mut app));
-        app.canvas.actual_size(app.session.document());
+        app.show_actual_size();
         uploads.extend(frame_uploads(&mut app));
 
         assert_eq!(uploads, []);
-        assert_eq!(app.session.revision(), revision);
+        assert_eq!(app.session().revision(), revision);
         assert!(app.unsaved());
         assert_eq!(current(&app), edited);
 
         app.undo();
         assert_eq!(current(&app), blank);
         app.undo();
-        assert_eq!(app.status, EngineError::EmptyHistory.to_string());
+        assert_eq!(app.status(), EngineError::EmptyHistory.to_string());
         app.redo();
         assert_eq!(current(&app), edited);
     }
@@ -2047,13 +2650,13 @@ mod tests {
         let (mut app, platform) = app();
         frame_uploads(&mut app);
         let transparent = |pixels: &[u8]| pixels.chunks(4).filter(|pixel| pixel[3] == 0).count();
-        assert!(transparent(&app.session.document().composite_rgba8()) > 0);
+        assert!(transparent(&app.session().document().composite_rgba8()) > 0);
         let (_, screen) = placement(&app);
         let point = screen.rect.center() + egui::vec2(10.0, -10.0);
 
         pinch(&mut app, point, 0.5);
         drag(&mut app, point, point + egui::vec2(30.0, 10.0), true);
-        app.canvas.set_tool(Tool::Zoom);
+        app.select_tool(Tool::Zoom);
         click(&mut app, point, egui::Modifiers::ALT);
         app.export();
 
@@ -2062,7 +2665,7 @@ mod tests {
         assert_eq!(snapshot(&exported), current(&app));
         assert_eq!(
             transparent(&exported.composite_rgba8()),
-            transparent(&app.session.document().composite_rgba8())
+            transparent(&app.session().document().composite_rgba8())
         );
     }
 
@@ -2094,19 +2697,19 @@ mod tests {
         let (fitted, screen) = placement(&app);
         let middle = screen.rect.center();
 
-        app.canvas.actual_size(app.session.document());
+        app.show_actual_size();
         frame_uploads(&mut app);
         assert_eq!(placement(&app).0.zoom(), 1.0);
         assert_near(document_point(&app, middle), egui::pos2(150.0, 100.0));
 
         pinch(&mut app, middle + egui::vec2(90.0, 40.0), 3.0);
         let centered = document_point(&app, middle);
-        app.canvas.actual_size(app.session.document());
+        app.show_actual_size();
         frame_uploads(&mut app);
         assert_eq!(placement(&app).0.zoom(), 1.0);
         assert_near(document_point(&app, middle), centered);
 
-        app.canvas.fit();
+        app.view_mut().fit();
         frame_uploads(&mut app);
         assert_eq!(placement(&app).0, fitted);
     }
@@ -2140,11 +2743,11 @@ mod tests {
         );
         assert_eq!(current(&app), rotated);
 
-        assert_eq!(app.canvas.tool(), Tool::Hand);
+        assert_eq!(app.tool(), Tool::Hand);
         press(&mut app, egui::Key::Z, egui::Modifiers::NONE);
-        assert_eq!(app.canvas.tool(), Tool::Zoom);
+        assert_eq!(app.tool(), Tool::Zoom);
         press(&mut app, egui::Key::H, egui::Modifiers::NONE);
-        assert_eq!(app.canvas.tool(), Tool::Hand);
+        assert_eq!(app.tool(), Tool::Hand);
 
         press(&mut app, egui::Key::N, egui::Modifiers::COMMAND);
         assert!(matches!(app.modal, Modal::NewDocument { .. }));
@@ -2158,19 +2761,19 @@ mod tests {
     #[test]
     fn shift_or_ctrl_h_does_not_select_hand() {
         let (mut app, _platform) = app();
-        app.canvas.set_tool(Tool::Zoom);
+        app.select_tool(Tool::Zoom);
         press(&mut app, egui::Key::H, egui::Modifiers::SHIFT);
-        assert_eq!(app.canvas.tool(), Tool::Zoom);
+        assert_eq!(app.tool(), Tool::Zoom);
         press(&mut app, egui::Key::H, egui::Modifiers::CTRL);
-        assert_eq!(app.canvas.tool(), Tool::Zoom);
+        assert_eq!(app.tool(), Tool::Zoom);
     }
 
     #[test]
     fn shortcuts_do_nothing_while_a_text_field_is_focused() {
         let (mut app, _platform) = app();
-        app.canvas.set_tool(Tool::Zoom);
+        app.select_tool(Tool::Zoom);
         app.rotate();
-        let revision = app.session.revision();
+        let revision = app.session().revision();
         let edited = current(&app);
 
         app.open_resize();
@@ -2180,9 +2783,9 @@ mod tests {
         assert!(app.ctx.text_edit_focused());
 
         press(&mut app, egui::Key::H, egui::Modifiers::NONE);
-        assert_eq!(app.canvas.tool(), Tool::Zoom);
+        assert_eq!(app.tool(), Tool::Zoom);
         press(&mut app, egui::Key::Z, egui::Modifiers::COMMAND);
-        assert_eq!(app.session.revision(), revision);
+        assert_eq!(app.session().revision(), revision);
         assert_eq!(current(&app), edited);
         press(&mut app, egui::Key::Num0, egui::Modifiers::COMMAND);
         assert_eq!(app.ctx.zoom_factor(), 1.0);
@@ -2206,7 +2809,7 @@ mod tests {
     fn cancel_resize_and_blur_keeps_the_document_and_confirm_applies_it() {
         let (mut app, _platform) = app();
         app.rotate();
-        let revision = app.session.revision();
+        let revision = app.session().revision();
         let pixels = current(&app);
         assert!(app.unsaved());
 
@@ -2214,8 +2817,8 @@ mod tests {
         set_resize_size(&mut app, "9", "9");
         app.cancel_resize_or_blur();
         assert!(matches!(app.modal, Modal::None));
-        assert!(app.status.is_empty());
-        assert_eq!(app.session.revision(), revision);
+        assert!(app.status().is_empty());
+        assert_eq!(app.session().revision(), revision);
         assert_eq!(current(&app), pixels);
         assert!(app.unsaved());
 
@@ -2223,8 +2826,8 @@ mod tests {
         set_blur_radius(&mut app, "4");
         app.cancel_resize_or_blur();
         assert!(matches!(app.modal, Modal::None));
-        assert!(app.status.is_empty());
-        assert_eq!(app.session.revision(), revision);
+        assert!(app.status().is_empty());
+        assert_eq!(app.session().revision(), revision);
         assert_eq!(current(&app), pixels);
         assert!(app.unsaved());
 
@@ -2233,22 +2836,22 @@ mod tests {
         app.confirm_resize();
         assert!(matches!(app.modal, Modal::None));
         assert_eq!(canvas_size(&app), (6, 3));
-        assert_ne!(app.session.revision(), revision);
+        assert_ne!(app.session().revision(), revision);
 
-        let resized = app.session.revision();
+        let resized = app.session().revision();
         app.open_blur();
         set_blur_radius(&mut app, "1");
         app.confirm_blur();
         assert!(matches!(app.modal, Modal::None));
-        assert!(app.status.is_empty());
-        assert_ne!(app.session.revision(), resized);
+        assert!(app.status().is_empty());
+        assert_ne!(app.session().revision(), resized);
         assert_ne!(current(&app), pixels);
     }
 
     #[test]
     fn dialogs_and_tool_changes_do_not_upload_or_edit() {
         let (mut app, _platform) = placed_app();
-        let revision = app.session.revision();
+        let revision = app.session().revision();
         let pixels = current(&app);
         let unsaved = app.unsaved();
 
@@ -2262,11 +2865,11 @@ mod tests {
         app.cancel_resize_or_blur();
         uploads.extend(frame_uploads(&mut app));
 
-        app.canvas.set_tool(Tool::Zoom);
+        app.select_tool(Tool::Zoom);
         uploads.extend(frame_uploads(&mut app));
 
         assert_eq!(uploads, []);
-        assert_eq!(app.session.revision(), revision);
+        assert_eq!(app.session().revision(), revision);
         assert_eq!(current(&app), pixels);
         assert_eq!(app.unsaved(), unsaved);
     }
@@ -2336,104 +2939,104 @@ mod tests {
     #[test]
     fn add_layer_selects_the_new_layer_and_undo_restores_one() {
         let (mut app, _platform) = app();
-        let before = app.session.document().layer_ids().count();
-        let revision = app.session.revision();
+        let before = app.session().document().layer_ids().count();
+        let revision = app.session().revision();
         app.add_layer();
-        assert_eq!(app.session.document().layer_ids().count(), before + 1);
+        assert_eq!(app.session().document().layer_ids().count(), before + 1);
         assert_eq!(
-            app.active,
-            app.session.document().layer_ids().last().unwrap()
+            app.active(),
+            app.session().document().layer_ids().last().unwrap()
         );
-        assert_ne!(app.session.revision(), revision);
+        assert_ne!(app.session().revision(), revision);
         app.undo();
-        assert_eq!(app.session.document().layer_ids().count(), before);
+        assert_eq!(app.session().document().layer_ids().count(), before);
         assert!(
-            app.session
+            app.session()
                 .document()
                 .layer_ids()
-                .any(|id| id == app.active)
+                .any(|id| id == app.active())
         );
     }
 
     #[test]
     fn duplicate_layer_copies_pixels_and_undo_restores_the_stack() {
         let (mut app, _platform) = app();
-        let source = app.active;
-        let pixel = app.session.document().pixel(source, 0, 0).unwrap();
-        let before: Vec<_> = app.session.document().layer_ids().collect();
+        let source = app.active();
+        let pixel = app.session().document().pixel(source, 0, 0).unwrap();
+        let before: Vec<_> = app.session().document().layer_ids().collect();
         app.duplicate_layer();
-        let copy = app.active;
+        let copy = app.active();
         assert_ne!(copy, source);
-        assert_eq!(app.session.document().pixel(copy, 0, 0).unwrap(), pixel);
+        assert_eq!(app.session().document().pixel(copy, 0, 0).unwrap(), pixel);
         let mut expected = before.clone();
         let index = expected.iter().position(|id| *id == source).unwrap();
         expected.insert(index + 1, copy);
         assert_eq!(
-            app.session.document().layer_ids().collect::<Vec<_>>(),
+            app.session().document().layer_ids().collect::<Vec<_>>(),
             expected
         );
         app.undo();
         assert_eq!(
-            app.session.document().layer_ids().collect::<Vec<_>>(),
+            app.session().document().layer_ids().collect::<Vec<_>>(),
             before
         );
         assert!(
-            app.session
+            app.session()
                 .document()
                 .layer_ids()
-                .any(|id| id == app.active)
+                .any(|id| id == app.active())
         );
     }
 
     #[test]
     fn rename_layer_undo_and_empty_name() {
         let (mut app, _platform) = app();
-        let id = app.active;
+        let id = app.active();
         app.rename_layer(id, "Sky".into());
-        assert_eq!(app.session.document().layer_name(id).unwrap(), "Sky");
+        assert_eq!(app.session().document().layer_name(id).unwrap(), "Sky");
         app.undo();
-        assert_eq!(app.session.document().layer_name(id).unwrap(), "Layer 1");
+        assert_eq!(app.session().document().layer_name(id).unwrap(), "Layer 1");
         app.redo();
-        let revision = app.session.revision();
+        let revision = app.session().revision();
         app.rename_layer(id, String::new());
-        assert_eq!(app.session.document().layer_name(id).unwrap(), "Sky");
-        assert_eq!(app.session.revision(), revision);
-        assert_eq!(app.status, DocumentError::EmptyName.to_string());
+        assert_eq!(app.session().document().layer_name(id).unwrap(), "Sky");
+        assert_eq!(app.session().revision(), revision);
+        assert_eq!(app.status(), DocumentError::EmptyName.to_string());
     }
 
     #[test]
     fn move_layer_changes_order_and_the_composite() {
         let (mut app, _platform) = app();
         app.install(red_under_blue(), "colors.png".into(), false);
-        let top = app.active;
-        let bottom = app.session.document().layer_ids().next().unwrap();
-        let blue = app.session.document().composite_rgba8();
+        let top = app.active();
+        let bottom = app.session().document().layer_ids().next().unwrap();
+        let blue = app.session().document().composite_rgba8();
         assert_eq!(&blue[..4], &[0, 0, 255, 255]);
         app.move_layer(top, -1);
         assert_eq!(
-            app.session.document().layer_ids().collect::<Vec<_>>(),
+            app.session().document().layer_ids().collect::<Vec<_>>(),
             vec![top, bottom]
         );
         assert_eq!(
-            &app.session.document().composite_rgba8()[..4],
+            &app.session().document().composite_rgba8()[..4],
             &[255, 0, 0, 255]
         );
         app.undo();
-        assert_eq!(app.session.document().composite_rgba8(), blue);
+        assert_eq!(app.session().document().composite_rgba8(), blue);
     }
 
     #[test]
     fn hiding_and_opacity_change_the_composite_and_undo_restores_it() {
         let (mut app, _platform) = app();
-        let start = app.session.document().composite_rgba8();
-        app.set_layer_visible(app.active, false);
-        assert_ne!(app.session.document().composite_rgba8(), start);
+        let start = app.session().document().composite_rgba8();
+        app.set_layer_visible(app.active(), false);
+        assert_ne!(app.session().document().composite_rgba8(), start);
         app.undo();
-        assert_eq!(app.session.document().composite_rgba8(), start);
+        assert_eq!(app.session().document().composite_rgba8(), start);
         app.set_layer_opacity(0.4);
-        assert_ne!(app.session.document().composite_rgba8(), start);
+        assert_ne!(app.session().document().composite_rgba8(), start);
         app.undo();
-        assert_eq!(app.session.document().composite_rgba8(), start);
+        assert_eq!(app.session().document().composite_rgba8(), start);
     }
 
     #[test]
@@ -2443,18 +3046,18 @@ mod tests {
         let start = current(&app);
         app.rotate();
         app.add_layer();
-        let added = app.active;
+        let added = app.active();
         frame_uploads(&mut app);
         app.undo();
         frame_uploads(&mut app);
 
-        let revision = app.session.revision();
+        let revision = app.session().revision();
         let unsaved = app.unsaved();
-        let active = app.active;
+        let active = app.active();
         app.select_layer(active);
         app.select_layer(LayerId::from_raw(u64::MAX));
-        assert_eq!(app.active, active);
-        assert_eq!(app.session.revision(), revision);
+        assert_eq!(app.active(), active);
+        assert_eq!(app.session().revision(), revision);
         assert_eq!(app.unsaved(), unsaved);
         assert_eq!(frame_uploads(&mut app), []);
 
@@ -2462,14 +3065,14 @@ mod tests {
         assert_eq!(current(&app), start);
         app.redo();
         app.redo();
-        assert_eq!(app.session.document().layer_ids().last().unwrap(), added);
+        assert_eq!(app.session().document().layer_ids().last().unwrap(), added);
 
-        let before = app.session.document().composite_rgba8();
+        let before = app.session().document().composite_rgba8();
         app.set_layer_opacity(0.4);
-        assert_ne!(app.session.document().composite_rgba8(), before);
+        assert_ne!(app.session().document().composite_rgba8(), before);
         assert_eq!(
             frame_uploads(&mut app),
-            [document_pixels(app.session.document())]
+            [document_pixels(app.session().document())]
         );
         assert_eq!(frame_uploads(&mut app), []);
     }
@@ -2478,25 +3081,25 @@ mod tests {
     fn delete_selects_the_survivor_and_the_last_layer_stays() {
         let (mut stacked, _platform) = app();
         stacked.install(red_under_blue(), "colors.png".into(), false);
-        let survivor = stacked.session.document().layer_ids().next().unwrap();
+        let survivor = stacked.session().document().layer_ids().next().unwrap();
         stacked.delete_layer();
         assert_eq!(
-            stacked.session.document().layer_ids().collect::<Vec<_>>(),
+            stacked.session().document().layer_ids().collect::<Vec<_>>(),
             vec![survivor]
         );
-        assert_eq!(stacked.active, survivor);
+        assert_eq!(stacked.active(), survivor);
 
         let (mut app, _platform) = app();
-        let id = app.active;
-        let revision = app.session.revision();
+        let id = app.active();
+        let revision = app.session().revision();
         app.delete_layer();
-        assert_eq!(app.status, DocumentError::LastLayer.to_string());
+        assert_eq!(app.status(), DocumentError::LastLayer.to_string());
         assert_eq!(
-            app.session.document().layer_ids().collect::<Vec<_>>(),
+            app.session().document().layer_ids().collect::<Vec<_>>(),
             vec![id]
         );
-        assert_eq!(app.active, id);
-        assert_eq!(app.session.revision(), revision);
+        assert_eq!(app.active(), id);
+        assert_eq!(app.session().revision(), revision);
     }
 
     #[test]
@@ -2508,34 +3111,34 @@ mod tests {
         app.create_document();
         app.confirm_discard();
         assert!(
-            app.session
+            app.session()
                 .document()
                 .layer_ids()
-                .any(|id| id == app.active)
+                .any(|id| id == app.active())
         );
-        assert_eq!(app.session.document().layer_ids().count(), 1);
+        assert_eq!(app.session().document().layer_ids().count(), 1);
 
         app.add_layer();
         open_with(&mut app, &platform, opened("photo.png", photo_png()));
         app.confirm_discard();
         assert!(
-            app.session
+            app.session()
                 .document()
                 .layer_ids()
-                .any(|id| id == app.active)
+                .any(|id| id == app.active())
         );
-        assert_eq!(app.session.document().layer_ids().count(), 1);
+        assert_eq!(app.session().document().layer_ids().count(), 1);
     }
 
     #[test]
     fn a_long_layer_name_keeps_the_canvas_where_it_was() {
         let (mut app, _platform) = placed_app();
-        app.rename_layer(app.active, "W".repeat(80));
+        app.rename_layer(app.active(), "W".repeat(80));
         app.add_layer();
-        app.rename_layer(app.active, "M".repeat(80));
+        app.rename_layer(app.active(), "M".repeat(80));
         frame_uploads(&mut app);
         frame_uploads(&mut app);
-        app.canvas.actual_size(app.session.document());
+        app.show_actual_size();
         frame_uploads(&mut app);
         let middle = placement(&app).1.rect.center();
         assert_near(document_point(&app, middle), egui::pos2(150.0, 100.0));
@@ -2546,7 +3149,7 @@ mod tests {
         let (mut app, _platform) = app();
         app.add_layer();
         let _uploads = frame_uploads(&mut app);
-        assert_eq!(app.session.document().layer_ids().count(), 2);
+        assert_eq!(app.session().document().layer_ids().count(), 2);
     }
 
     fn screen_to_doc(app: &LascauxApp, pos: egui::Pos2) -> [f32; 2] {
@@ -2564,7 +3167,7 @@ mod tests {
 
     fn paint_command(app: &LascauxApp, tool: StrokeTool, points: Vec<[f32; 2]>) -> Command {
         Command::PaintStroke {
-            id: app.active,
+            id: app.active(),
             tool,
             color: match tool {
                 StrokeTool::Brush => Some(app.brush.color),
@@ -2587,11 +3190,11 @@ mod tests {
         frame_uploads(&mut app);
         assert!(!app.unsaved());
         assert!(!platform.unsaved.get());
-        assert!(matches!(app.session.selection(), Selection::Active(_)));
+        assert!(matches!(app.session().selection(), Selection::Active(_)));
 
         app.undo();
         frame_uploads(&mut app);
-        assert!(matches!(app.session.selection(), Selection::Inactive));
+        assert!(matches!(app.session().selection(), Selection::Inactive));
         assert!(!app.unsaved());
         assert!(!platform.unsaved.get());
 
@@ -2613,7 +3216,7 @@ mod tests {
 
         app.undo();
         frame_uploads(&mut app);
-        assert!(matches!(app.session.selection(), Selection::Inactive));
+        assert!(matches!(app.session().selection(), Selection::Inactive));
         assert!(app.unsaved());
         assert!(platform.unsaved.get());
     }
@@ -2622,14 +3225,14 @@ mod tests {
     fn brush_and_eraser_shortcuts_select_those_tools() {
         let (mut app, _platform) = placed_app();
         press(&mut app, egui::Key::B, egui::Modifiers::NONE);
-        assert_eq!(app.canvas.tool(), Tool::Brush);
+        assert_eq!(app.tool(), Tool::Brush);
         press(&mut app, egui::Key::E, egui::Modifiers::NONE);
-        assert_eq!(app.canvas.tool(), Tool::Eraser);
+        assert_eq!(app.tool(), Tool::Eraser);
         press(&mut app, egui::Key::H, egui::Modifiers::NONE);
         press(&mut app, egui::Key::B, egui::Modifiers::SHIFT);
-        assert_eq!(app.canvas.tool(), Tool::Hand);
+        assert_eq!(app.tool(), Tool::Hand);
         press(&mut app, egui::Key::E, egui::Modifiers::COMMAND);
-        assert_eq!(app.canvas.tool(), Tool::Hand);
+        assert_eq!(app.tool(), Tool::Hand);
     }
 
     #[test]
@@ -2640,21 +3243,21 @@ mod tests {
         let from = screen.rect.center();
         let to = from + egui::vec2(140.0, -36.0);
         let points = vec![screen_to_doc(&app, from), screen_to_doc(&app, to)];
-        let source = app.session.document().clone();
+        let source = app.session().document().clone();
         let before = current(&app);
-        let revision = app.session.revision();
+        let revision = app.session().revision();
 
         send(&mut app, vec![egui::Event::PointerMoved(from)]);
         send(&mut app, vec![button(from, true)]);
-        assert_eq!(app.session.revision(), revision);
+        assert_eq!(app.session().revision(), revision);
         assert_eq!(current(&app), before);
         let preview = send(&mut app, vec![egui::Event::PointerMoved(to)]);
         assert!(!preview.is_empty(), "the stroke previews before it commits");
-        assert_eq!(app.session.revision(), revision);
+        assert_eq!(app.session().revision(), revision);
         assert_eq!(current(&app), before);
 
         send(&mut app, vec![button(to, false)]);
-        assert_ne!(app.session.revision(), revision);
+        assert_ne!(app.session().revision(), revision);
         assert_ne!(current(&app), before);
         let mut expected = Session::new(source);
         expected
@@ -2668,7 +3271,7 @@ mod tests {
         assert_eq!(current(&app), snapshot(expected.document()));
         app.undo();
         app.undo();
-        assert_eq!(app.status, EngineError::EmptyHistory.to_string());
+        assert_eq!(app.status(), EngineError::EmptyHistory.to_string());
     }
 
     #[test]
@@ -2679,8 +3282,8 @@ mod tests {
         let from = screen.rect.center();
         let mid = from + egui::vec2(36.0, -12.0);
         let to = from + egui::vec2(80.0, 18.0);
-        let before = app.session.document().composite_rgba8();
-        let width = app.session.document().width() as usize;
+        let before = app.session().document().composite_rgba8();
+        let width = app.session().document().width() as usize;
 
         send(&mut app, vec![egui::Event::PointerMoved(from)]);
         let mut folded = before.clone();
@@ -2703,7 +3306,7 @@ mod tests {
                     partial = true;
                     assert!(
                         image.width() * image.height()
-                            < width * app.session.document().height() as usize,
+                            < width * app.session().document().height() as usize,
                         "a preview upload is a region of the canvas"
                     );
                 }
@@ -2711,20 +3314,20 @@ mod tests {
             }
         }
         assert!(partial, "the stroke updates a region of the texture");
-        assert_eq!(folded, app.session.document().composite_rgba8());
+        assert_eq!(folded, app.session().document().composite_rgba8());
         assert!(!app.painting.is_drawing());
 
         app.undo();
-        assert_eq!(app.session.document().composite_rgba8(), before);
+        assert_eq!(app.session().document().composite_rgba8(), before);
         assert_eq!(
             frame_uploads(&mut app),
             vec![egui::ColorImage::from_rgba_unmultiplied(
-                [width, app.session.document().height() as usize],
+                [width, app.session().document().height() as usize],
                 &before,
             )]
         );
         app.undo();
-        assert_eq!(app.status, EngineError::EmptyHistory.to_string());
+        assert_eq!(app.status(), EngineError::EmptyHistory.to_string());
     }
 
     #[test]
@@ -2733,23 +3336,23 @@ mod tests {
         press(&mut app, egui::Key::B, egui::Modifiers::NONE);
         let center = placement(&app).1.rect.center();
         stroke_screen(&mut app, center, center + egui::vec2(80.0, -24.0));
-        let committed = document_pixels(app.session.document());
+        let committed = document_pixels(app.session().document());
 
         app.set_layer_opacity(0.5);
-        let faded = document_pixels(app.session.document());
+        let faded = document_pixels(app.session().document());
         assert_ne!(faded, committed);
         assert_eq!(frame_uploads(&mut app), vec![faded]);
 
         app.undo();
         assert_eq!(frame_uploads(&mut app), vec![committed.clone()]);
         app.undo();
-        let restored = document_pixels(app.session.document());
+        let restored = document_pixels(app.session().document());
         assert_eq!(frame_uploads(&mut app), vec![restored]);
         app.redo();
         assert_eq!(frame_uploads(&mut app), vec![committed.clone()]);
 
         app.install(Document::new(8, 8).unwrap(), "other.png".into(), false);
-        let replacement = document_pixels(app.session.document());
+        let replacement = document_pixels(app.session().document());
         assert_eq!(replacement.width(), 8);
         assert_ne!(replacement, committed);
         assert_eq!(frame_uploads(&mut app), vec![replacement]);
@@ -2767,25 +3370,25 @@ mod tests {
             &mut app,
             vec![egui::Event::PointerMoved(center + egui::vec2(40.0, -16.0))],
         );
-        let revision = app.session.revision();
-        let before = document_pixels(app.session.document());
+        let revision = app.session().revision();
+        let before = document_pixels(app.session().document());
         app.execute(Command::PaintStroke {
-            id: app.active,
+            id: app.active(),
             tool: StrokeTool::Brush,
             color: Some(app.brush.color),
             size: 8_193.0,
             opacity: 1.0,
             points: vec![[0.5, 0.5]],
         });
-        assert_eq!(app.session.revision(), revision);
+        assert_eq!(app.session().revision(), revision);
         assert!(!app.painting.is_drawing());
         assert_eq!(
-            app.status,
+            app.status(),
             EngineError::Paint(PaintError::ExcessiveStroke).to_string()
         );
         assert_eq!(frame_uploads(&mut app), vec![before.clone()]);
         app.set_layer_opacity(0.5);
-        let faded = document_pixels(app.session.document());
+        let faded = document_pixels(app.session().document());
         assert_ne!(faded, before);
         assert_eq!(frame_uploads(&mut app), vec![faded]);
     }
@@ -2795,15 +3398,15 @@ mod tests {
         let (mut app, _platform) = app();
         app.install(red_under_blue(), "colors.png".into(), false);
         frame_uploads(&mut app);
-        let bottom = app.session.document().layer_ids().next().unwrap();
-        let top = app.active;
+        let bottom = app.session().document().layer_ids().next().unwrap();
+        let top = app.active();
         assert_ne!(bottom, top);
         press(&mut app, egui::Key::B, egui::Modifiers::NONE);
         let center = placement(&app).1.rect.center();
-        let before_top = app.session.document().pixel(top, 0, 0).unwrap();
+        let before_top = app.session().document().pixel(top, 0, 0).unwrap();
         stroke_screen(&mut app, center, center);
         assert_eq!(
-            app.session.document().pixel(bottom, 0, 0).unwrap(),
+            app.session().document().pixel(bottom, 0, 0).unwrap(),
             Some(Rgba {
                 r: 255,
                 g: 0,
@@ -2811,20 +3414,23 @@ mod tests {
                 a: 255,
             })
         );
-        assert_ne!(app.session.document().pixel(top, 0, 0).unwrap(), before_top);
-        let painted = app.session.revision();
-        let painted_pixel = app.session.document().pixel(top, 0, 0).unwrap();
+        assert_ne!(
+            app.session().document().pixel(top, 0, 0).unwrap(),
+            before_top
+        );
+        let painted = app.session().revision();
+        let painted_pixel = app.session().document().pixel(top, 0, 0).unwrap();
         press(&mut app, egui::Key::E, egui::Modifiers::NONE);
         let center = placement(&app).1.rect.center();
         stroke_screen(&mut app, center, center);
         assert_eq!(
-            app.session.document().pixel(top, 0, 0).unwrap(),
+            app.session().document().pixel(top, 0, 0).unwrap(),
             Some(Rgba::TRANSPARENT)
         );
         app.undo();
-        assert_eq!(app.session.revision(), painted);
+        assert_eq!(app.session().revision(), painted);
         assert_eq!(
-            app.session.document().pixel(top, 0, 0).unwrap(),
+            app.session().document().pixel(top, 0, 0).unwrap(),
             painted_pixel
         );
     }
@@ -2839,7 +3445,7 @@ mod tests {
         let from = anchor + egui::vec2(-24.0, 18.0);
         let to = anchor + egui::vec2(48.0, -12.0);
         let points = vec![screen_to_doc(&app, from), screen_to_doc(&app, to)];
-        let source = app.session.document().clone();
+        let source = app.session().document().clone();
         stroke_screen(&mut app, from, to);
         let mut expected = Session::new(source);
         expected
@@ -2852,8 +3458,8 @@ mod tests {
     fn cancelling_a_stroke_restores_the_committed_texture() {
         let (mut app, _platform) = placed_app();
         press(&mut app, egui::Key::B, egui::Modifiers::NONE);
-        let original = document_pixels(app.session.document());
-        let revision = app.session.revision();
+        let original = document_pixels(app.session().document());
+        let revision = app.session().revision();
         let before = current(&app);
         let center = placement(&app).1.rect.center();
         let to = center + egui::vec2(140.0, -36.0);
@@ -2863,7 +3469,7 @@ mod tests {
         let preview = send(&mut app, vec![egui::Event::PointerMoved(to)]);
         assert_ne!(preview, vec![original.clone()]);
         assert!(!preview.is_empty(), "the stroke paints the preview texture");
-        assert_eq!(app.session.revision(), revision);
+        assert_eq!(app.session().revision(), revision);
         assert_eq!(current(&app), before);
 
         let restored = send(
@@ -2876,10 +3482,10 @@ mod tests {
                 modifiers: egui::Modifiers::NONE,
             }],
         );
-        assert_eq!(app.canvas.tool(), Tool::Hand);
+        assert_eq!(app.tool(), Tool::Hand);
         assert!(!app.painting.is_drawing());
         assert_eq!(restored, vec![original]);
-        assert_eq!(app.session.revision(), revision);
+        assert_eq!(app.session().revision(), revision);
         assert_eq!(current(&app), before);
         assert_eq!(frame_uploads(&mut app), []);
     }
@@ -2900,13 +3506,13 @@ mod tests {
     #[test]
     fn import_layer_inserts_above_the_active_layer_and_undo_restores_the_stack() {
         let (mut app, platform) = app();
-        let file_name = app.file_name.clone();
-        let bottom = app.active;
-        let bottom_pixel = app.session.document().pixel(bottom, 0, 0).unwrap();
+        let file_name = app.file_name().to_string();
+        let bottom = app.active();
+        let bottom_pixel = app.session().document().pixel(bottom, 0, 0).unwrap();
         app.add_layer();
-        let top = app.active;
+        let top = app.active();
         app.select_layer(bottom);
-        let before = app.session.revision();
+        let before = app.session().revision();
         let pixel = Rgba {
             r: 9,
             g: 8,
@@ -2914,80 +3520,89 @@ mod tests {
             a: 255,
         };
         import_with(&mut app, &platform, opened("mark.png", layer_png(pixel)));
-        let ids: Vec<_> = app.session.document().layer_ids().collect();
-        let imported = app.active;
+        let ids: Vec<_> = app.session().document().layer_ids().collect();
+        let imported = app.active();
         assert_eq!(ids, vec![bottom, imported, top]);
-        assert_eq!(app.session.document().layer_name(imported).unwrap(), "mark");
         assert_eq!(
-            app.session.document().pixel(imported, 0, 0).unwrap(),
+            app.session().document().layer_name(imported).unwrap(),
+            "mark"
+        );
+        assert_eq!(
+            app.session().document().pixel(imported, 0, 0).unwrap(),
             Some(pixel)
         );
         assert_eq!(
-            app.session.document().pixel(imported, 1, 0).unwrap(),
+            app.session().document().pixel(imported, 1, 0).unwrap(),
             Some(Rgba::TRANSPARENT)
         );
         assert_eq!(
-            app.session.document().pixel(bottom, 0, 0).unwrap(),
+            app.session().document().pixel(bottom, 0, 0).unwrap(),
             bottom_pixel
         );
-        assert_eq!(app.file_name, file_name);
-        assert_ne!(app.session.revision(), before);
+        assert_eq!(app.file_name(), file_name);
+        assert_ne!(app.session().revision(), before);
         assert!(app.unsaved());
-        assert_eq!(platform.binds(), 0);
+        assert_eq!(platform.binds(), 1);
 
         app.undo();
         assert_eq!(
-            app.session.document().layer_ids().collect::<Vec<_>>(),
+            app.session().document().layer_ids().collect::<Vec<_>>(),
             vec![bottom, top]
         );
-        assert_eq!(app.file_name, file_name);
+        assert_eq!(app.file_name(), file_name);
     }
 
     #[test]
     fn a_cancelled_import_clears_status_and_keeps_the_document() {
         let (mut app, platform) = app();
-        app.rename_layer(app.active, String::new());
-        assert_eq!(app.status, DocumentError::EmptyName.to_string());
-        let revision = app.session.revision();
-        let ids: Vec<_> = app.session.document().layer_ids().collect();
+        app.rename_layer(app.active(), String::new());
+        assert_eq!(app.status(), DocumentError::EmptyName.to_string());
+        let revision = app.session().revision();
+        let ids: Vec<_> = app.session().document().layer_ids().collect();
         let pixels = current(&app);
-        let selection = app.session.selection().clone();
+        let selection = app.session().selection().clone();
         import_with(&mut app, &platform, FileEvent::Cancelled);
-        assert!(app.status.is_empty());
-        assert_eq!(app.session.revision(), revision);
-        assert_eq!(app.session.document().layer_ids().collect::<Vec<_>>(), ids);
+        assert!(app.status().is_empty());
+        assert_eq!(app.session().revision(), revision);
+        assert_eq!(
+            app.session().document().layer_ids().collect::<Vec<_>>(),
+            ids
+        );
         assert_eq!(current(&app), pixels);
-        assert_eq!(app.session.selection(), &selection);
+        assert_eq!(app.session().selection(), &selection);
     }
 
     #[test]
     fn a_malformed_import_sets_status_and_leaves_the_document() {
         let (mut app, platform) = app();
         app.select_all();
-        let revision = app.session.revision();
-        let ids: Vec<_> = app.session.document().layer_ids().collect();
-        let selection = app.session.selection().clone();
+        let revision = app.session().revision();
+        let ids: Vec<_> = app.session().document().layer_ids().collect();
+        let selection = app.session().selection().clone();
         import_with(
             &mut app,
             &platform,
             opened("bad.png", b"not a png".to_vec()),
         );
         assert_eq!(
-            app.status,
+            app.status(),
             format!("could not import bad.png: {}", PngError::MalformedBytes)
         );
-        assert_eq!(app.session.revision(), revision);
-        assert_eq!(app.session.document().layer_ids().collect::<Vec<_>>(), ids);
-        assert_eq!(app.session.selection(), &selection);
+        assert_eq!(app.session().revision(), revision);
+        assert_eq!(
+            app.session().document().layer_ids().collect::<Vec<_>>(),
+            ids
+        );
+        assert_eq!(app.session().selection(), &selection);
     }
 
     #[test]
     fn import_does_not_bind_a_project() {
         let (mut app, platform) = app();
         open_with(&mut app, &platform, opened("photo.png", photo_png()));
-        assert_eq!(platform.binds(), 1);
-        let file_name = app.file_name.clone();
-        let project_name = app.project_name.clone();
+        assert_eq!(platform.binds(), 2);
+        let file_name = app.file_name().to_string();
+        let project_name = app.project_name().map(str::to_string);
         import_with(
             &mut app,
             &platform,
@@ -3001,9 +3616,9 @@ mod tests {
                 }),
             ),
         );
-        assert_eq!(platform.binds(), 1);
-        assert_eq!(app.file_name, file_name);
-        assert_eq!(app.project_name, project_name);
+        assert_eq!(platform.binds(), 2);
+        assert_eq!(app.file_name(), file_name);
+        assert_eq!(app.project_name(), project_name.as_deref());
     }
 
     fn colored_png(width: u32, height: u32, pixel: Rgba) -> Vec<u8> {
@@ -3024,10 +3639,10 @@ mod tests {
     ) -> (GenerationRequest, GenerationReply) {
         app.open_generate();
         app.generate.prompt = prompt.to_string();
-        let revision = app.session.revision();
+        let revision = app.session().revision();
         let pixels = current(app);
         app.submit_generation();
-        assert_eq!(app.session.revision(), revision);
+        assert_eq!(app.session().revision(), revision);
         assert_eq!(current(app), pixels);
         assert_eq!(app.generate.note, "Generating…");
         platform.take_generation()
@@ -3042,7 +3657,7 @@ mod tests {
     fn generation_inserts_one_layer_and_undo_does_not_generate_again() {
         let (mut app, platform) = app();
         frame_uploads(&mut app);
-        let bottom = app.active;
+        let bottom = app.active();
         let color = Rgba {
             r: 9,
             g: 8,
@@ -3057,32 +3672,37 @@ mod tests {
         );
         assert_eq!(platform.generation_count(), 0);
         finish_generation(&mut app, reply, colored_png(1, 1, color));
-        let inserted = app.active;
+        let inserted = app.active();
         assert_ne!(inserted, bottom);
         assert_eq!(
-            app.session.document().layer_name(inserted).unwrap(),
+            app.session().document().layer_name(inserted).unwrap(),
             "red circle"
         );
         assert_eq!(
-            app.session.document().pixel(inserted, 0, 0).unwrap(),
+            app.session().document().pixel(inserted, 0, 0).unwrap(),
             Some(color)
         );
         assert_eq!(
-            app.session.document().pixel(inserted, 1, 0).unwrap(),
+            app.session().document().pixel(inserted, 1, 0).unwrap(),
             Some(color)
         );
         assert_eq!(app.generate.note, "Inserted a layer.");
-        let saved = project_bytes(app.session.document()).unwrap();
+        let saved = project_bytes(app.session().document()).unwrap();
         let opened = document_from_project(&saved).unwrap();
         let opened_id = opened.layer_ids().last().unwrap();
         assert_eq!(opened.layer_name(opened_id).unwrap(), "red circle");
         assert_eq!(opened.pixel(opened_id, 0, 0).unwrap(), Some(color));
 
         app.undo();
-        assert!(app.session.document().layer_ids().all(|id| id != inserted));
+        assert!(
+            app.session()
+                .document()
+                .layer_ids()
+                .all(|id| id != inserted)
+        );
         app.redo();
         assert_eq!(
-            app.session.document().pixel(inserted, 0, 0).unwrap(),
+            app.session().document().pixel(inserted, 0, 0).unwrap(),
             Some(color)
         );
         assert_eq!(platform.generation_count(), 0);
@@ -3096,14 +3716,14 @@ mod tests {
         let (_request, reply) = begin_generation(&mut app, &platform, "blue square");
         finish_generation(&mut app, reply, colored_png(1, 1, second));
         assert_eq!(
-            app.session.document().pixel(inserted, 0, 0).unwrap(),
+            app.session().document().pixel(inserted, 0, 0).unwrap(),
             Some(color)
         );
         assert_eq!(
-            app.session.document().pixel(app.active, 0, 0).unwrap(),
+            app.session().document().pixel(app.active(), 0, 0).unwrap(),
             Some(second)
         );
-        assert_ne!(app.active, inserted);
+        assert_ne!(app.active(), inserted);
     }
 
     #[test]
@@ -3127,15 +3747,15 @@ mod tests {
         source.set_pixel(source_id, 0, 0, near).unwrap();
         source.set_pixel(source_id, 6, 6, far).unwrap();
         finish_generation(&mut app, reply, png_bytes(&source).unwrap());
-        let inserted = app.active;
-        assert_eq!(app.session.document().width(), 4);
-        assert_eq!(app.session.document().height(), 4);
+        let inserted = app.active();
+        assert_eq!(app.session().document().width(), 4);
+        assert_eq!(app.session().document().height(), 4);
         assert_eq!(
-            app.session.document().pixel(inserted, 0, 0).unwrap(),
+            app.session().document().pixel(inserted, 0, 0).unwrap(),
             Some(near)
         );
         assert_eq!(
-            app.session.document().pixel(inserted, 3, 3).unwrap(),
+            app.session().document().pixel(inserted, 3, 3).unwrap(),
             Some(far)
         );
     }
@@ -3150,7 +3770,7 @@ mod tests {
         send(&mut app, vec![button(from, true)]);
         send(&mut app, vec![egui::Event::PointerMoved(to)]);
         assert!(app.painting.is_drawing());
-        let snapshot = app.session.document().composite_rgba8();
+        let snapshot = app.session().document().composite_rgba8();
         let (_request, reply) = begin_generation(&mut app, &platform, "during the stroke");
         finish_generation(
             &mut app,
@@ -3167,21 +3787,21 @@ mod tests {
             ),
         );
         assert!(app.painting.is_drawing());
-        assert_eq!(app.session.document().layer_ids().count(), 1);
-        assert_eq!(app.session.document().composite_rgba8(), snapshot);
+        assert_eq!(app.session().document().layer_ids().count(), 1);
+        assert_eq!(app.session().document().composite_rgba8(), snapshot);
         assert_eq!(
             app.generate.note,
             "The image will be inserted when the current edit finishes."
         );
         send(&mut app, vec![button(to, false)]);
         assert!(!app.painting.is_drawing());
-        assert_eq!(app.session.document().layer_ids().count(), 2);
+        assert_eq!(app.session().document().layer_ids().count(), 2);
         assert_eq!(app.generate.note, "Inserted a layer.");
         app.undo();
-        assert_eq!(app.session.document().layer_ids().count(), 1);
-        assert_ne!(app.session.document().composite_rgba8(), snapshot);
+        assert_eq!(app.session().document().layer_ids().count(), 1);
+        assert_ne!(app.session().document().composite_rgba8(), snapshot);
         app.undo();
-        assert_eq!(app.session.document().composite_rgba8(), snapshot);
+        assert_eq!(app.session().document().composite_rgba8(), snapshot);
     }
 
     #[test]
@@ -3210,16 +3830,16 @@ mod tests {
             ),
         );
         assert!(app.selecting.is_gesturing());
-        assert_eq!(app.session.document().layer_ids().count(), 1);
+        assert_eq!(app.session().document().layer_ids().count(), 1);
         send(&mut app, vec![button(to, false)]);
         assert!(!app.selecting.is_gesturing());
-        assert_eq!(app.session.document().layer_ids().count(), 2);
-        assert!(matches!(app.session.selection(), Selection::Active(_)));
+        assert_eq!(app.session().document().layer_ids().count(), 2);
+        assert!(matches!(app.session().selection(), Selection::Active(_)));
         app.undo();
-        assert_eq!(app.session.document().layer_ids().count(), 1);
-        assert!(matches!(app.session.selection(), Selection::Active(_)));
+        assert_eq!(app.session().document().layer_ids().count(), 1);
+        assert!(matches!(app.session().selection(), Selection::Active(_)));
         app.undo();
-        assert!(matches!(app.session.selection(), Selection::Inactive));
+        assert!(matches!(app.session().selection(), Selection::Inactive));
     }
 
     #[test]
@@ -3227,7 +3847,7 @@ mod tests {
         let (mut app, platform) = app();
         let (_request, reply) = begin_generation(&mut app, &platform, "during the dialog");
         app.open_resize();
-        let revision = app.session.revision();
+        let revision = app.session().revision();
         finish_generation(
             &mut app,
             reply,
@@ -3242,21 +3862,21 @@ mod tests {
                 },
             ),
         );
-        assert_eq!(app.session.revision(), revision);
-        assert_eq!(app.session.document().layer_ids().count(), 1);
+        assert_eq!(app.session().revision(), revision);
+        assert_eq!(app.session().document().layer_ids().count(), 1);
         app.cancel_resize_or_blur();
         frame_uploads(&mut app);
-        assert_eq!(app.session.document().layer_ids().count(), 2);
+        assert_eq!(app.session().document().layer_ids().count(), 2);
         assert_eq!(app.generate.note, "Inserted a layer.");
     }
 
     #[test]
     fn edits_during_generation_stay_and_a_stale_result_does_not() {
         let (mut app, platform) = app();
-        let target = app.active;
+        let target = app.active();
         let (_request, reply) = begin_generation(&mut app, &platform, "keep edits");
         app.add_layer();
-        let added = app.active;
+        let added = app.active();
         app.execute(Command::Resize {
             width: 6,
             height: 5,
@@ -3268,24 +3888,25 @@ mod tests {
             a: 255,
         };
         finish_generation(&mut app, reply, colored_png(1, 1, color));
-        assert_eq!(app.session.document().width(), 6);
-        assert!(app.session.document().layer_ids().any(|id| id == added));
-        let inserted = app.active;
-        let ids: Vec<_> = app.session.document().layer_ids().collect();
+        assert_eq!(app.session().document().width(), 6);
+        assert!(app.session().document().layer_ids().any(|id| id == added));
+        let inserted = app.active();
+        let ids: Vec<_> = app.session().document().layer_ids().collect();
         assert_eq!(ids.iter().position(|id| *id == inserted), Some(1));
         assert_eq!(ids[0], target);
         assert_eq!(
-            app.session.document().pixel(inserted, 0, 0).unwrap(),
+            app.session().document().pixel(inserted, 0, 0).unwrap(),
             Some(color)
         );
     }
 
     #[test]
-    fn a_result_for_a_replaced_document_is_discarded() {
+    fn a_result_lands_on_the_document_that_started_it() {
         let (mut app, platform) = app();
+        let original = app.document_id.unwrap();
         let (_request, reply) = begin_generation(&mut app, &platform, "stale");
         app.install(Document::new(2, 2).unwrap(), "other.png".to_string(), false);
-        let revision = app.session.revision();
+        let revision = app.session().revision();
         let color = Rgba {
             r: 12,
             g: 0,
@@ -3293,21 +3914,120 @@ mod tests {
             a: 255,
         };
         finish_generation(&mut app, reply, colored_png(1, 1, color));
-        assert_eq!(app.session.revision(), revision);
-        assert_eq!(app.session.document().layer_ids().count(), 1);
-        assert!(app.status.contains("no longer open"));
+        assert_eq!(app.session().revision(), revision);
+        assert_eq!(app.session().document().layer_ids().count(), 1);
+        assert_eq!(app.file_name(), "other.png");
+        app.switch_to(original);
+        assert_eq!(app.session().document().layer_ids().count(), 2);
+        assert_eq!(app.generate.note, "Inserted a layer.");
+    }
+
+    #[test]
+    fn a_result_for_a_closed_document_is_discarded() {
+        let (mut app, platform) = app();
+        let (_request, reply) = begin_generation(&mut app, &platform, "stale");
+        app.close_document();
+        let color = Rgba {
+            r: 12,
+            g: 0,
+            b: 0,
+            a: 255,
+        };
+        finish_generation(&mut app, reply, colored_png(1, 1, color));
+        assert!(app.document_id.is_none());
+        assert!(app.status().contains("no longer open"));
+    }
+
+    #[test]
+    fn each_document_keeps_its_history_and_view_until_close() {
+        let (mut app, platform) = placed_app();
+        let wide = app.document_id.unwrap();
+        let (_, screen) = placement(&app);
+        pinch(&mut app, screen.rect.center(), 0.5);
+        let zoomed = placement(&app).0;
+        app.rotate();
+        let edited = current(&app);
+
+        app.new_document();
+        set_new_size(&mut app, "5", "2");
+        app.create_document();
+        let created = app.document_id.unwrap();
+        assert_ne!(created, wide);
+        assert!(app.studio.is_open(wide));
+        assert_eq!(current(&app), snapshot(&Document::new(5, 2).unwrap()));
+        app.undo();
+        assert_eq!(app.status(), EngineError::EmptyHistory.to_string());
+
+        app.switch_to(wide);
+        assert_eq!(current(&app), edited);
+        assert_eq!(placement(&app).0, zoomed);
+        app.switch_to(created);
+        let blocked = close_requested_frame(&mut app);
+        assert!(
+            blocked
+                .commands
+                .contains(&egui::ViewportCommand::CancelClose)
+        );
+        assert!(matches!(app.modal, Modal::ConfirmDiscard(Discard::Close)));
+        app.close_modal();
+        app.switch_to(wide);
+        app.undo();
+        assert_ne!(current(&app), edited);
+
+        open_with(&mut app, &platform, opened("photo.png", photo_png()));
+        let photo_id = app.document_id.unwrap();
+        assert_eq!(app.file_name(), "photo.png");
+        assert!(app.studio.is_open(wide));
+        assert!(app.studio.is_open(created));
+
+        app.close_document();
+        assert!(!app.studio.is_open(photo_id));
+        assert!(app.studio.is_open(wide));
+        assert!(app.studio.is_open(created));
+        app.switch_to(wide);
+        assert_eq!(app.file_name(), "wide.png");
+
+        app.rotate();
+        app.close_document();
+        assert!(matches!(
+            app.modal,
+            Modal::ConfirmDiscard(Discard::CloseDocument)
+        ));
+        assert!(app.studio.is_open(wide));
+        app.close_modal();
+        assert!(app.studio.is_open(wide));
+        app.close_document();
+        app.confirm_discard();
+        assert!(!app.studio.is_open(wide));
+        assert!(app.studio.is_open(created));
+    }
+
+    #[test]
+    fn a_dialog_stays_with_the_document_on_screen() {
+        let (mut app, _platform) = app();
+        let first = app.document_id.unwrap();
+        app.install(Document::new(3, 3).unwrap(), "other.png".to_string(), false);
+        let other = app.document_id.unwrap();
+        app.switch_to(first);
+        app.open_resize();
+        app.switch_to(other);
+        assert_eq!(app.document_id, Some(first));
+        assert!(matches!(app.modal, Modal::Resize { .. }));
+        app.close_document();
+        assert_eq!(app.document_id, Some(first));
+        assert!(matches!(app.modal, Modal::Resize { .. }));
     }
 
     #[test]
     fn deleting_the_target_layer_discards_the_image() {
         let (mut app, platform) = app();
         app.add_layer();
-        let top = app.active;
-        let bottom = app.session.document().layer_ids().next().unwrap();
+        let top = app.active();
+        let bottom = app.session().document().layer_ids().next().unwrap();
         app.select_layer(bottom);
         let (_request, reply) = begin_generation(&mut app, &platform, "gone");
         app.delete_layer();
-        let revision = app.session.revision();
+        let revision = app.session().revision();
         finish_generation(
             &mut app,
             reply,
@@ -3322,20 +4042,20 @@ mod tests {
                 },
             ),
         );
-        assert_eq!(app.session.revision(), revision);
+        assert_eq!(app.session().revision(), revision);
         assert_eq!(
-            app.session.document().layer_ids().collect::<Vec<_>>(),
+            app.session().document().layer_ids().collect::<Vec<_>>(),
             vec![top]
         );
-        assert!(app.status.contains("target layer"));
+        assert!(app.status().contains("target layer"));
     }
 
     #[test]
     fn cancel_failure_and_a_bad_image_leave_history_alone() {
         let (mut app, platform) = app();
         app.add_layer();
-        let revision = app.session.revision();
-        let layers = app.session.document().layer_ids().count();
+        let revision = app.session().revision();
+        let layers = app.session().document().layer_ids().count();
         let (_request, reply) = begin_generation(&mut app, &platform, "cancel me");
         app.cancel_generation();
         assert_eq!(
@@ -3353,29 +4073,29 @@ mod tests {
             },
         ));
         app.receive_generation();
-        assert_eq!(app.session.revision(), revision);
-        assert_eq!(app.session.document().layer_ids().count(), layers);
+        assert_eq!(app.session().revision(), revision);
+        assert_eq!(app.session().document().layer_ids().count(), layers);
 
         let (_request, reply) = begin_generation(&mut app, &platform, "bad service");
         reply.fail("the image service rejected the request");
         app.receive_generation();
-        assert_eq!(app.session.revision(), revision);
-        assert_eq!(app.status, "the image service rejected the request");
+        assert_eq!(app.session().revision(), revision);
+        assert_eq!(app.status(), "the image service rejected the request");
 
         let (_request, reply) = begin_generation(&mut app, &platform, "bad bytes");
         reply.succeed(b"not a png".to_vec());
         app.receive_generation();
-        assert_eq!(app.session.revision(), revision);
-        assert_eq!(app.session.document().layer_ids().count(), layers);
+        assert_eq!(app.session().revision(), revision);
+        assert_eq!(app.session().document().layer_ids().count(), layers);
         app.undo();
-        assert_eq!(app.session.document().layer_ids().count(), 1);
+        assert_eq!(app.session().document().layer_ids().count(), 1);
     }
 
     #[test]
     fn a_cancelled_request_blocks_another_until_the_worker_returns() {
         let (mut app, platform) = app();
-        let revision = app.session.revision();
-        let layers = app.session.document().layer_ids().count();
+        let revision = app.session().revision();
+        let layers = app.session().document().layer_ids().count();
         let (_request, reply) = begin_generation(&mut app, &platform, "first");
         app.cancel_generation();
         app.cancel_generation();
@@ -3384,12 +4104,12 @@ mod tests {
         assert_eq!(platform.generation_count(), 0);
         app.submit_generation();
         assert_eq!(platform.generation_count(), 0);
-        assert_eq!(app.session.revision(), revision);
+        assert_eq!(app.session().revision(), revision);
         reply.fail("generation was cancelled");
         app.receive_generation();
-        assert_eq!(app.session.revision(), revision);
-        assert_eq!(app.session.document().layer_ids().count(), layers);
-        assert_eq!(app.status, "");
+        assert_eq!(app.session().revision(), revision);
+        assert_eq!(app.session().document().layer_ids().count(), layers);
+        assert_eq!(app.status(), "");
         assert!(app.generate.note.contains("charge"));
 
         let (_request, reply) = begin_generation(&mut app, &platform, "second");
@@ -3408,8 +4128,8 @@ mod tests {
             },
         ));
         app.receive_generation();
-        assert_eq!(app.session.revision(), revision);
-        assert_eq!(app.session.document().layer_ids().count(), layers);
+        assert_eq!(app.session().revision(), revision);
+        assert_eq!(app.session().document().layer_ids().count(), layers);
 
         let (_request, reply) = begin_generation(&mut app, &platform, "third");
         finish_generation(
@@ -3426,14 +4146,14 @@ mod tests {
                 },
             ),
         );
-        assert_eq!(app.session.document().layer_ids().count(), layers + 1);
+        assert_eq!(app.session().document().layer_ids().count(), layers + 1);
         assert_eq!(
-            app.session.document().layer_name(app.active).unwrap(),
+            app.session().document().layer_name(app.active()).unwrap(),
             "third"
         );
         app.undo();
-        assert_eq!(app.session.revision(), revision);
-        assert_eq!(app.session.document().layer_ids().count(), layers);
+        assert_eq!(app.session().revision(), revision);
+        assert_eq!(app.session().document().layer_ids().count(), layers);
     }
 
     #[test]
@@ -3446,7 +4166,7 @@ mod tests {
         send(&mut app, vec![button(from, true)]);
         send(&mut app, vec![egui::Event::PointerMoved(to)]);
         assert!(app.painting.is_drawing());
-        let revision = app.session.revision();
+        let revision = app.session().revision();
         let (_request, reply) = begin_generation(&mut app, &platform, "held");
         finish_generation(
             &mut app,
@@ -3463,7 +4183,7 @@ mod tests {
             ),
         );
         assert!(app.painting.is_drawing());
-        assert_eq!(app.session.revision(), revision);
+        assert_eq!(app.session().revision(), revision);
         app.cancel_generation();
         assert_eq!(
             app.generate.note,
@@ -3475,7 +4195,7 @@ mod tests {
         let (_request, reply) = platform.take_generation();
         send(&mut app, vec![button(to, false)]);
         assert!(!app.painting.is_drawing());
-        assert_eq!(app.session.document().layer_ids().count(), 1);
+        assert_eq!(app.session().document().layer_ids().count(), 1);
         reply.succeed(colored_png(
             1,
             1,
@@ -3488,25 +4208,25 @@ mod tests {
         ));
         app.receive_generation();
         assert_eq!(
-            app.session.document().layer_name(app.active).unwrap(),
+            app.session().document().layer_name(app.active()).unwrap(),
             "after held"
         );
-        assert_eq!(app.session.document().layer_ids().count(), 2);
+        assert_eq!(app.session().document().layer_ids().count(), 2);
     }
 
     #[test]
     fn the_reference_is_the_canvas_from_when_generation_started() {
         let (mut app, platform) = app();
-        let original = png_bytes(app.session.document()).unwrap();
+        let original = png_bytes(app.session().document()).unwrap();
         app.open_generate();
         app.generate.prompt = "from the canvas".to_string();
         app.generate.reference = true;
         app.submit_generation();
         let (request, reply) = platform.take_generation();
         assert_eq!(request.reference_png.as_deref(), Some(original.as_slice()));
-        let id = app.active;
+        let id = app.active();
         app.execute(Command::SetLayerOpacity { id, opacity: 0.5 });
-        let changed = png_bytes(app.session.document()).unwrap();
+        let changed = png_bytes(app.session().document()).unwrap();
         assert_ne!(changed, original);
         finish_generation(
             &mut app,
@@ -3523,7 +4243,7 @@ mod tests {
             ),
         );
         assert_eq!(platform.generation_count(), 0);
-        assert!(app.session.document().layer_ids().count() > 1);
+        assert!(app.session().document().layer_ids().count() > 1);
     }
 
     #[test]
@@ -3535,12 +4255,12 @@ mod tests {
         frame_uploads(&mut app);
         app.submit_generation();
         assert_eq!(platform.generation_count(), 0);
-        assert!(app.status.contains("not available"));
+        assert!(app.status().contains("not available"));
 
         platform.generation_blocked.set(false);
         app.generate.prompt.clear();
         app.submit_generation();
         assert_eq!(platform.generation_count(), 0);
-        assert_eq!(app.status, "Enter a prompt.");
+        assert_eq!(app.status(), "Enter a prompt.");
     }
 }

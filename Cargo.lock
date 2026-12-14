@@ -2000,7 +2000,9 @@ name = "lascaux"
 version = "0.1.0"
 dependencies = [
  "js-sys",
+ "lascaux-engine",
  "lascaux-generate",
+ "lascaux-studio",
  "lascaux-ui",
  "pollster",
  "rfd",
@@ -2054,6 +2056,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "lascaux-studio"
+version = "0.1.0"
+dependencies = [
+ "lascaux-engine",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "lascaux-ui"
 version = "0.1.0"
 dependencies = [
@@ -2061,6 +2071,7 @@ dependencies = [
  "egui",
  "lascaux-engine",
  "lascaux-generate",
+ "lascaux-studio",
 ]
 
 [[package]]

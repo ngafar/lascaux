@@ -8,6 +8,10 @@ rust-version.workspace = true
 [dependencies]
 lascaux-ui = { path = "../../crates/lascaux-ui" }
 
+[dev-dependencies]
+lascaux-engine = { path = "../../crates/lascaux-engine" }
+lascaux-studio = { path = "../../crates/lascaux-studio" }
+
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 lascaux-generate = { path = "../../crates/lascaux-generate" }
 pollster = "1"

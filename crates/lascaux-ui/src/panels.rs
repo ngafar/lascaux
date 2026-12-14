@@ -6,9 +6,13 @@ const RGBA8: &str = "8-bit RGBA";
 
 pub(crate) fn properties(ui: &mut egui::Ui, app: &mut LascauxApp) {
     ui.take_available_width();
+    if app.document_id.is_none() {
+        ui.label("No open document");
+        return;
+    }
     let marker = if app.unsaved() { "*" } else { "" };
-    ui.label(format!("{}{marker}", app.file_name));
-    let document = app.session.document();
+    ui.label(format!("{}{marker}", app.file_name()));
+    let document = app.session().document();
     ui.label(format!("{} × {}", document.width(), document.height()));
     ui.label(RGBA8);
     ui.separator();
@@ -16,24 +20,33 @@ pub(crate) fn properties(ui: &mut egui::Ui, app: &mut LascauxApp) {
 }
 
 pub(crate) fn center(ui: &mut egui::Ui, app: &mut LascauxApp) {
+    if app.document_id.is_none() {
+        ui.label("No open document");
+        if !app.status().is_empty() {
+            ui.label(app.status());
+        }
+        return;
+    }
     let available = ui.available_rect_before_wrap();
     let line = ui.text_style_height(&egui::TextStyle::Body);
     let (canvas_rect, status_rect) = available.split_top_bottom_at_y(available.bottom() - line);
-    let revision = app.session.revision();
-    let active = app.active;
+    let revision = app.session().revision();
+    let active = app.active();
     let enabled = matches!(app.modal, super::Modal::None);
     let settings = app.brush;
     let CanvasOutput { view, command } =
         paint_canvas(ui, canvas_rect, app, revision, active, enabled, &settings);
     if let Some(command) = command {
         app.execute(command);
-        app.canvas.accept_stroke(revision, app.session.revision());
+        let after = app.session().revision();
+        app.view_mut().accept_stroke(revision, after);
     }
     let (width, height) = {
-        let document = app.session.document();
+        let document = app.session().document();
         (document.width(), document.height())
     };
-    status(ui, status_rect, view, width, height, &app.status);
+    let status_text = app.status().to_string();
+    status(ui, status_rect, view, width, height, &status_text);
 }
 
 fn paint_canvas(
@@ -46,16 +59,25 @@ fn paint_canvas(
     settings: &BrushSettings,
 ) -> CanvasOutput {
     let mode = app.selection_mode;
+    let tool = app.tool();
+    let document_id = app.document_id.expect("a document is open");
     let super::LascauxApp {
-        session,
-        canvas,
+        studio,
+        views,
         painting,
         selecting,
         ..
     } = app;
+    let session = studio
+        .session(document_id)
+        .expect("the window document is open");
+    let canvas = views
+        .get_mut(&document_id)
+        .expect("an open document keeps its view");
     ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
         canvas.show(
             ui,
+            document_id,
             session.document(),
             revision,
             PaintInput {
@@ -63,6 +85,7 @@ fn paint_canvas(
                 settings,
                 painting,
                 enabled,
+                tool,
             },
             SelectionInput {
                 selection: session.selection(),

@@ -25,25 +25,25 @@ pub(crate) fn show(ui: &mut egui::Ui, app: &mut LascauxApp) {
     });
 
     let current = app
-        .session
+        .session()
         .document()
-        .opacity(app.active)
+        .opacity(app.active())
         .map(|opacity| opacity.value())
         .unwrap_or(1.0);
-    let mut value = app.opacity_draft.unwrap_or(current);
+    let mut value = app.context().opacity_draft.unwrap_or(current);
     ui.label(format!("Opacity {value:.2}"));
     ui.spacing_mut().slider_width = 100.0;
     let response = ui.add(egui::Slider::new(&mut value, 0.0..=1.0).show_value(false));
     if response.drag_stopped() || response.lost_focus() {
-        app.opacity_draft = None;
+        app.context_mut().opacity_draft = None;
         if value != current {
             app.set_layer_opacity(value);
         }
     } else if response.dragged() || response.changed() {
-        app.opacity_draft = Some(value);
+        app.context_mut().opacity_draft = Some(value);
     }
 
-    let active = app.active;
+    let active = app.active();
     ui.horizontal(|ui| {
         if ui.button("Up").clicked() {
             app.move_layer(active, 1);
@@ -53,7 +53,7 @@ pub(crate) fn show(ui: &mut egui::Ui, app: &mut LascauxApp) {
         }
     });
 
-    let mut name_draft = app.name_draft.clone();
+    let mut name_draft = app.context().name_draft.clone();
     let rows = layer_rows(app);
     let mut commit_name = None;
     let mut pick = None;
@@ -110,7 +110,7 @@ pub(crate) fn show(ui: &mut egui::Ui, app: &mut LascauxApp) {
             }
         });
 
-    app.name_draft = name_draft;
+    app.context_mut().name_draft = name_draft;
     if let Some(name) = commit_name {
         app.rename_layer(active, name);
     }
@@ -123,7 +123,7 @@ pub(crate) fn show(ui: &mut egui::Ui, app: &mut LascauxApp) {
 }
 
 fn layer_rows(app: &LascauxApp) -> Vec<LayerRow> {
-    let document = app.session.document();
+    let document = app.session().document();
     document
         .layer_ids()
         .map(|id| LayerRow {

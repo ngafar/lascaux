@@ -4,7 +4,7 @@ use super::canvas::Tool;
 const BUTTON: f32 = 28.0;
 
 pub(crate) fn show(app: &mut LascauxApp, ui: &mut egui::Ui) {
-    let tool = app.canvas.tool();
+    let tool = app.tool();
     let mut picked = None;
     ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
         if button(ui, tool == Tool::Brush, "Brush (B)", Tool::Brush) {
