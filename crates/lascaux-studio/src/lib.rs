@@ -1,8 +1,11 @@
 //! Editing sessions for more than one document.
 //!
-//! A [`Studio`] owns those sessions. It does not draw, open a window, talk to a
-//! browser, or store files. Zoom, menus, in-progress gestures, and file dialogs
-//! stay in the frontend. See `docs/studio.md`.
+//! A [`Studio`] owns those sessions. A [`World`] places the workspace windows
+//! that show them. Neither draws, opens a window, talks to a browser, or stores
+//! files. Zoom and pan stay on the view in the frontend. See `docs/studio.md`
+//! and `docs/workspace.md`.
+
+mod world;
 
 use std::collections::BTreeMap;
 
@@ -159,7 +162,7 @@ impl Studio {
         self.active
     }
 
-    /// Open documents in tab order, oldest first.
+    /// Open documents in the order they were opened, oldest first.
     pub fn documents(&self) -> impl Iterator<Item = DocumentId> + '_ {
         self.order.iter().copied()
     }
@@ -186,3 +189,8 @@ impl Studio {
         Ok(())
     }
 }
+
+pub use world::{
+    GestureKind, GestureState, ObjectId, ObjectRole, OpenedView, ResizeEdge, SNAP_DISTANCE,
+    TITLE_BAR, ViewId, World, WorldError, WorldPoint, WorldRect,
+};

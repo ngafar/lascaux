@@ -15,6 +15,9 @@ pub(crate) struct PaintInput<'a> {
     pub enabled: bool,
     /// The tool the artist is holding. It is shared across documents.
     pub tool: Tool,
+    /// When false, this view is drawn and does not take the pointer.
+    /// A covered view must not cancel a stroke owned by the view in front.
+    pub drive: bool,
 }
 
 pub(crate) struct SelectionInput<'a> {
@@ -26,6 +29,8 @@ pub(crate) struct SelectionInput<'a> {
 pub(crate) struct CanvasOutput {
     pub view: Option<View>,
     pub command: Option<lascaux_engine::Command>,
+    /// The pointer went down on this canvas, so the world should own a content gesture.
+    pub content_pressed: bool,
 }
 
 const MIN_DEVICE_PIXELS_PER_DOCUMENT_PIXEL: f32 = 0.01;
@@ -254,12 +259,17 @@ impl Canvas {
         let max_side = ui.ctx().input(|input| input.max_texture_side);
         if width as usize > max_side || height as usize > max_side {
             self.texture = None;
-            paint.painting.cancel();
-            selection.selecting.cancel();
+            // A view that does not own the pointer must not cancel a stroke
+            // or a selection that belongs to another document.
+            if paint.drive {
+                paint.painting.cancel();
+                selection.selecting.cancel();
+            }
             ui.label("The document is too large to draw.");
             return CanvasOutput {
                 view: None,
                 command: None,
+                content_pressed: false,
             };
         }
 
@@ -287,23 +297,43 @@ impl Canvas {
         };
         let response = ui.allocate_rect(rect, sense);
         let size = document_size(document);
-        let view = self.navigate(&response, tool, alt, screen, size);
-        let escape =
-            ui.input(|input| input.key_pressed(egui::Key::Escape)) && !ui.ctx().text_edit_focused();
-        if !paint.enabled || escape {
-            selection.selecting.cancel();
+        let view = if paint.drive {
+            self.navigate(&response, tool, alt, screen, size)
         } else {
-            self.track_selection(&response, tool, &view, screen, &mut selection);
+            self.viewport.view(size, screen)
+        };
+        if paint.drive {
+            let escape = ui.input(|input| input.key_pressed(egui::Key::Escape))
+                && !ui.ctx().text_edit_focused();
+            if !paint.enabled || escape {
+                selection.selecting.cancel();
+            } else {
+                self.track_selection(&response, tool, &view, screen, &mut selection);
+            }
+            self.track_stroke(&response, tool, &view, screen, &mut paint);
         }
-        self.track_stroke(&response, tool, &view, screen, &mut paint);
         let coverage = match selection.selection {
             Selection::Inactive => None,
             Selection::Active(mask) => Some(mask),
         };
-        paint.painting.sync(document, coverage);
-        let stroke = self.finish_stroke(&response, &mut paint);
-        let patch = paint.painting.take_patch();
-        let preview = paint.painting.preview_document();
+        if paint.drive {
+            paint.painting.sync(document, coverage);
+        }
+        let stroke = if paint.drive {
+            self.finish_stroke(&response, &mut paint)
+        } else {
+            None
+        };
+        let patch = if paint.drive {
+            paint.painting.take_patch()
+        } else {
+            None
+        };
+        let preview = if paint.drive {
+            paint.painting.preview_document()
+        } else {
+            None
+        };
         let options = egui::TextureOptions {
             magnification: egui::TextureFilter::Nearest,
             minification: egui::TextureFilter::Linear,
@@ -340,24 +370,40 @@ impl Canvas {
             );
             painter.image(texture, visible, uv, egui::Color32::WHITE);
             let edges = self.outline_edges(selection.selection);
-            selection::paint_overlay(
-                &painter,
-                view.document_to_screen(screen),
-                screen.pixels_per_point,
-                rect,
-                selection.selecting,
-                edges,
-            );
+            if paint.drive {
+                selection::paint_overlay(
+                    &painter,
+                    view.document_to_screen(screen),
+                    screen.pixels_per_point,
+                    rect,
+                    selection.selecting,
+                    edges,
+                );
+            } else {
+                let idle = Selecting::new();
+                selection::paint_overlay(
+                    &painter,
+                    view.document_to_screen(screen),
+                    screen.pixels_per_point,
+                    rect,
+                    &idle,
+                    edges,
+                );
+            }
         }
 
-        let selected =
-            if paint.enabled && !escape && response.drag_stopped_by(egui::PointerButton::Primary) {
-                selection.selecting.end(selection.mode)
-            } else {
-                None
-            };
+        let selected = if paint.drive
+            && paint.enabled
+            && response.drag_stopped_by(egui::PointerButton::Primary)
+            && !(ui.input(|input| input.key_pressed(egui::Key::Escape))
+                && !ui.ctx().text_edit_focused())
+        {
+            selection.selecting.end(selection.mode)
+        } else {
+            None
+        };
 
-        if response.hovered() || response.dragged() {
+        if paint.drive && (response.hovered() || response.dragged()) {
             match tool {
                 Tool::Brush | Tool::Eraser => {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::None);
@@ -383,9 +429,11 @@ impl Canvas {
             }
         }
 
+        let content_pressed = paint.drive && response.drag_started_by(egui::PointerButton::Primary);
         CanvasOutput {
             view: Some(view),
             command: stroke.or(selected),
+            content_pressed,
         }
     }
 

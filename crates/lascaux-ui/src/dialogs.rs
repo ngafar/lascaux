@@ -7,10 +7,12 @@ pub(crate) enum Modal {
         height_text: String,
     },
     Resize {
+        document: super::DocumentId,
         width_text: String,
         height_text: String,
     },
     Blur {
+        document: super::DocumentId,
         radius_text: String,
     },
     ConfirmDiscard(Discard),
@@ -18,8 +20,8 @@ pub(crate) enum Modal {
 
 /// What confirming the discard of unsaved edits does.
 pub(crate) enum Discard {
-    /// Close the document on screen.
-    CloseDocument,
+    /// Close the document that was active when the prompt opened.
+    CloseDocument(super::DocumentId),
     /// Close the window.
     Close,
 }
@@ -49,6 +51,7 @@ pub(crate) fn show(app: &mut LascauxApp, ctx: &egui::Context) {
             }
         }
         Modal::Resize {
+            document: _,
             width_text,
             height_text,
         } => {
@@ -68,7 +71,10 @@ pub(crate) fn show(app: &mut LascauxApp, ctx: &egui::Context) {
                 app.cancel_resize_or_blur();
             }
         }
-        Modal::Blur { radius_text } => {
+        Modal::Blur {
+            document: _,
+            radius_text,
+        } => {
             let response = egui::Modal::new(egui::Id::unique("blur")).show(ctx, |ui| {
                 ui.heading("Blur");
                 ui.label("Radius");

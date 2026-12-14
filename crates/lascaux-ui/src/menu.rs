@@ -75,6 +75,39 @@ pub(crate) fn show(app: &mut LascauxApp, ui: &mut egui::Ui) {
                 app.show_actual_size();
             }
         });
+        ui.menu_button("Window", |ui| {
+            if plain(ui, true, "Reset Layout") {
+                app.reset_layout();
+            }
+            if plain(ui, true, "Restore Tools") {
+                app.restore_tools();
+            }
+            if plain(ui, has_document, "Focus Artwork") {
+                app.focus_artwork();
+            }
+            if plain(ui, has_document, "Maximize Artwork") {
+                app.maximize_artwork();
+            }
+            let open_view = app.world.focused_view();
+            if plain(ui, open_view.is_some(), "Close View")
+                && let Some(view) = open_view
+            {
+                app.close_view(view);
+            }
+            ui.separator();
+            let ids: Vec<_> = app.studio.documents().collect();
+            for id in ids {
+                let mark = if app.document_id == Some(id) {
+                    "• "
+                } else {
+                    ""
+                };
+                let label = format!("{mark}{}", app.document_title(id));
+                if plain(ui, true, &label) {
+                    app.switch_to(id);
+                }
+            }
+        });
     });
 }
 
