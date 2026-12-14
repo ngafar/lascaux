@@ -58,10 +58,9 @@ pub enum PlanError {
 
 /// One raster ready for `InsertRasterLayer`.
 ///
-/// `(x, y)` is the document position of source pixel `(0, 0)`. A generated
-/// image whose size is not the canvas size is placed at the top-left. Pixels
-/// that fall outside the canvas are dropped by the insert. The image is not
-/// resampled to the canvas.
+/// A generated image is resampled to the canvas. `(x, y)` is the top-left, and
+/// `width` and `height` are the canvas size, so the layer covers it. A returned
+/// aspect that differs from the canvas is stretched. Nothing is cropped.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlannedRaster {
     pub x: i32,

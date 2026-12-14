@@ -27,9 +27,17 @@ enum Activity {
     Idle,
     /// One request is in flight. A second submit is ignored until it finishes.
     Pending(Pending),
+    /// Cancel was requested. The worker has not returned, so another submit waits.
+    Cancelling {
+        id: u64,
+    },
     /// The image is back. Insertion waits until the active gesture or dialog ends.
     Held(Held),
 }
+
+const CANCELLED_IN_FLIGHT: &str =
+    "Generation cancelled. The image service may still finish this request and charge for it.";
+const CANCELLED_HELD: &str = "Generation cancelled. The image will not be inserted.";
 
 struct Pending {
     id: u64,
@@ -126,14 +134,19 @@ impl LascauxApp {
     }
 
     pub(crate) fn cancel_generation(&mut self) {
-        if let Activity::Pending(pending) = &self.generate.activity {
-            pending.cancel.store(true, Ordering::Relaxed);
+        match replace(&mut self.generate.activity, Activity::Idle) {
+            Activity::Pending(pending) => {
+                pending.cancel.store(true, Ordering::Relaxed);
+                // The worker is still running. Stay busy until its reply arrives
+                // so a new request cannot start. The socket is not aborted.
+                self.generate.activity = Activity::Cancelling { id: pending.id };
+                self.generate.note = CANCELLED_IN_FLIGHT.to_string();
+            }
+            Activity::Held(_) => {
+                self.generate.note = CANCELLED_HELD.to_string();
+            }
+            other => self.generate.activity = other,
         }
-        // Dropping a held image skips the insert. The HTTP call is not aborted,
-        // so the service may still finish the request and bill it.
-        self.generate.activity = Activity::Idle;
-        self.generate.note =
-            "Generation cancelled. The image service may still finish this request.".to_string();
     }
 
     pub(crate) fn receive_generation(&mut self) {
@@ -148,6 +161,12 @@ impl LascauxApp {
     }
 
     fn complete_generation(&mut self, done: GenerationDone) {
+        if let Activity::Cancelling { id } = self.generate.activity
+            && id == done.id
+        {
+            self.generate.activity = Activity::Idle;
+            return;
+        }
         let Activity::Pending(current) = &self.generate.activity else {
             return;
         };
@@ -159,7 +178,7 @@ impl LascauxApp {
             return;
         };
         if pending.cancel.load(Ordering::Relaxed) {
-            self.generate.note = "Generation cancelled.".to_string();
+            self.generate.note = CANCELLED_IN_FLIGHT.to_string();
             return;
         }
         let png = match done.result {
@@ -181,6 +200,9 @@ impl LascauxApp {
         if self.edit_in_progress() {
             return;
         }
+        let Activity::Held(_) = &self.generate.activity else {
+            return;
+        };
         let Activity::Held(held) = replace(&mut self.generate.activity, Activity::Idle) else {
             return;
         };

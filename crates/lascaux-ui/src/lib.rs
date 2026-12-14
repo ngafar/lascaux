@@ -3340,7 +3340,7 @@ mod tests {
         app.cancel_generation();
         assert_eq!(
             app.generate.note,
-            "Generation cancelled. The image service may still finish this request."
+            "Generation cancelled. The image service may still finish this request and charge for it."
         );
         reply.succeed(colored_png(
             1,
@@ -3369,6 +3369,129 @@ mod tests {
         assert_eq!(app.session.document().layer_ids().count(), layers);
         app.undo();
         assert_eq!(app.session.document().layer_ids().count(), 1);
+    }
+
+    #[test]
+    fn a_cancelled_request_blocks_another_until_the_worker_returns() {
+        let (mut app, platform) = app();
+        let revision = app.session.revision();
+        let layers = app.session.document().layer_ids().count();
+        let (_request, reply) = begin_generation(&mut app, &platform, "first");
+        app.cancel_generation();
+        app.cancel_generation();
+        app.generate.prompt = "second".to_string();
+        app.submit_generation();
+        assert_eq!(platform.generation_count(), 0);
+        app.submit_generation();
+        assert_eq!(platform.generation_count(), 0);
+        assert_eq!(app.session.revision(), revision);
+        reply.fail("generation was cancelled");
+        app.receive_generation();
+        assert_eq!(app.session.revision(), revision);
+        assert_eq!(app.session.document().layer_ids().count(), layers);
+        assert_eq!(app.status, "");
+        assert!(app.generate.note.contains("charge"));
+
+        let (_request, reply) = begin_generation(&mut app, &platform, "second");
+        app.cancel_generation();
+        app.generate.prompt = "third".to_string();
+        app.submit_generation();
+        assert_eq!(platform.generation_count(), 0);
+        reply.succeed(colored_png(
+            1,
+            1,
+            Rgba {
+                r: 9,
+                g: 9,
+                b: 9,
+                a: 255,
+            },
+        ));
+        app.receive_generation();
+        assert_eq!(app.session.revision(), revision);
+        assert_eq!(app.session.document().layer_ids().count(), layers);
+
+        let (_request, reply) = begin_generation(&mut app, &platform, "third");
+        finish_generation(
+            &mut app,
+            reply,
+            colored_png(
+                1,
+                1,
+                Rgba {
+                    r: 1,
+                    g: 2,
+                    b: 3,
+                    a: 255,
+                },
+            ),
+        );
+        assert_eq!(app.session.document().layer_ids().count(), layers + 1);
+        assert_eq!(
+            app.session.document().layer_name(app.active).unwrap(),
+            "third"
+        );
+        app.undo();
+        assert_eq!(app.session.revision(), revision);
+        assert_eq!(app.session.document().layer_ids().count(), layers);
+    }
+
+    #[test]
+    fn a_held_image_can_be_cancelled_before_another_request_starts() {
+        let (mut app, platform) = placed_app();
+        press(&mut app, egui::Key::B, egui::Modifiers::NONE);
+        let from = placement(&app).1.rect.center();
+        let to = from + egui::vec2(24.0, 8.0);
+        send(&mut app, vec![egui::Event::PointerMoved(from)]);
+        send(&mut app, vec![button(from, true)]);
+        send(&mut app, vec![egui::Event::PointerMoved(to)]);
+        assert!(app.painting.is_drawing());
+        let revision = app.session.revision();
+        let (_request, reply) = begin_generation(&mut app, &platform, "held");
+        finish_generation(
+            &mut app,
+            reply,
+            colored_png(
+                1,
+                1,
+                Rgba {
+                    r: 8,
+                    g: 0,
+                    b: 0,
+                    a: 255,
+                },
+            ),
+        );
+        assert!(app.painting.is_drawing());
+        assert_eq!(app.session.revision(), revision);
+        app.cancel_generation();
+        assert_eq!(
+            app.generate.note,
+            "Generation cancelled. The image will not be inserted."
+        );
+        app.generate.prompt = "after held".to_string();
+        app.submit_generation();
+        assert_eq!(platform.generation_count(), 1);
+        let (_request, reply) = platform.take_generation();
+        send(&mut app, vec![button(to, false)]);
+        assert!(!app.painting.is_drawing());
+        assert_eq!(app.session.document().layer_ids().count(), 1);
+        reply.succeed(colored_png(
+            1,
+            1,
+            Rgba {
+                r: 0,
+                g: 8,
+                b: 0,
+                a: 255,
+            },
+        ));
+        app.receive_generation();
+        assert_eq!(
+            app.session.document().layer_name(app.active).unwrap(),
+            "after held"
+        );
+        assert_eq!(app.session.document().layer_ids().count(), 2);
     }
 
     #[test]
