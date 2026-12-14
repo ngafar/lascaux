@@ -48,6 +48,6 @@ pub(crate) fn show(app: &mut LascauxApp, ui: &mut egui::Ui) {
         app.canvas.fit();
     }
     if actual {
-        app.canvas.actual_size(app.session.document());
+        app.show_actual_size();
     }
 }

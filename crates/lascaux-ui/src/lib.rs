@@ -1,8 +1,9 @@
 //! Editor window for Lascaux.
 //!
-//! The window shows the current document. Resize, rotate, blur, layer edits, paint, selection,
-//! undo, and redo call [`Session::execute`]. New and Open replace the document and its history.
-//! The active layer belongs to the window. Choosing a layer leaves the session unchanged.
+//! The window shows one document from a [`Studio`]. Resize, rotate, blur, layer edits, paint,
+//! selection, undo, and redo call [`Studio::execute`] for that document. New and Open close it
+//! and open another. The active layer belongs to the window. Choosing a layer leaves the session
+//! unchanged.
 //! Open, Import as Layer, Save, Save As, and Export reach files through the shell's [`Platform`].
 //! Saving a project does not add a history entry.
 
@@ -23,9 +24,10 @@ use std::mem::replace;
 use std::sync::mpsc;
 
 use lascaux_engine::{
-    Command, Document, LayerId, Revision, Rgba, SelectionMode, Session, document_from_png,
+    Command, Document, LayerId, Revision, Rgba, SelectionMode, document_from_png,
     document_from_project, png_bytes, project_bytes, raster_from_png,
 };
+use lascaux_studio::{DocumentId, Studio};
 
 use canvas::Canvas;
 pub(crate) use dialogs::{Discard, Modal};
@@ -39,7 +41,9 @@ use selection::Selecting;
 const UNTITLED: &str = "untitled.png";
 
 struct LascauxApp {
-    session: Session,
+    /// Open editing sessions. The window shows `document_id`.
+    studio: Studio,
+    document_id: DocumentId,
     platform: Box<dyn Platform>,
     /// Name shown in the window. A project name when one is open, otherwise the PNG name.
     file_name: String,
@@ -63,8 +67,6 @@ struct LascauxApp {
     canvas: Canvas,
     file_task: Option<FileTask>,
     modal: Modal,
-    /// Changes when the window installs a different document. Edits keep it.
-    document_epoch: u64,
     next_generation: u64,
     generate: generate::GenerateUi,
     ctx: egui::Context,
@@ -77,21 +79,46 @@ struct LascauxApp {
 
 /// The platform request whose [`Reply`] has not arrived. At most one at a time.
 enum FileTask {
-    Opening,
-    Importing,
-    Exporting,
-    Saving { revision: Revision },
+    Opening {
+        document: DocumentId,
+    },
+    Importing {
+        document: DocumentId,
+    },
+    Exporting {
+        document: DocumentId,
+    },
+    Saving {
+        document: DocumentId,
+        revision: Revision,
+    },
+}
+
+impl FileTask {
+    fn document(&self) -> DocumentId {
+        match self {
+            Self::Opening { document }
+            | Self::Importing { document }
+            | Self::Exporting { document }
+            | Self::Saving { document, .. } => *document,
+        }
+    }
 }
 
 impl LascauxApp {
     fn new(platform: Box<dyn Platform>, ctx: egui::Context) -> Self {
-        let session = Session::new(startup_document());
+        let mut studio = Studio::new();
+        let document_id = studio.open(startup_document());
+        let session = studio
+            .session(document_id)
+            .expect("the window document is open");
         let saved = session.revision();
         let active = top_layer(session.document());
         let (sender, events) = mpsc::channel();
         let (gen_sender, gen_events) = mpsc::channel();
         Self {
-            session,
+            studio,
+            document_id,
             platform,
             file_name: UNTITLED.to_string(),
             export_name: UNTITLED.to_string(),
@@ -108,7 +135,6 @@ impl LascauxApp {
             canvas: Canvas::new(),
             file_task: None,
             modal: Modal::None,
-            document_epoch: 1,
             next_generation: 1,
             generate: generate::GenerateUi::new(),
             ctx,
@@ -120,8 +146,20 @@ impl LascauxApp {
         }
     }
 
+    fn session(&self) -> &lascaux_engine::Session {
+        self.studio
+            .session(self.document_id)
+            .expect("the window document is open")
+    }
+
+    pub(crate) fn show_actual_size(&mut self) {
+        let width = self.session().document().width();
+        let height = self.session().document().height();
+        self.canvas.actual_size(width, height);
+    }
+
     fn unsaved(&self) -> bool {
-        self.session.revision() != self.saved
+        self.session().revision() != self.saved
     }
 
     fn file_menu_enabled(&self) -> bool {
@@ -159,7 +197,7 @@ impl LascauxApp {
 
     fn execute(&mut self, command: Command) {
         self.cancel_gestures();
-        match self.session.execute(command) {
+        match self.studio.execute(self.document_id, command) {
             Ok(()) => {
                 self.status.clear();
                 self.ensure_active();
@@ -170,14 +208,14 @@ impl LascauxApp {
 
     fn ensure_active(&mut self) {
         if self
-            .session
+            .session()
             .document()
             .layer_ids()
             .any(|id| id == self.active)
         {
             return;
         }
-        self.active = top_layer(self.session.document());
+        self.active = top_layer(self.session().document());
         self.clear_drafts();
     }
 
@@ -187,7 +225,12 @@ impl LascauxApp {
     }
 
     fn select_layer(&mut self, id: LayerId) {
-        if !self.session.document().layer_ids().any(|layer| layer == id) {
+        if !self
+            .session()
+            .document()
+            .layer_ids()
+            .any(|layer| layer == id)
+        {
             return;
         }
         if self.active != id {
@@ -205,11 +248,11 @@ impl LascauxApp {
     }
 
     fn add_layer(&mut self) {
-        let before: Vec<LayerId> = self.session.document().layer_ids().collect();
+        let before: Vec<LayerId> = self.session().document().layer_ids().collect();
         self.clear_drafts();
         self.execute(Command::AddLayer);
         let Some(added) = self
-            .session
+            .session()
             .document()
             .layer_ids()
             .find(|id| !before.contains(id))
@@ -221,11 +264,11 @@ impl LascauxApp {
 
     fn duplicate_layer(&mut self) {
         let source = self.active;
-        let before: Vec<LayerId> = self.session.document().layer_ids().collect();
+        let before: Vec<LayerId> = self.session().document().layer_ids().collect();
         self.clear_drafts();
         self.execute(Command::DuplicateLayer { id: source });
         let Some(added) = self
-            .session
+            .session()
             .document()
             .layer_ids()
             .find(|id| !before.contains(id))
@@ -237,7 +280,7 @@ impl LascauxApp {
 
     fn delete_layer(&mut self) {
         let id = self.active;
-        let ids: Vec<LayerId> = self.session.document().layer_ids().collect();
+        let ids: Vec<LayerId> = self.session().document().layer_ids().collect();
         let successor = ids.iter().position(|layer| *layer == id).and_then(|index| {
             ids.get(index + 1).copied().or_else(|| {
                 index
@@ -247,7 +290,12 @@ impl LascauxApp {
         });
         self.clear_drafts();
         self.execute(Command::DeleteLayer { id });
-        if self.session.document().layer_ids().any(|layer| layer == id) {
+        if self
+            .session()
+            .document()
+            .layer_ids()
+            .any(|layer| layer == id)
+        {
             return;
         }
         if let Some(successor) = successor {
@@ -256,7 +304,7 @@ impl LascauxApp {
     }
 
     fn rename_layer(&mut self, id: LayerId, name: String) {
-        let Ok(current) = self.session.document().layer_name(id) else {
+        let Ok(current) = self.session().document().layer_name(id) else {
             return;
         };
         if name == current {
@@ -268,7 +316,7 @@ impl LascauxApp {
     }
 
     fn move_layer(&mut self, id: LayerId, delta: i32) {
-        let ids: Vec<LayerId> = self.session.document().layer_ids().collect();
+        let ids: Vec<LayerId> = self.session().document().layer_ids().collect();
         let Some(index) = ids.iter().position(|layer| *layer == id) else {
             return;
         };
@@ -297,7 +345,7 @@ impl LascauxApp {
     }
 
     fn new_document(&mut self) {
-        let document = self.session.document();
+        let document = self.session().document();
         self.modal = Modal::NewDocument {
             width_text: document.width().to_string(),
             height_text: document.height().to_string(),
@@ -327,7 +375,7 @@ impl LascauxApp {
     }
 
     fn open_resize(&mut self) {
-        let document = self.session.document();
+        let document = self.session().document();
         self.modal = Modal::Resize {
             width_text: document.width().to_string(),
             height_text: document.height().to_string(),
@@ -380,24 +428,31 @@ impl LascauxApp {
     }
 
     fn open(&mut self) {
-        self.file_task = Some(FileTask::Opening);
+        self.file_task = Some(FileTask::Opening {
+            document: self.document_id,
+        });
         self.platform.open_file(self.reply());
     }
 
     fn import_layer(&mut self) {
-        self.file_task = Some(FileTask::Importing);
+        self.file_task = Some(FileTask::Importing {
+            document: self.document_id,
+        });
         self.platform.import_png(self.reply());
     }
 
     fn save(&mut self, save_as: bool) {
-        match project_bytes(self.session.document()) {
+        match project_bytes(self.session().document()) {
             Ok(bytes) => {
-                let revision = self.session.revision();
+                let revision = self.session().revision();
                 let suggested_name = self
                     .project_name
                     .clone()
                     .unwrap_or_else(|| lascaux_name_for(&self.export_name));
-                self.file_task = Some(FileTask::Saving { revision });
+                self.file_task = Some(FileTask::Saving {
+                    document: self.document_id,
+                    revision,
+                });
                 let save = if save_as {
                     ProjectSave::SaveAs { suggested_name }
                 } else {
@@ -410,9 +465,11 @@ impl LascauxApp {
     }
 
     fn export(&mut self) {
-        match png_bytes(self.session.document()) {
+        match png_bytes(self.session().document()) {
             Ok(bytes) => {
-                self.file_task = Some(FileTask::Exporting);
+                self.file_task = Some(FileTask::Exporting {
+                    document: self.document_id,
+                });
                 self.platform
                     .export_png(self.export_name.clone(), bytes, self.reply());
             }
@@ -438,23 +495,27 @@ impl LascauxApp {
         let Some(task) = self.file_task.take() else {
             return;
         };
+        // The reply names the document that started the request.
+        if task.document() != self.document_id {
+            return;
+        }
         match (task, event) {
-            (FileTask::Opening, FileEvent::Opened { file_name, bytes }) => {
+            (FileTask::Opening { .. }, FileEvent::Opened { file_name, bytes }) => {
                 self.open_bytes(file_name, &bytes);
             }
-            (FileTask::Importing, FileEvent::Opened { file_name, bytes }) => {
+            (FileTask::Importing { .. }, FileEvent::Opened { file_name, bytes }) => {
                 self.import_opened(&file_name, &bytes);
             }
-            (FileTask::Importing, FileEvent::Cancelled) => self.status.clear(),
-            (FileTask::Exporting, FileEvent::Exported { file_name }) => {
+            (FileTask::Importing { .. }, FileEvent::Cancelled) => self.status.clear(),
+            (FileTask::Exporting { .. }, FileEvent::Exported { file_name }) => {
                 self.export_name = file_name.clone();
                 if self.project_name.is_none() {
                     self.file_name = file_name;
                 }
             }
-            (FileTask::Saving { revision }, FileEvent::ProjectSaved { file_name }) => {
+            (FileTask::Saving { revision, .. }, FileEvent::ProjectSaved { file_name }) => {
                 self.saved = revision;
-                if self.session.revision() == revision {
+                if self.session().revision() == revision {
                     self.status.clear();
                 } else {
                     self.status = format!("saved {file_name}. Newer edits are still unsaved.");
@@ -483,9 +544,9 @@ impl LascauxApp {
                 return;
             }
         };
-        let name = imported_layer_name(file_name, self.session.document().layer_ids().count());
+        let name = imported_layer_name(file_name, self.session().document().layer_ids().count());
         let above = self.active;
-        let before: Vec<LayerId> = self.session.document().layer_ids().collect();
+        let before: Vec<LayerId> = self.session().document().layer_ids().collect();
         let pixels = pixels
             .into_iter()
             .map(|pixel| [pixel.r, pixel.g, pixel.b, pixel.a])
@@ -501,7 +562,7 @@ impl LascauxApp {
             name,
         });
         let Some(added) = self
-            .session
+            .session()
             .document()
             .layer_ids()
             .find(|id| !before.contains(id))
@@ -547,12 +608,16 @@ impl LascauxApp {
     }
 
     fn install(&mut self, document: Document, file_name: String, project: bool) {
-        self.document_epoch = self.document_epoch.wrapping_add(1);
-        self.session.replace_document(document);
-        self.active = top_layer(self.session.document());
+        self.studio
+            .close(self.document_id)
+            .expect("the window document is open");
+        self.document_id = self.studio.open(document);
+        let active = top_layer(self.session().document());
+        let saved = self.session().revision();
+        self.active = active;
         self.clear_drafts();
         self.cancel_gestures();
-        self.saved = self.session.revision();
+        self.saved = saved;
         if project {
             self.project_name = Some(file_name.clone());
             self.export_name = png_name_for(&file_name);
@@ -649,7 +714,7 @@ impl LascauxApp {
             shortcuts::Action::Undo => self.undo(),
             shortcuts::Action::Redo => self.redo(),
             shortcuts::Action::FitOnScreen => self.canvas.fit(),
-            shortcuts::Action::ActualSize => self.canvas.actual_size(self.session.document()),
+            shortcuts::Action::ActualSize => self.show_actual_size(),
             shortcuts::Action::SelectTool(tool) => self.select_tool(tool),
             shortcuts::Action::SelectAll => self.select_all(),
             shortcuts::Action::Deselect => self.deselect(),
@@ -996,7 +1061,7 @@ mod tests {
     }
 
     fn canvas_size(app: &LascauxApp) -> (u32, u32) {
-        let document = app.session.document();
+        let document = app.session().document();
         (document.width(), document.height())
     }
 
@@ -1010,7 +1075,7 @@ mod tests {
     }
 
     fn current(app: &LascauxApp) -> (u32, u32, Vec<u8>) {
-        snapshot(app.session.document())
+        snapshot(app.session().document())
     }
 
     fn photo() -> Document {
@@ -1196,7 +1261,9 @@ mod tests {
     }
 
     fn placement(app: &LascauxApp) -> (View, Screen) {
-        let view = app.canvas.view(app.session.document()).unwrap();
+        let width = app.session().document().width();
+        let height = app.session().document().height();
+        let view = app.canvas.view(width, height).unwrap();
         (view, app.canvas.screen().unwrap())
     }
 
@@ -1560,7 +1627,7 @@ mod tests {
         confirm_export(&mut stacked, &platform, "artwork.png");
         assert!(stacked.unsaved());
         assert_eq!(stacked.file_name, "artwork.png");
-        assert_eq!(stacked.session.document().layer_ids().count(), 2);
+        assert_eq!(stacked.session().document().layer_ids().count(), 2);
         let asked = close_requested_frame(&mut stacked);
         assert!(asked.commands.contains(&egui::ViewportCommand::CancelClose));
         stacked.undo();
@@ -1571,13 +1638,22 @@ mod tests {
         renamed.rename_layer(id, "Sketch".into());
         confirm_export(&mut renamed, &platform, "sketch.png");
         assert!(renamed.unsaved());
-        assert_eq!(renamed.session.document().layer_name(id).unwrap(), "Sketch");
+        assert_eq!(
+            renamed.session().document().layer_name(id).unwrap(),
+            "Sketch"
+        );
 
         let (mut hidden, platform) = app();
         hidden.set_layer_visible(hidden.active, false);
         confirm_export(&mut hidden, &platform, "hidden.png");
         assert!(hidden.unsaved());
-        assert!(!hidden.session.document().is_visible(hidden.active).unwrap());
+        assert!(
+            !hidden
+                .session()
+                .document()
+                .is_visible(hidden.active)
+                .unwrap()
+        );
 
         let (mut faded, platform) = app();
         faded.set_layer_opacity(0.4);
@@ -1585,7 +1661,7 @@ mod tests {
         assert!(faded.unsaved());
         assert_eq!(
             faded
-                .session
+                .session()
                 .document()
                 .opacity(faded.active)
                 .unwrap()
@@ -1657,23 +1733,23 @@ mod tests {
     fn save_confirms_only_the_revision_that_was_written() {
         let (mut app, platform) = app();
         app.install(layered_document(), "artwork.png".into(), false);
-        let before = app.session.revision();
+        let before = app.session().revision();
         app.save(false);
         let (save, bytes, reply) = take_save(&platform);
         assert!(matches!(save, ProjectSave::Save { .. }));
-        assert_eq!(app.session.revision(), before);
+        assert_eq!(app.session().revision(), before);
         assert!(!app.file_menu_enabled());
 
         app.add_layer();
-        let during = app.session.revision();
+        let during = app.session().revision();
         reply.send(FileEvent::ProjectSaved {
             file_name: "artwork.lascaux".into(),
         });
         app.receive_file_events();
-        assert_eq!(app.session.revision(), during);
+        assert_eq!(app.session().revision(), during);
         assert!(app.unsaved());
         assert_eq!(app.file_name, "artwork.lascaux");
-        assert_eq!(app.session.document().layer_ids().count(), 3);
+        assert_eq!(app.session().document().layer_ids().count(), 3);
         let opened = lascaux_engine::document_from_project(&bytes).unwrap();
         assert_eq!(opened.layer_ids().count(), 2);
         assert!(app.file_menu_enabled());
@@ -1700,9 +1776,9 @@ mod tests {
     fn a_save_records_the_written_revision_when_later_edits_exist() {
         let (mut app, platform) = app();
         let id = app.active;
-        let original = app.session.document().pixel(id, 0, 0).unwrap();
+        let original = app.session().document().pixel(id, 0, 0).unwrap();
         app.rotate();
-        let rotated = app.session.document().pixel(id, 0, 0).unwrap();
+        let rotated = app.session().document().pixel(id, 0, 0).unwrap();
         assert_ne!(original, rotated);
         app.save(false);
         app.add_layer();
@@ -1719,16 +1795,16 @@ mod tests {
 
         app.undo();
         assert!(!app.unsaved());
-        assert_eq!(app.session.document().pixel(id, 0, 0).unwrap(), rotated);
+        assert_eq!(app.session().document().pixel(id, 0, 0).unwrap(), rotated);
 
         app.undo();
         assert!(app.unsaved());
-        assert_eq!(app.session.document().pixel(id, 0, 0).unwrap(), original);
+        assert_eq!(app.session().document().pixel(id, 0, 0).unwrap(), original);
         app.redo();
         assert!(!app.unsaved());
         app.redo();
         assert!(app.unsaved());
-        assert_eq!(app.session.document().layer_ids().count(), 2);
+        assert_eq!(app.session().document().layer_ids().count(), 2);
     }
 
     #[test]
@@ -1779,7 +1855,7 @@ mod tests {
         assert!(!app.unsaved());
         assert_eq!(app.file_name, "painting.lascaux");
         assert_eq!(app.export_name, "painting.png");
-        let opened_doc = app.session.document();
+        let opened_doc = app.session().document();
         assert_eq!(opened_doc.layer_name(bottom).unwrap(), "Under");
         assert!(!opened_doc.is_visible(bottom).unwrap());
         assert_eq!(
@@ -1864,21 +1940,21 @@ mod tests {
 
         assert_eq!(
             frame_uploads(&mut app),
-            [document_pixels(app.session.document())]
+            [document_pixels(app.session().document())]
         );
         assert_eq!(frame_uploads(&mut app), []);
 
         app.rotate();
         assert_eq!(
             frame_uploads(&mut app),
-            [document_pixels(app.session.document())]
+            [document_pixels(app.session().document())]
         );
         assert_eq!(frame_uploads(&mut app), []);
 
         app.undo();
         assert_eq!(
             frame_uploads(&mut app),
-            [document_pixels(app.session.document())]
+            [document_pixels(app.session().document())]
         );
         assert_eq!(frame_uploads(&mut app), []);
 
@@ -1895,7 +1971,7 @@ mod tests {
     fn resize_undo_restores_canvas_size() {
         let (mut app, _platform) = app();
         assert_eq!(canvas_size(&app), (4, 4));
-        let bytes = app.session.document().composite_rgba8();
+        let bytes = app.session().document().composite_rgba8();
         let opaque = bytes.chunks(4).filter(|pixel| pixel[3] != 0).count();
         assert!(opaque >= 2, "startup canvas needs opaque pixels");
 
@@ -2007,7 +2083,7 @@ mod tests {
         let blank = current(&app);
         app.rotate();
         frame_uploads(&mut app);
-        let revision = app.session.revision();
+        let revision = app.session().revision();
         let edited = current(&app);
         assert!(app.unsaved());
         let (_, screen) = placement(&app);
@@ -2026,11 +2102,11 @@ mod tests {
         uploads.extend(click(&mut app, point, egui::Modifiers::NONE));
         app.canvas.fit();
         uploads.extend(frame_uploads(&mut app));
-        app.canvas.actual_size(app.session.document());
+        app.show_actual_size();
         uploads.extend(frame_uploads(&mut app));
 
         assert_eq!(uploads, []);
-        assert_eq!(app.session.revision(), revision);
+        assert_eq!(app.session().revision(), revision);
         assert!(app.unsaved());
         assert_eq!(current(&app), edited);
 
@@ -2047,7 +2123,7 @@ mod tests {
         let (mut app, platform) = app();
         frame_uploads(&mut app);
         let transparent = |pixels: &[u8]| pixels.chunks(4).filter(|pixel| pixel[3] == 0).count();
-        assert!(transparent(&app.session.document().composite_rgba8()) > 0);
+        assert!(transparent(&app.session().document().composite_rgba8()) > 0);
         let (_, screen) = placement(&app);
         let point = screen.rect.center() + egui::vec2(10.0, -10.0);
 
@@ -2062,7 +2138,7 @@ mod tests {
         assert_eq!(snapshot(&exported), current(&app));
         assert_eq!(
             transparent(&exported.composite_rgba8()),
-            transparent(&app.session.document().composite_rgba8())
+            transparent(&app.session().document().composite_rgba8())
         );
     }
 
@@ -2094,14 +2170,14 @@ mod tests {
         let (fitted, screen) = placement(&app);
         let middle = screen.rect.center();
 
-        app.canvas.actual_size(app.session.document());
+        app.show_actual_size();
         frame_uploads(&mut app);
         assert_eq!(placement(&app).0.zoom(), 1.0);
         assert_near(document_point(&app, middle), egui::pos2(150.0, 100.0));
 
         pinch(&mut app, middle + egui::vec2(90.0, 40.0), 3.0);
         let centered = document_point(&app, middle);
-        app.canvas.actual_size(app.session.document());
+        app.show_actual_size();
         frame_uploads(&mut app);
         assert_eq!(placement(&app).0.zoom(), 1.0);
         assert_near(document_point(&app, middle), centered);
@@ -2170,7 +2246,7 @@ mod tests {
         let (mut app, _platform) = app();
         app.canvas.set_tool(Tool::Zoom);
         app.rotate();
-        let revision = app.session.revision();
+        let revision = app.session().revision();
         let edited = current(&app);
 
         app.open_resize();
@@ -2182,7 +2258,7 @@ mod tests {
         press(&mut app, egui::Key::H, egui::Modifiers::NONE);
         assert_eq!(app.canvas.tool(), Tool::Zoom);
         press(&mut app, egui::Key::Z, egui::Modifiers::COMMAND);
-        assert_eq!(app.session.revision(), revision);
+        assert_eq!(app.session().revision(), revision);
         assert_eq!(current(&app), edited);
         press(&mut app, egui::Key::Num0, egui::Modifiers::COMMAND);
         assert_eq!(app.ctx.zoom_factor(), 1.0);
@@ -2206,7 +2282,7 @@ mod tests {
     fn cancel_resize_and_blur_keeps_the_document_and_confirm_applies_it() {
         let (mut app, _platform) = app();
         app.rotate();
-        let revision = app.session.revision();
+        let revision = app.session().revision();
         let pixels = current(&app);
         assert!(app.unsaved());
 
@@ -2215,7 +2291,7 @@ mod tests {
         app.cancel_resize_or_blur();
         assert!(matches!(app.modal, Modal::None));
         assert!(app.status.is_empty());
-        assert_eq!(app.session.revision(), revision);
+        assert_eq!(app.session().revision(), revision);
         assert_eq!(current(&app), pixels);
         assert!(app.unsaved());
 
@@ -2224,7 +2300,7 @@ mod tests {
         app.cancel_resize_or_blur();
         assert!(matches!(app.modal, Modal::None));
         assert!(app.status.is_empty());
-        assert_eq!(app.session.revision(), revision);
+        assert_eq!(app.session().revision(), revision);
         assert_eq!(current(&app), pixels);
         assert!(app.unsaved());
 
@@ -2233,22 +2309,22 @@ mod tests {
         app.confirm_resize();
         assert!(matches!(app.modal, Modal::None));
         assert_eq!(canvas_size(&app), (6, 3));
-        assert_ne!(app.session.revision(), revision);
+        assert_ne!(app.session().revision(), revision);
 
-        let resized = app.session.revision();
+        let resized = app.session().revision();
         app.open_blur();
         set_blur_radius(&mut app, "1");
         app.confirm_blur();
         assert!(matches!(app.modal, Modal::None));
         assert!(app.status.is_empty());
-        assert_ne!(app.session.revision(), resized);
+        assert_ne!(app.session().revision(), resized);
         assert_ne!(current(&app), pixels);
     }
 
     #[test]
     fn dialogs_and_tool_changes_do_not_upload_or_edit() {
         let (mut app, _platform) = placed_app();
-        let revision = app.session.revision();
+        let revision = app.session().revision();
         let pixels = current(&app);
         let unsaved = app.unsaved();
 
@@ -2266,7 +2342,7 @@ mod tests {
         uploads.extend(frame_uploads(&mut app));
 
         assert_eq!(uploads, []);
-        assert_eq!(app.session.revision(), revision);
+        assert_eq!(app.session().revision(), revision);
         assert_eq!(current(&app), pixels);
         assert_eq!(app.unsaved(), unsaved);
     }
@@ -2336,19 +2412,19 @@ mod tests {
     #[test]
     fn add_layer_selects_the_new_layer_and_undo_restores_one() {
         let (mut app, _platform) = app();
-        let before = app.session.document().layer_ids().count();
-        let revision = app.session.revision();
+        let before = app.session().document().layer_ids().count();
+        let revision = app.session().revision();
         app.add_layer();
-        assert_eq!(app.session.document().layer_ids().count(), before + 1);
+        assert_eq!(app.session().document().layer_ids().count(), before + 1);
         assert_eq!(
             app.active,
-            app.session.document().layer_ids().last().unwrap()
+            app.session().document().layer_ids().last().unwrap()
         );
-        assert_ne!(app.session.revision(), revision);
+        assert_ne!(app.session().revision(), revision);
         app.undo();
-        assert_eq!(app.session.document().layer_ids().count(), before);
+        assert_eq!(app.session().document().layer_ids().count(), before);
         assert!(
-            app.session
+            app.session()
                 .document()
                 .layer_ids()
                 .any(|id| id == app.active)
@@ -2359,26 +2435,26 @@ mod tests {
     fn duplicate_layer_copies_pixels_and_undo_restores_the_stack() {
         let (mut app, _platform) = app();
         let source = app.active;
-        let pixel = app.session.document().pixel(source, 0, 0).unwrap();
-        let before: Vec<_> = app.session.document().layer_ids().collect();
+        let pixel = app.session().document().pixel(source, 0, 0).unwrap();
+        let before: Vec<_> = app.session().document().layer_ids().collect();
         app.duplicate_layer();
         let copy = app.active;
         assert_ne!(copy, source);
-        assert_eq!(app.session.document().pixel(copy, 0, 0).unwrap(), pixel);
+        assert_eq!(app.session().document().pixel(copy, 0, 0).unwrap(), pixel);
         let mut expected = before.clone();
         let index = expected.iter().position(|id| *id == source).unwrap();
         expected.insert(index + 1, copy);
         assert_eq!(
-            app.session.document().layer_ids().collect::<Vec<_>>(),
+            app.session().document().layer_ids().collect::<Vec<_>>(),
             expected
         );
         app.undo();
         assert_eq!(
-            app.session.document().layer_ids().collect::<Vec<_>>(),
+            app.session().document().layer_ids().collect::<Vec<_>>(),
             before
         );
         assert!(
-            app.session
+            app.session()
                 .document()
                 .layer_ids()
                 .any(|id| id == app.active)
@@ -2390,14 +2466,14 @@ mod tests {
         let (mut app, _platform) = app();
         let id = app.active;
         app.rename_layer(id, "Sky".into());
-        assert_eq!(app.session.document().layer_name(id).unwrap(), "Sky");
+        assert_eq!(app.session().document().layer_name(id).unwrap(), "Sky");
         app.undo();
-        assert_eq!(app.session.document().layer_name(id).unwrap(), "Layer 1");
+        assert_eq!(app.session().document().layer_name(id).unwrap(), "Layer 1");
         app.redo();
-        let revision = app.session.revision();
+        let revision = app.session().revision();
         app.rename_layer(id, String::new());
-        assert_eq!(app.session.document().layer_name(id).unwrap(), "Sky");
-        assert_eq!(app.session.revision(), revision);
+        assert_eq!(app.session().document().layer_name(id).unwrap(), "Sky");
+        assert_eq!(app.session().revision(), revision);
         assert_eq!(app.status, DocumentError::EmptyName.to_string());
     }
 
@@ -2406,34 +2482,34 @@ mod tests {
         let (mut app, _platform) = app();
         app.install(red_under_blue(), "colors.png".into(), false);
         let top = app.active;
-        let bottom = app.session.document().layer_ids().next().unwrap();
-        let blue = app.session.document().composite_rgba8();
+        let bottom = app.session().document().layer_ids().next().unwrap();
+        let blue = app.session().document().composite_rgba8();
         assert_eq!(&blue[..4], &[0, 0, 255, 255]);
         app.move_layer(top, -1);
         assert_eq!(
-            app.session.document().layer_ids().collect::<Vec<_>>(),
+            app.session().document().layer_ids().collect::<Vec<_>>(),
             vec![top, bottom]
         );
         assert_eq!(
-            &app.session.document().composite_rgba8()[..4],
+            &app.session().document().composite_rgba8()[..4],
             &[255, 0, 0, 255]
         );
         app.undo();
-        assert_eq!(app.session.document().composite_rgba8(), blue);
+        assert_eq!(app.session().document().composite_rgba8(), blue);
     }
 
     #[test]
     fn hiding_and_opacity_change_the_composite_and_undo_restores_it() {
         let (mut app, _platform) = app();
-        let start = app.session.document().composite_rgba8();
+        let start = app.session().document().composite_rgba8();
         app.set_layer_visible(app.active, false);
-        assert_ne!(app.session.document().composite_rgba8(), start);
+        assert_ne!(app.session().document().composite_rgba8(), start);
         app.undo();
-        assert_eq!(app.session.document().composite_rgba8(), start);
+        assert_eq!(app.session().document().composite_rgba8(), start);
         app.set_layer_opacity(0.4);
-        assert_ne!(app.session.document().composite_rgba8(), start);
+        assert_ne!(app.session().document().composite_rgba8(), start);
         app.undo();
-        assert_eq!(app.session.document().composite_rgba8(), start);
+        assert_eq!(app.session().document().composite_rgba8(), start);
     }
 
     #[test]
@@ -2448,13 +2524,13 @@ mod tests {
         app.undo();
         frame_uploads(&mut app);
 
-        let revision = app.session.revision();
+        let revision = app.session().revision();
         let unsaved = app.unsaved();
         let active = app.active;
         app.select_layer(active);
         app.select_layer(LayerId::from_raw(u64::MAX));
         assert_eq!(app.active, active);
-        assert_eq!(app.session.revision(), revision);
+        assert_eq!(app.session().revision(), revision);
         assert_eq!(app.unsaved(), unsaved);
         assert_eq!(frame_uploads(&mut app), []);
 
@@ -2462,14 +2538,14 @@ mod tests {
         assert_eq!(current(&app), start);
         app.redo();
         app.redo();
-        assert_eq!(app.session.document().layer_ids().last().unwrap(), added);
+        assert_eq!(app.session().document().layer_ids().last().unwrap(), added);
 
-        let before = app.session.document().composite_rgba8();
+        let before = app.session().document().composite_rgba8();
         app.set_layer_opacity(0.4);
-        assert_ne!(app.session.document().composite_rgba8(), before);
+        assert_ne!(app.session().document().composite_rgba8(), before);
         assert_eq!(
             frame_uploads(&mut app),
-            [document_pixels(app.session.document())]
+            [document_pixels(app.session().document())]
         );
         assert_eq!(frame_uploads(&mut app), []);
     }
@@ -2478,25 +2554,25 @@ mod tests {
     fn delete_selects_the_survivor_and_the_last_layer_stays() {
         let (mut stacked, _platform) = app();
         stacked.install(red_under_blue(), "colors.png".into(), false);
-        let survivor = stacked.session.document().layer_ids().next().unwrap();
+        let survivor = stacked.session().document().layer_ids().next().unwrap();
         stacked.delete_layer();
         assert_eq!(
-            stacked.session.document().layer_ids().collect::<Vec<_>>(),
+            stacked.session().document().layer_ids().collect::<Vec<_>>(),
             vec![survivor]
         );
         assert_eq!(stacked.active, survivor);
 
         let (mut app, _platform) = app();
         let id = app.active;
-        let revision = app.session.revision();
+        let revision = app.session().revision();
         app.delete_layer();
         assert_eq!(app.status, DocumentError::LastLayer.to_string());
         assert_eq!(
-            app.session.document().layer_ids().collect::<Vec<_>>(),
+            app.session().document().layer_ids().collect::<Vec<_>>(),
             vec![id]
         );
         assert_eq!(app.active, id);
-        assert_eq!(app.session.revision(), revision);
+        assert_eq!(app.session().revision(), revision);
     }
 
     #[test]
@@ -2508,23 +2584,23 @@ mod tests {
         app.create_document();
         app.confirm_discard();
         assert!(
-            app.session
+            app.session()
                 .document()
                 .layer_ids()
                 .any(|id| id == app.active)
         );
-        assert_eq!(app.session.document().layer_ids().count(), 1);
+        assert_eq!(app.session().document().layer_ids().count(), 1);
 
         app.add_layer();
         open_with(&mut app, &platform, opened("photo.png", photo_png()));
         app.confirm_discard();
         assert!(
-            app.session
+            app.session()
                 .document()
                 .layer_ids()
                 .any(|id| id == app.active)
         );
-        assert_eq!(app.session.document().layer_ids().count(), 1);
+        assert_eq!(app.session().document().layer_ids().count(), 1);
     }
 
     #[test]
@@ -2535,7 +2611,7 @@ mod tests {
         app.rename_layer(app.active, "M".repeat(80));
         frame_uploads(&mut app);
         frame_uploads(&mut app);
-        app.canvas.actual_size(app.session.document());
+        app.show_actual_size();
         frame_uploads(&mut app);
         let middle = placement(&app).1.rect.center();
         assert_near(document_point(&app, middle), egui::pos2(150.0, 100.0));
@@ -2546,7 +2622,7 @@ mod tests {
         let (mut app, _platform) = app();
         app.add_layer();
         let _uploads = frame_uploads(&mut app);
-        assert_eq!(app.session.document().layer_ids().count(), 2);
+        assert_eq!(app.session().document().layer_ids().count(), 2);
     }
 
     fn screen_to_doc(app: &LascauxApp, pos: egui::Pos2) -> [f32; 2] {
@@ -2587,11 +2663,11 @@ mod tests {
         frame_uploads(&mut app);
         assert!(!app.unsaved());
         assert!(!platform.unsaved.get());
-        assert!(matches!(app.session.selection(), Selection::Active(_)));
+        assert!(matches!(app.session().selection(), Selection::Active(_)));
 
         app.undo();
         frame_uploads(&mut app);
-        assert!(matches!(app.session.selection(), Selection::Inactive));
+        assert!(matches!(app.session().selection(), Selection::Inactive));
         assert!(!app.unsaved());
         assert!(!platform.unsaved.get());
 
@@ -2613,7 +2689,7 @@ mod tests {
 
         app.undo();
         frame_uploads(&mut app);
-        assert!(matches!(app.session.selection(), Selection::Inactive));
+        assert!(matches!(app.session().selection(), Selection::Inactive));
         assert!(app.unsaved());
         assert!(platform.unsaved.get());
     }
@@ -2640,21 +2716,21 @@ mod tests {
         let from = screen.rect.center();
         let to = from + egui::vec2(140.0, -36.0);
         let points = vec![screen_to_doc(&app, from), screen_to_doc(&app, to)];
-        let source = app.session.document().clone();
+        let source = app.session().document().clone();
         let before = current(&app);
-        let revision = app.session.revision();
+        let revision = app.session().revision();
 
         send(&mut app, vec![egui::Event::PointerMoved(from)]);
         send(&mut app, vec![button(from, true)]);
-        assert_eq!(app.session.revision(), revision);
+        assert_eq!(app.session().revision(), revision);
         assert_eq!(current(&app), before);
         let preview = send(&mut app, vec![egui::Event::PointerMoved(to)]);
         assert!(!preview.is_empty(), "the stroke previews before it commits");
-        assert_eq!(app.session.revision(), revision);
+        assert_eq!(app.session().revision(), revision);
         assert_eq!(current(&app), before);
 
         send(&mut app, vec![button(to, false)]);
-        assert_ne!(app.session.revision(), revision);
+        assert_ne!(app.session().revision(), revision);
         assert_ne!(current(&app), before);
         let mut expected = Session::new(source);
         expected
@@ -2679,8 +2755,8 @@ mod tests {
         let from = screen.rect.center();
         let mid = from + egui::vec2(36.0, -12.0);
         let to = from + egui::vec2(80.0, 18.0);
-        let before = app.session.document().composite_rgba8();
-        let width = app.session.document().width() as usize;
+        let before = app.session().document().composite_rgba8();
+        let width = app.session().document().width() as usize;
 
         send(&mut app, vec![egui::Event::PointerMoved(from)]);
         let mut folded = before.clone();
@@ -2703,7 +2779,7 @@ mod tests {
                     partial = true;
                     assert!(
                         image.width() * image.height()
-                            < width * app.session.document().height() as usize,
+                            < width * app.session().document().height() as usize,
                         "a preview upload is a region of the canvas"
                     );
                 }
@@ -2711,15 +2787,15 @@ mod tests {
             }
         }
         assert!(partial, "the stroke updates a region of the texture");
-        assert_eq!(folded, app.session.document().composite_rgba8());
+        assert_eq!(folded, app.session().document().composite_rgba8());
         assert!(!app.painting.is_drawing());
 
         app.undo();
-        assert_eq!(app.session.document().composite_rgba8(), before);
+        assert_eq!(app.session().document().composite_rgba8(), before);
         assert_eq!(
             frame_uploads(&mut app),
             vec![egui::ColorImage::from_rgba_unmultiplied(
-                [width, app.session.document().height() as usize],
+                [width, app.session().document().height() as usize],
                 &before,
             )]
         );
@@ -2733,23 +2809,23 @@ mod tests {
         press(&mut app, egui::Key::B, egui::Modifiers::NONE);
         let center = placement(&app).1.rect.center();
         stroke_screen(&mut app, center, center + egui::vec2(80.0, -24.0));
-        let committed = document_pixels(app.session.document());
+        let committed = document_pixels(app.session().document());
 
         app.set_layer_opacity(0.5);
-        let faded = document_pixels(app.session.document());
+        let faded = document_pixels(app.session().document());
         assert_ne!(faded, committed);
         assert_eq!(frame_uploads(&mut app), vec![faded]);
 
         app.undo();
         assert_eq!(frame_uploads(&mut app), vec![committed.clone()]);
         app.undo();
-        let restored = document_pixels(app.session.document());
+        let restored = document_pixels(app.session().document());
         assert_eq!(frame_uploads(&mut app), vec![restored]);
         app.redo();
         assert_eq!(frame_uploads(&mut app), vec![committed.clone()]);
 
         app.install(Document::new(8, 8).unwrap(), "other.png".into(), false);
-        let replacement = document_pixels(app.session.document());
+        let replacement = document_pixels(app.session().document());
         assert_eq!(replacement.width(), 8);
         assert_ne!(replacement, committed);
         assert_eq!(frame_uploads(&mut app), vec![replacement]);
@@ -2767,8 +2843,8 @@ mod tests {
             &mut app,
             vec![egui::Event::PointerMoved(center + egui::vec2(40.0, -16.0))],
         );
-        let revision = app.session.revision();
-        let before = document_pixels(app.session.document());
+        let revision = app.session().revision();
+        let before = document_pixels(app.session().document());
         app.execute(Command::PaintStroke {
             id: app.active,
             tool: StrokeTool::Brush,
@@ -2777,7 +2853,7 @@ mod tests {
             opacity: 1.0,
             points: vec![[0.5, 0.5]],
         });
-        assert_eq!(app.session.revision(), revision);
+        assert_eq!(app.session().revision(), revision);
         assert!(!app.painting.is_drawing());
         assert_eq!(
             app.status,
@@ -2785,7 +2861,7 @@ mod tests {
         );
         assert_eq!(frame_uploads(&mut app), vec![before.clone()]);
         app.set_layer_opacity(0.5);
-        let faded = document_pixels(app.session.document());
+        let faded = document_pixels(app.session().document());
         assert_ne!(faded, before);
         assert_eq!(frame_uploads(&mut app), vec![faded]);
     }
@@ -2795,15 +2871,15 @@ mod tests {
         let (mut app, _platform) = app();
         app.install(red_under_blue(), "colors.png".into(), false);
         frame_uploads(&mut app);
-        let bottom = app.session.document().layer_ids().next().unwrap();
+        let bottom = app.session().document().layer_ids().next().unwrap();
         let top = app.active;
         assert_ne!(bottom, top);
         press(&mut app, egui::Key::B, egui::Modifiers::NONE);
         let center = placement(&app).1.rect.center();
-        let before_top = app.session.document().pixel(top, 0, 0).unwrap();
+        let before_top = app.session().document().pixel(top, 0, 0).unwrap();
         stroke_screen(&mut app, center, center);
         assert_eq!(
-            app.session.document().pixel(bottom, 0, 0).unwrap(),
+            app.session().document().pixel(bottom, 0, 0).unwrap(),
             Some(Rgba {
                 r: 255,
                 g: 0,
@@ -2811,20 +2887,23 @@ mod tests {
                 a: 255,
             })
         );
-        assert_ne!(app.session.document().pixel(top, 0, 0).unwrap(), before_top);
-        let painted = app.session.revision();
-        let painted_pixel = app.session.document().pixel(top, 0, 0).unwrap();
+        assert_ne!(
+            app.session().document().pixel(top, 0, 0).unwrap(),
+            before_top
+        );
+        let painted = app.session().revision();
+        let painted_pixel = app.session().document().pixel(top, 0, 0).unwrap();
         press(&mut app, egui::Key::E, egui::Modifiers::NONE);
         let center = placement(&app).1.rect.center();
         stroke_screen(&mut app, center, center);
         assert_eq!(
-            app.session.document().pixel(top, 0, 0).unwrap(),
+            app.session().document().pixel(top, 0, 0).unwrap(),
             Some(Rgba::TRANSPARENT)
         );
         app.undo();
-        assert_eq!(app.session.revision(), painted);
+        assert_eq!(app.session().revision(), painted);
         assert_eq!(
-            app.session.document().pixel(top, 0, 0).unwrap(),
+            app.session().document().pixel(top, 0, 0).unwrap(),
             painted_pixel
         );
     }
@@ -2839,7 +2918,7 @@ mod tests {
         let from = anchor + egui::vec2(-24.0, 18.0);
         let to = anchor + egui::vec2(48.0, -12.0);
         let points = vec![screen_to_doc(&app, from), screen_to_doc(&app, to)];
-        let source = app.session.document().clone();
+        let source = app.session().document().clone();
         stroke_screen(&mut app, from, to);
         let mut expected = Session::new(source);
         expected
@@ -2852,8 +2931,8 @@ mod tests {
     fn cancelling_a_stroke_restores_the_committed_texture() {
         let (mut app, _platform) = placed_app();
         press(&mut app, egui::Key::B, egui::Modifiers::NONE);
-        let original = document_pixels(app.session.document());
-        let revision = app.session.revision();
+        let original = document_pixels(app.session().document());
+        let revision = app.session().revision();
         let before = current(&app);
         let center = placement(&app).1.rect.center();
         let to = center + egui::vec2(140.0, -36.0);
@@ -2863,7 +2942,7 @@ mod tests {
         let preview = send(&mut app, vec![egui::Event::PointerMoved(to)]);
         assert_ne!(preview, vec![original.clone()]);
         assert!(!preview.is_empty(), "the stroke paints the preview texture");
-        assert_eq!(app.session.revision(), revision);
+        assert_eq!(app.session().revision(), revision);
         assert_eq!(current(&app), before);
 
         let restored = send(
@@ -2879,7 +2958,7 @@ mod tests {
         assert_eq!(app.canvas.tool(), Tool::Hand);
         assert!(!app.painting.is_drawing());
         assert_eq!(restored, vec![original]);
-        assert_eq!(app.session.revision(), revision);
+        assert_eq!(app.session().revision(), revision);
         assert_eq!(current(&app), before);
         assert_eq!(frame_uploads(&mut app), []);
     }
@@ -2902,11 +2981,11 @@ mod tests {
         let (mut app, platform) = app();
         let file_name = app.file_name.clone();
         let bottom = app.active;
-        let bottom_pixel = app.session.document().pixel(bottom, 0, 0).unwrap();
+        let bottom_pixel = app.session().document().pixel(bottom, 0, 0).unwrap();
         app.add_layer();
         let top = app.active;
         app.select_layer(bottom);
-        let before = app.session.revision();
+        let before = app.session().revision();
         let pixel = Rgba {
             r: 9,
             g: 8,
@@ -2914,30 +2993,33 @@ mod tests {
             a: 255,
         };
         import_with(&mut app, &platform, opened("mark.png", layer_png(pixel)));
-        let ids: Vec<_> = app.session.document().layer_ids().collect();
+        let ids: Vec<_> = app.session().document().layer_ids().collect();
         let imported = app.active;
         assert_eq!(ids, vec![bottom, imported, top]);
-        assert_eq!(app.session.document().layer_name(imported).unwrap(), "mark");
         assert_eq!(
-            app.session.document().pixel(imported, 0, 0).unwrap(),
+            app.session().document().layer_name(imported).unwrap(),
+            "mark"
+        );
+        assert_eq!(
+            app.session().document().pixel(imported, 0, 0).unwrap(),
             Some(pixel)
         );
         assert_eq!(
-            app.session.document().pixel(imported, 1, 0).unwrap(),
+            app.session().document().pixel(imported, 1, 0).unwrap(),
             Some(Rgba::TRANSPARENT)
         );
         assert_eq!(
-            app.session.document().pixel(bottom, 0, 0).unwrap(),
+            app.session().document().pixel(bottom, 0, 0).unwrap(),
             bottom_pixel
         );
         assert_eq!(app.file_name, file_name);
-        assert_ne!(app.session.revision(), before);
+        assert_ne!(app.session().revision(), before);
         assert!(app.unsaved());
         assert_eq!(platform.binds(), 0);
 
         app.undo();
         assert_eq!(
-            app.session.document().layer_ids().collect::<Vec<_>>(),
+            app.session().document().layer_ids().collect::<Vec<_>>(),
             vec![bottom, top]
         );
         assert_eq!(app.file_name, file_name);
@@ -2948,25 +3030,28 @@ mod tests {
         let (mut app, platform) = app();
         app.rename_layer(app.active, String::new());
         assert_eq!(app.status, DocumentError::EmptyName.to_string());
-        let revision = app.session.revision();
-        let ids: Vec<_> = app.session.document().layer_ids().collect();
+        let revision = app.session().revision();
+        let ids: Vec<_> = app.session().document().layer_ids().collect();
         let pixels = current(&app);
-        let selection = app.session.selection().clone();
+        let selection = app.session().selection().clone();
         import_with(&mut app, &platform, FileEvent::Cancelled);
         assert!(app.status.is_empty());
-        assert_eq!(app.session.revision(), revision);
-        assert_eq!(app.session.document().layer_ids().collect::<Vec<_>>(), ids);
+        assert_eq!(app.session().revision(), revision);
+        assert_eq!(
+            app.session().document().layer_ids().collect::<Vec<_>>(),
+            ids
+        );
         assert_eq!(current(&app), pixels);
-        assert_eq!(app.session.selection(), &selection);
+        assert_eq!(app.session().selection(), &selection);
     }
 
     #[test]
     fn a_malformed_import_sets_status_and_leaves_the_document() {
         let (mut app, platform) = app();
         app.select_all();
-        let revision = app.session.revision();
-        let ids: Vec<_> = app.session.document().layer_ids().collect();
-        let selection = app.session.selection().clone();
+        let revision = app.session().revision();
+        let ids: Vec<_> = app.session().document().layer_ids().collect();
+        let selection = app.session().selection().clone();
         import_with(
             &mut app,
             &platform,
@@ -2976,9 +3061,12 @@ mod tests {
             app.status,
             format!("could not import bad.png: {}", PngError::MalformedBytes)
         );
-        assert_eq!(app.session.revision(), revision);
-        assert_eq!(app.session.document().layer_ids().collect::<Vec<_>>(), ids);
-        assert_eq!(app.session.selection(), &selection);
+        assert_eq!(app.session().revision(), revision);
+        assert_eq!(
+            app.session().document().layer_ids().collect::<Vec<_>>(),
+            ids
+        );
+        assert_eq!(app.session().selection(), &selection);
     }
 
     #[test]
@@ -3024,10 +3112,10 @@ mod tests {
     ) -> (GenerationRequest, GenerationReply) {
         app.open_generate();
         app.generate.prompt = prompt.to_string();
-        let revision = app.session.revision();
+        let revision = app.session().revision();
         let pixels = current(app);
         app.submit_generation();
-        assert_eq!(app.session.revision(), revision);
+        assert_eq!(app.session().revision(), revision);
         assert_eq!(current(app), pixels);
         assert_eq!(app.generate.note, "Generating…");
         platform.take_generation()
@@ -3060,29 +3148,34 @@ mod tests {
         let inserted = app.active;
         assert_ne!(inserted, bottom);
         assert_eq!(
-            app.session.document().layer_name(inserted).unwrap(),
+            app.session().document().layer_name(inserted).unwrap(),
             "red circle"
         );
         assert_eq!(
-            app.session.document().pixel(inserted, 0, 0).unwrap(),
+            app.session().document().pixel(inserted, 0, 0).unwrap(),
             Some(color)
         );
         assert_eq!(
-            app.session.document().pixel(inserted, 1, 0).unwrap(),
+            app.session().document().pixel(inserted, 1, 0).unwrap(),
             Some(color)
         );
         assert_eq!(app.generate.note, "Inserted a layer.");
-        let saved = project_bytes(app.session.document()).unwrap();
+        let saved = project_bytes(app.session().document()).unwrap();
         let opened = document_from_project(&saved).unwrap();
         let opened_id = opened.layer_ids().last().unwrap();
         assert_eq!(opened.layer_name(opened_id).unwrap(), "red circle");
         assert_eq!(opened.pixel(opened_id, 0, 0).unwrap(), Some(color));
 
         app.undo();
-        assert!(app.session.document().layer_ids().all(|id| id != inserted));
+        assert!(
+            app.session()
+                .document()
+                .layer_ids()
+                .all(|id| id != inserted)
+        );
         app.redo();
         assert_eq!(
-            app.session.document().pixel(inserted, 0, 0).unwrap(),
+            app.session().document().pixel(inserted, 0, 0).unwrap(),
             Some(color)
         );
         assert_eq!(platform.generation_count(), 0);
@@ -3096,11 +3189,11 @@ mod tests {
         let (_request, reply) = begin_generation(&mut app, &platform, "blue square");
         finish_generation(&mut app, reply, colored_png(1, 1, second));
         assert_eq!(
-            app.session.document().pixel(inserted, 0, 0).unwrap(),
+            app.session().document().pixel(inserted, 0, 0).unwrap(),
             Some(color)
         );
         assert_eq!(
-            app.session.document().pixel(app.active, 0, 0).unwrap(),
+            app.session().document().pixel(app.active, 0, 0).unwrap(),
             Some(second)
         );
         assert_ne!(app.active, inserted);
@@ -3128,14 +3221,14 @@ mod tests {
         source.set_pixel(source_id, 6, 6, far).unwrap();
         finish_generation(&mut app, reply, png_bytes(&source).unwrap());
         let inserted = app.active;
-        assert_eq!(app.session.document().width(), 4);
-        assert_eq!(app.session.document().height(), 4);
+        assert_eq!(app.session().document().width(), 4);
+        assert_eq!(app.session().document().height(), 4);
         assert_eq!(
-            app.session.document().pixel(inserted, 0, 0).unwrap(),
+            app.session().document().pixel(inserted, 0, 0).unwrap(),
             Some(near)
         );
         assert_eq!(
-            app.session.document().pixel(inserted, 3, 3).unwrap(),
+            app.session().document().pixel(inserted, 3, 3).unwrap(),
             Some(far)
         );
     }
@@ -3150,7 +3243,7 @@ mod tests {
         send(&mut app, vec![button(from, true)]);
         send(&mut app, vec![egui::Event::PointerMoved(to)]);
         assert!(app.painting.is_drawing());
-        let snapshot = app.session.document().composite_rgba8();
+        let snapshot = app.session().document().composite_rgba8();
         let (_request, reply) = begin_generation(&mut app, &platform, "during the stroke");
         finish_generation(
             &mut app,
@@ -3167,21 +3260,21 @@ mod tests {
             ),
         );
         assert!(app.painting.is_drawing());
-        assert_eq!(app.session.document().layer_ids().count(), 1);
-        assert_eq!(app.session.document().composite_rgba8(), snapshot);
+        assert_eq!(app.session().document().layer_ids().count(), 1);
+        assert_eq!(app.session().document().composite_rgba8(), snapshot);
         assert_eq!(
             app.generate.note,
             "The image will be inserted when the current edit finishes."
         );
         send(&mut app, vec![button(to, false)]);
         assert!(!app.painting.is_drawing());
-        assert_eq!(app.session.document().layer_ids().count(), 2);
+        assert_eq!(app.session().document().layer_ids().count(), 2);
         assert_eq!(app.generate.note, "Inserted a layer.");
         app.undo();
-        assert_eq!(app.session.document().layer_ids().count(), 1);
-        assert_ne!(app.session.document().composite_rgba8(), snapshot);
+        assert_eq!(app.session().document().layer_ids().count(), 1);
+        assert_ne!(app.session().document().composite_rgba8(), snapshot);
         app.undo();
-        assert_eq!(app.session.document().composite_rgba8(), snapshot);
+        assert_eq!(app.session().document().composite_rgba8(), snapshot);
     }
 
     #[test]
@@ -3210,16 +3303,16 @@ mod tests {
             ),
         );
         assert!(app.selecting.is_gesturing());
-        assert_eq!(app.session.document().layer_ids().count(), 1);
+        assert_eq!(app.session().document().layer_ids().count(), 1);
         send(&mut app, vec![button(to, false)]);
         assert!(!app.selecting.is_gesturing());
-        assert_eq!(app.session.document().layer_ids().count(), 2);
-        assert!(matches!(app.session.selection(), Selection::Active(_)));
+        assert_eq!(app.session().document().layer_ids().count(), 2);
+        assert!(matches!(app.session().selection(), Selection::Active(_)));
         app.undo();
-        assert_eq!(app.session.document().layer_ids().count(), 1);
-        assert!(matches!(app.session.selection(), Selection::Active(_)));
+        assert_eq!(app.session().document().layer_ids().count(), 1);
+        assert!(matches!(app.session().selection(), Selection::Active(_)));
         app.undo();
-        assert!(matches!(app.session.selection(), Selection::Inactive));
+        assert!(matches!(app.session().selection(), Selection::Inactive));
     }
 
     #[test]
@@ -3227,7 +3320,7 @@ mod tests {
         let (mut app, platform) = app();
         let (_request, reply) = begin_generation(&mut app, &platform, "during the dialog");
         app.open_resize();
-        let revision = app.session.revision();
+        let revision = app.session().revision();
         finish_generation(
             &mut app,
             reply,
@@ -3242,11 +3335,11 @@ mod tests {
                 },
             ),
         );
-        assert_eq!(app.session.revision(), revision);
-        assert_eq!(app.session.document().layer_ids().count(), 1);
+        assert_eq!(app.session().revision(), revision);
+        assert_eq!(app.session().document().layer_ids().count(), 1);
         app.cancel_resize_or_blur();
         frame_uploads(&mut app);
-        assert_eq!(app.session.document().layer_ids().count(), 2);
+        assert_eq!(app.session().document().layer_ids().count(), 2);
         assert_eq!(app.generate.note, "Inserted a layer.");
     }
 
@@ -3268,14 +3361,14 @@ mod tests {
             a: 255,
         };
         finish_generation(&mut app, reply, colored_png(1, 1, color));
-        assert_eq!(app.session.document().width(), 6);
-        assert!(app.session.document().layer_ids().any(|id| id == added));
+        assert_eq!(app.session().document().width(), 6);
+        assert!(app.session().document().layer_ids().any(|id| id == added));
         let inserted = app.active;
-        let ids: Vec<_> = app.session.document().layer_ids().collect();
+        let ids: Vec<_> = app.session().document().layer_ids().collect();
         assert_eq!(ids.iter().position(|id| *id == inserted), Some(1));
         assert_eq!(ids[0], target);
         assert_eq!(
-            app.session.document().pixel(inserted, 0, 0).unwrap(),
+            app.session().document().pixel(inserted, 0, 0).unwrap(),
             Some(color)
         );
     }
@@ -3285,7 +3378,7 @@ mod tests {
         let (mut app, platform) = app();
         let (_request, reply) = begin_generation(&mut app, &platform, "stale");
         app.install(Document::new(2, 2).unwrap(), "other.png".to_string(), false);
-        let revision = app.session.revision();
+        let revision = app.session().revision();
         let color = Rgba {
             r: 12,
             g: 0,
@@ -3293,8 +3386,8 @@ mod tests {
             a: 255,
         };
         finish_generation(&mut app, reply, colored_png(1, 1, color));
-        assert_eq!(app.session.revision(), revision);
-        assert_eq!(app.session.document().layer_ids().count(), 1);
+        assert_eq!(app.session().revision(), revision);
+        assert_eq!(app.session().document().layer_ids().count(), 1);
         assert!(app.status.contains("no longer open"));
     }
 
@@ -3303,11 +3396,11 @@ mod tests {
         let (mut app, platform) = app();
         app.add_layer();
         let top = app.active;
-        let bottom = app.session.document().layer_ids().next().unwrap();
+        let bottom = app.session().document().layer_ids().next().unwrap();
         app.select_layer(bottom);
         let (_request, reply) = begin_generation(&mut app, &platform, "gone");
         app.delete_layer();
-        let revision = app.session.revision();
+        let revision = app.session().revision();
         finish_generation(
             &mut app,
             reply,
@@ -3322,9 +3415,9 @@ mod tests {
                 },
             ),
         );
-        assert_eq!(app.session.revision(), revision);
+        assert_eq!(app.session().revision(), revision);
         assert_eq!(
-            app.session.document().layer_ids().collect::<Vec<_>>(),
+            app.session().document().layer_ids().collect::<Vec<_>>(),
             vec![top]
         );
         assert!(app.status.contains("target layer"));
@@ -3334,8 +3427,8 @@ mod tests {
     fn cancel_failure_and_a_bad_image_leave_history_alone() {
         let (mut app, platform) = app();
         app.add_layer();
-        let revision = app.session.revision();
-        let layers = app.session.document().layer_ids().count();
+        let revision = app.session().revision();
+        let layers = app.session().document().layer_ids().count();
         let (_request, reply) = begin_generation(&mut app, &platform, "cancel me");
         app.cancel_generation();
         assert_eq!(
@@ -3353,29 +3446,29 @@ mod tests {
             },
         ));
         app.receive_generation();
-        assert_eq!(app.session.revision(), revision);
-        assert_eq!(app.session.document().layer_ids().count(), layers);
+        assert_eq!(app.session().revision(), revision);
+        assert_eq!(app.session().document().layer_ids().count(), layers);
 
         let (_request, reply) = begin_generation(&mut app, &platform, "bad service");
         reply.fail("the image service rejected the request");
         app.receive_generation();
-        assert_eq!(app.session.revision(), revision);
+        assert_eq!(app.session().revision(), revision);
         assert_eq!(app.status, "the image service rejected the request");
 
         let (_request, reply) = begin_generation(&mut app, &platform, "bad bytes");
         reply.succeed(b"not a png".to_vec());
         app.receive_generation();
-        assert_eq!(app.session.revision(), revision);
-        assert_eq!(app.session.document().layer_ids().count(), layers);
+        assert_eq!(app.session().revision(), revision);
+        assert_eq!(app.session().document().layer_ids().count(), layers);
         app.undo();
-        assert_eq!(app.session.document().layer_ids().count(), 1);
+        assert_eq!(app.session().document().layer_ids().count(), 1);
     }
 
     #[test]
     fn a_cancelled_request_blocks_another_until_the_worker_returns() {
         let (mut app, platform) = app();
-        let revision = app.session.revision();
-        let layers = app.session.document().layer_ids().count();
+        let revision = app.session().revision();
+        let layers = app.session().document().layer_ids().count();
         let (_request, reply) = begin_generation(&mut app, &platform, "first");
         app.cancel_generation();
         app.cancel_generation();
@@ -3384,11 +3477,11 @@ mod tests {
         assert_eq!(platform.generation_count(), 0);
         app.submit_generation();
         assert_eq!(platform.generation_count(), 0);
-        assert_eq!(app.session.revision(), revision);
+        assert_eq!(app.session().revision(), revision);
         reply.fail("generation was cancelled");
         app.receive_generation();
-        assert_eq!(app.session.revision(), revision);
-        assert_eq!(app.session.document().layer_ids().count(), layers);
+        assert_eq!(app.session().revision(), revision);
+        assert_eq!(app.session().document().layer_ids().count(), layers);
         assert_eq!(app.status, "");
         assert!(app.generate.note.contains("charge"));
 
@@ -3408,8 +3501,8 @@ mod tests {
             },
         ));
         app.receive_generation();
-        assert_eq!(app.session.revision(), revision);
-        assert_eq!(app.session.document().layer_ids().count(), layers);
+        assert_eq!(app.session().revision(), revision);
+        assert_eq!(app.session().document().layer_ids().count(), layers);
 
         let (_request, reply) = begin_generation(&mut app, &platform, "third");
         finish_generation(
@@ -3426,14 +3519,14 @@ mod tests {
                 },
             ),
         );
-        assert_eq!(app.session.document().layer_ids().count(), layers + 1);
+        assert_eq!(app.session().document().layer_ids().count(), layers + 1);
         assert_eq!(
-            app.session.document().layer_name(app.active).unwrap(),
+            app.session().document().layer_name(app.active).unwrap(),
             "third"
         );
         app.undo();
-        assert_eq!(app.session.revision(), revision);
-        assert_eq!(app.session.document().layer_ids().count(), layers);
+        assert_eq!(app.session().revision(), revision);
+        assert_eq!(app.session().document().layer_ids().count(), layers);
     }
 
     #[test]
@@ -3446,7 +3539,7 @@ mod tests {
         send(&mut app, vec![button(from, true)]);
         send(&mut app, vec![egui::Event::PointerMoved(to)]);
         assert!(app.painting.is_drawing());
-        let revision = app.session.revision();
+        let revision = app.session().revision();
         let (_request, reply) = begin_generation(&mut app, &platform, "held");
         finish_generation(
             &mut app,
@@ -3463,7 +3556,7 @@ mod tests {
             ),
         );
         assert!(app.painting.is_drawing());
-        assert_eq!(app.session.revision(), revision);
+        assert_eq!(app.session().revision(), revision);
         app.cancel_generation();
         assert_eq!(
             app.generate.note,
@@ -3475,7 +3568,7 @@ mod tests {
         let (_request, reply) = platform.take_generation();
         send(&mut app, vec![button(to, false)]);
         assert!(!app.painting.is_drawing());
-        assert_eq!(app.session.document().layer_ids().count(), 1);
+        assert_eq!(app.session().document().layer_ids().count(), 1);
         reply.succeed(colored_png(
             1,
             1,
@@ -3488,16 +3581,16 @@ mod tests {
         ));
         app.receive_generation();
         assert_eq!(
-            app.session.document().layer_name(app.active).unwrap(),
+            app.session().document().layer_name(app.active).unwrap(),
             "after held"
         );
-        assert_eq!(app.session.document().layer_ids().count(), 2);
+        assert_eq!(app.session().document().layer_ids().count(), 2);
     }
 
     #[test]
     fn the_reference_is_the_canvas_from_when_generation_started() {
         let (mut app, platform) = app();
-        let original = png_bytes(app.session.document()).unwrap();
+        let original = png_bytes(app.session().document()).unwrap();
         app.open_generate();
         app.generate.prompt = "from the canvas".to_string();
         app.generate.reference = true;
@@ -3506,7 +3599,7 @@ mod tests {
         assert_eq!(request.reference_png.as_deref(), Some(original.as_slice()));
         let id = app.active;
         app.execute(Command::SetLayerOpacity { id, opacity: 0.5 });
-        let changed = png_bytes(app.session.document()).unwrap();
+        let changed = png_bytes(app.session().document()).unwrap();
         assert_ne!(changed, original);
         finish_generation(
             &mut app,
@@ -3523,7 +3616,7 @@ mod tests {
             ),
         );
         assert_eq!(platform.generation_count(), 0);
-        assert!(app.session.document().layer_ids().count() > 1);
+        assert!(app.session().document().layer_ids().count() > 1);
     }
 
     #[test]

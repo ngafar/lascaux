@@ -1,0 +1,13 @@
+[package]
+name = "lascaux-studio"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+lascaux-engine = { path = "../lascaux-engine" }
+thiserror = "2"
+
+[lints]
+workspace = true

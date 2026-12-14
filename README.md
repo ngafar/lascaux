@@ -57,12 +57,13 @@ Paths in the file are opened as given. A relative path uses the working director
 
 ## Crates
 
-The workspace has six crates.
+The workspace has seven crates.
 
 - `lascaux-core` depends on no other workspace crate.
 - `lascaux-engine` depends only on `lascaux-core`.
 - `lascaux-generate` depends only on `lascaux-core`. It plans a generated layer and, on native builds, calls the OpenAI Images API. The WebAssembly build of this crate has no HTTP client.
-- `lascaux-ui` depends on `lascaux-engine` and `lascaux-generate`. The window inserts the planned layer. It does not call OpenAI itself.
+- `lascaux-studio` depends only on `lascaux-engine`. It keeps one editing session per open document. The window uses it for the document on screen and still edits one document at a time. [docs/studio.md](docs/studio.md) describes which state belongs to the session.
+- `lascaux-ui` depends on `lascaux-engine`, `lascaux-studio`, and `lascaux-generate`. The window inserts the planned layer. It does not call OpenAI itself.
 - `lascaux` depends on `lascaux-ui`. The native binary also depends on `lascaux-generate` and calls OpenAI. The binary name is `lascaux`. This crate is the desktop and WebAssembly shell.
 - `lascaux-cli` depends on `lascaux-engine` and `lascaux-generate`. The binary name is `lascaux-cli`.
 

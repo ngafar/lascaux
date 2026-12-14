@@ -10,6 +10,7 @@ eframe = "0.38"
 egui = "0.38"
 lascaux-engine = { path = "../lascaux-engine" }
 lascaux-generate = { path = "../lascaux-generate" }
+lascaux-studio = { path = "../lascaux-studio" }
 
 [lints]
 workspace = true

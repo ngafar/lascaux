@@ -3,6 +3,7 @@ use egui::{Pos2, Rect, Vec2};
 use lascaux_engine::{
     CoverageMask, Document, LayerId, PreviewPatch, Revision, Selection, SelectionMode,
 };
+use lascaux_studio::DocumentId;
 
 use crate::painting::{BrushSettings, Painting};
 use crate::selection::{self, Selecting};
@@ -172,6 +173,11 @@ pub(crate) enum Tool {
     Lasso,
 }
 
+/// Zoom, pan, and the on-screen texture for the document the window is showing.
+///
+/// This is view state. It is not part of the editing session. The texture is
+/// keyed by document id and revision, because a new session starts again at
+/// revision 0.
 pub(crate) struct Canvas {
     viewport: Viewport,
     tool: Tool,
@@ -186,9 +192,15 @@ struct OutlineCache {
     edges: Vec<([f32; 2], [f32; 2])>,
 }
 
-struct DocumentTexture {
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TextureKey {
+    document: DocumentId,
     revision: Revision,
-    /// `handle` shows a stroke preview, not the pixels of `revision`.
+}
+
+struct DocumentTexture {
+    key: TextureKey,
+    /// `handle` shows a stroke preview, not the pixels of `key.revision`.
     preview: bool,
     keep: bool,
     handle: egui::TextureHandle,
@@ -210,9 +222,10 @@ impl Canvas {
         self.viewport = Viewport::Fit;
     }
 
-    pub fn actual_size(&mut self, document: &Document) {
+    pub fn actual_size(&mut self, width: u32, height: u32) {
+        let size = egui::vec2(width as f32, height as f32);
         let document_center = match self.viewport {
-            Viewport::Fit => (document_size(document) / 2.0).to_pos2(),
+            Viewport::Fit => (size / 2.0).to_pos2(),
             Viewport::Fixed(view) => view.document_center,
         };
         self.viewport = Viewport::Fixed(View {
@@ -232,6 +245,7 @@ impl Canvas {
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
+        document_id: DocumentId,
         document: &Document,
         revision: Revision,
         mut paint: PaintInput<'_>,
@@ -296,17 +310,14 @@ impl Canvas {
             minification: egui::TextureFilter::Linear,
             ..egui::TextureOptions::NEAREST
         };
+        let key = TextureKey {
+            document: document_id,
+            revision,
+        };
         let texture = if let Some(preview) = preview {
-            self.show_preview(
-                ui.ctx(),
-                preview,
-                revision,
-                stroke.is_some(),
-                patch,
-                options,
-            )
+            self.show_preview(ui.ctx(), key, preview, stroke.is_some(), patch, options)
         } else {
-            self.show_document(ui.ctx(), document, revision, options)
+            self.show_document(ui.ctx(), key, document, options)
         };
         let texture = texture.handle.id();
 
@@ -467,25 +478,25 @@ impl Canvas {
     fn show_document(
         &mut self,
         ctx: &egui::Context,
+        key: TextureKey,
         document: &Document,
-        revision: Revision,
         options: egui::TextureOptions,
     ) -> &DocumentTexture {
         if self
             .texture
             .as_ref()
-            .is_some_and(|texture| !texture.preview && texture.revision == revision)
+            .is_some_and(|texture| !texture.preview && texture.key == key)
         {
             return self.texture.as_ref().unwrap();
         }
-        self.replace_texture(ctx, document, revision, false, false, options)
+        self.replace_texture(ctx, key, document, false, false, options)
     }
 
     fn show_preview(
         &mut self,
         ctx: &egui::Context,
+        key: TextureKey,
         preview: &Document,
-        revision: Revision,
         keep_stroke: bool,
         patch: Option<PreviewPatch>,
         options: egui::TextureOptions,
@@ -494,7 +505,7 @@ impl Canvas {
             let [width, height] = texture.handle.resolution();
             width == preview.width() as usize
                 && height == preview.height() as usize
-                && texture.revision == revision
+                && texture.key == key
                 && !texture.keep
         });
         if compatible {
@@ -517,14 +528,14 @@ impl Canvas {
                 None => {}
             }
         }
-        self.replace_texture(ctx, preview, revision, true, keep_stroke, options)
+        self.replace_texture(ctx, key, preview, true, keep_stroke, options)
     }
 
     fn replace_texture(
         &mut self,
         ctx: &egui::Context,
+        key: TextureKey,
         document: &Document,
-        revision: Revision,
         preview: bool,
         keep: bool,
         options: egui::TextureOptions,
@@ -532,13 +543,13 @@ impl Canvas {
         let image = document_image(document);
         if let Some(texture) = &mut self.texture {
             texture.handle.set(image, options);
-            texture.revision = revision;
+            texture.key = key;
             texture.preview = preview;
             texture.keep = keep;
             return self.texture.as_ref().unwrap();
         }
         self.texture.insert(DocumentTexture {
-            revision,
+            key,
             preview,
             keep,
             handle: ctx.load_texture("document", image, options),
@@ -553,8 +564,8 @@ impl Canvas {
             return;
         }
         texture.keep = false;
-        if texture.preview && texture.revision == before && after != before {
-            texture.revision = after;
+        if texture.preview && texture.key.revision == before && after != before {
+            texture.key.revision = after;
             texture.preview = false;
         }
     }
@@ -617,9 +628,9 @@ impl Canvas {
 
 #[cfg(test)]
 impl Canvas {
-    pub fn view(&self, document: &Document) -> Option<View> {
-        self.screen
-            .map(|screen| self.viewport.view(document_size(document), screen))
+    pub fn view(&self, width: u32, height: u32) -> Option<View> {
+        let size = egui::vec2(width as f32, height as f32);
+        self.screen.map(|screen| self.viewport.view(size, screen))
     }
 
     pub fn screen(&self) -> Option<Screen> {

@@ -25,7 +25,7 @@ pub(crate) fn show(ui: &mut egui::Ui, app: &mut LascauxApp) {
     });
 
     let current = app
-        .session
+        .session()
         .document()
         .opacity(app.active)
         .map(|opacity| opacity.value())
@@ -123,7 +123,7 @@ pub(crate) fn show(ui: &mut egui::Ui, app: &mut LascauxApp) {
 }
 
 fn layer_rows(app: &LascauxApp) -> Vec<LayerRow> {
-    let document = app.session.document();
+    let document = app.session().document();
     document
         .layer_ids()
         .map(|id| LayerRow {

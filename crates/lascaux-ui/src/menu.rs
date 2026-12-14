@@ -67,7 +67,7 @@ pub(crate) fn show(app: &mut LascauxApp, ui: &mut egui::Ui) {
                     button.shortcut_text(format!("100%  {}", ui.ctx().format_shortcut(&shortcut)));
             }
             if clicked(ui, true, button) {
-                app.canvas.actual_size(app.session.document());
+                app.show_actual_size();
             }
         });
     });

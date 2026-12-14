@@ -7,9 +7,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use lascaux_engine::{Command, LayerId, png_bytes};
 use lascaux_generate::{
-    DocumentEpoch, GenerationRequest, PlanError, SkipReason, layer_name_from_prompt, output_size,
-    plan_raster, target_still_valid,
+    GenerationRequest, PlanError, SkipReason, layer_name_from_prompt, output_size, plan_raster,
 };
+use lascaux_studio::DocumentId;
 
 use super::LascauxApp;
 use super::dialogs::Modal;
@@ -41,14 +41,14 @@ const CANCELLED_HELD: &str = "Generation cancelled. The image will not be insert
 
 struct Pending {
     id: u64,
-    epoch: u64,
+    document: DocumentId,
     above: LayerId,
     prompt: String,
     cancel: Arc<AtomicBool>,
 }
 
 struct Held {
-    epoch: u64,
+    document: DocumentId,
     above: LayerId,
     prompt: String,
     png: Vec<u8>,
@@ -96,7 +96,7 @@ impl LascauxApp {
             return;
         }
         let reference_png = if self.generate.reference {
-            match png_bytes(self.session.document()) {
+            match png_bytes(self.session().document()) {
                 Ok(bytes) => Some(bytes),
                 Err(error) => {
                     self.reject_generation(&error.to_string());
@@ -107,15 +107,15 @@ impl LascauxApp {
             None
         };
         let (width, height) = output_size(
-            self.session.document().width(),
-            self.session.document().height(),
+            self.session().document().width(),
+            self.session().document().height(),
         );
         let id = self.next_generation;
         self.next_generation += 1;
         let cancel = Arc::new(AtomicBool::new(false));
         self.generate.activity = Activity::Pending(Pending {
             id,
-            epoch: self.document_epoch,
+            document: self.document_id,
             above: self.active,
             prompt: prompt.clone(),
             cancel: Arc::clone(&cancel),
@@ -189,7 +189,7 @@ impl LascauxApp {
             }
         };
         self.hold_or_insert(Held {
-            epoch: pending.epoch,
+            document: pending.document,
             above: pending.above,
             prompt: pending.prompt,
             png,
@@ -226,18 +226,27 @@ impl LascauxApp {
     }
 
     fn insert_held(&mut self, held: Held) {
-        let layers: Vec<LayerId> = self.session.document().layer_ids().collect();
-        if let Err(reason) = target_still_valid(
-            DocumentEpoch::new(held.epoch),
-            DocumentEpoch::new(self.document_epoch),
-            held.above,
-            layers,
-        ) {
-            self.reject_generation(skip_message(reason));
+        if !self.studio.is_open(held.document) {
+            self.reject_generation(skip_message(SkipReason::StaleDocument));
             return;
         }
-        let width = self.session.document().width();
-        let height = self.session.document().height();
+        let (width, height, before, revision) = {
+            let session = self
+                .studio
+                .session(held.document)
+                .expect("the targeted document is open");
+            let document = session.document();
+            (
+                document.width(),
+                document.height(),
+                document.layer_ids().collect::<Vec<_>>(),
+                session.revision(),
+            )
+        };
+        if !before.contains(&held.above) {
+            self.reject_generation(skip_message(SkipReason::MissingLayer));
+            return;
+        }
         let planned = match plan_raster(&held.prompt, &held.png, width, height) {
             Ok(planned) => planned,
             Err(error) => {
@@ -245,28 +254,47 @@ impl LascauxApp {
                 return;
             }
         };
-        let before: Vec<LayerId> = self.session.document().layer_ids().collect();
-        let revision = self.session.revision();
-        self.clear_drafts();
-        self.execute(Command::InsertRasterLayer {
-            above: held.above,
-            x: planned.x,
-            y: planned.y,
-            width: planned.width,
-            height: planned.height,
-            pixels: planned.pixels,
-            name: planned.name,
-        });
-        if self.session.revision() == revision {
-            self.generate.note = self.status.clone();
+        let visible = held.document == self.document_id;
+        if visible {
+            self.clear_drafts();
+        }
+        if let Err(error) = self.studio.execute(
+            held.document,
+            Command::InsertRasterLayer {
+                above: held.above,
+                x: planned.x,
+                y: planned.y,
+                width: planned.width,
+                height: planned.height,
+                pixels: planned.pixels,
+                name: planned.name,
+            },
+        ) {
+            let message = error.to_string();
+            if visible {
+                self.status = message.clone();
+            }
+            self.generate.note = message;
             return;
         }
-        if let Some(added) = self
-            .session
+        if visible {
+            self.status.clear();
+        }
+        let session = self
+            .studio
+            .session(held.document)
+            .expect("the targeted document is open");
+        if session.revision() == revision {
+            if visible {
+                self.generate.note = self.status.clone();
+            }
+            return;
+        }
+        let added = session
             .document()
             .layer_ids()
-            .find(|id| !before.contains(id))
-        {
+            .find(|id| !before.contains(id));
+        if visible && let Some(added) = added {
             self.active = added;
         }
         self.generate.note = "Inserted a layer.".to_string();

@@ -8,7 +8,7 @@ pub(crate) fn properties(ui: &mut egui::Ui, app: &mut LascauxApp) {
     ui.take_available_width();
     let marker = if app.unsaved() { "*" } else { "" };
     ui.label(format!("{}{marker}", app.file_name));
-    let document = app.session.document();
+    let document = app.session().document();
     ui.label(format!("{} × {}", document.width(), document.height()));
     ui.label(RGBA8);
     ui.separator();
@@ -19,7 +19,7 @@ pub(crate) fn center(ui: &mut egui::Ui, app: &mut LascauxApp) {
     let available = ui.available_rect_before_wrap();
     let line = ui.text_style_height(&egui::TextStyle::Body);
     let (canvas_rect, status_rect) = available.split_top_bottom_at_y(available.bottom() - line);
-    let revision = app.session.revision();
+    let revision = app.session().revision();
     let active = app.active;
     let enabled = matches!(app.modal, super::Modal::None);
     let settings = app.brush;
@@ -27,10 +27,10 @@ pub(crate) fn center(ui: &mut egui::Ui, app: &mut LascauxApp) {
         paint_canvas(ui, canvas_rect, app, revision, active, enabled, &settings);
     if let Some(command) = command {
         app.execute(command);
-        app.canvas.accept_stroke(revision, app.session.revision());
+        app.canvas.accept_stroke(revision, app.session().revision());
     }
     let (width, height) = {
-        let document = app.session.document();
+        let document = app.session().document();
         (document.width(), document.height())
     };
     status(ui, status_rect, view, width, height, &app.status);
@@ -46,16 +46,21 @@ fn paint_canvas(
     settings: &BrushSettings,
 ) -> CanvasOutput {
     let mode = app.selection_mode;
+    let document_id = app.document_id;
     let super::LascauxApp {
-        session,
+        studio,
         canvas,
         painting,
         selecting,
         ..
     } = app;
+    let session = studio
+        .session(document_id)
+        .expect("the window document is open");
     ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
         canvas.show(
             ui,
+            document_id,
             session.document(),
             revision,
             PaintInput {
