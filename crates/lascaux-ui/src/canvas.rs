@@ -259,8 +259,12 @@ impl Canvas {
         let max_side = ui.ctx().input(|input| input.max_texture_side);
         if width as usize > max_side || height as usize > max_side {
             self.texture = None;
-            paint.painting.cancel();
-            selection.selecting.cancel();
+            // A view that does not own the pointer must not cancel a stroke
+            // or a selection that belongs to another document.
+            if paint.drive {
+                paint.painting.cancel();
+                selection.selecting.cancel();
+            }
             ui.label("The document is too large to draw.");
             return CanvasOutput {
                 view: None,

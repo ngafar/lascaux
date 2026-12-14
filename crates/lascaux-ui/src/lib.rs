@@ -556,59 +556,78 @@ impl LascauxApp {
     }
 
     fn open_resize(&mut self) {
-        if self.document_id.is_none() {
+        let Some(document) = self.document_id else {
+            return;
+        };
+        if self.workspace_locked() {
             return;
         }
-        let document = self.session().document();
+        let (width, height) = {
+            let image = self.session().document();
+            (image.width(), image.height())
+        };
         self.modal = Modal::Resize {
-            width_text: document.width().to_string(),
-            height_text: document.height().to_string(),
+            document,
+            width_text: width.to_string(),
+            height_text: height.to_string(),
         };
         self.clear_focused_status();
     }
 
     fn open_blur(&mut self) {
-        if self.document_id.is_none() {
+        let Some(document) = self.document_id else {
+            return;
+        };
+        if self.workspace_locked() {
             return;
         }
         self.modal = Modal::Blur {
+            document,
             radius_text: "1".to_string(),
         };
         self.clear_focused_status();
     }
 
     fn confirm_resize(&mut self) {
-        let parsed = match &self.modal {
+        let (document, parsed) = match &self.modal {
             Modal::Resize {
+                document,
                 width_text,
                 height_text,
-            } => parse_size(width_text, height_text),
+            } => (*document, parse_size(width_text, height_text)),
             _ => return,
         };
         match parsed {
-            Ok((width, height)) => self.finish_edit(Command::Resize { width, height }),
+            Ok((width, height)) => self.finish_edit(document, Command::Resize { width, height }),
             Err(message) => self.set_focused_status(message.to_string()),
         }
     }
 
     fn confirm_blur(&mut self) {
-        let parsed = match &self.modal {
-            Modal::Blur { radius_text } => radius_text.trim().parse::<f32>(),
+        let (document, parsed) = match &self.modal {
+            Modal::Blur {
+                document,
+                radius_text,
+            } => (*document, radius_text.trim().parse::<f32>()),
             _ => return,
         };
         match parsed {
-            Ok(radius) => self.finish_edit(Command::GaussianBlur { radius }),
+            Ok(radius) => self.finish_edit(document, Command::GaussianBlur { radius }),
             Err(_) => self.set_focused_status("blur radius must be a number".to_string()),
         }
     }
 
-    fn finish_edit(&mut self, command: Command) {
-        if self.document_id.is_none() {
+    fn finish_edit(&mut self, document: DocumentId, command: Command) {
+        if !self.studio.is_open(document) {
             self.modal = Modal::None;
             return;
         }
-        self.execute(command);
-        if self.context().status.is_empty() {
+        self.execute_for(document, command);
+        let clear = self
+            .contexts
+            .get(&document)
+            .is_some_and(|context| context.status.is_empty());
+        if clear {
             self.modal = Modal::None;
         }
     }
@@ -896,7 +915,7 @@ impl LascauxApp {
     }
 
     pub(crate) fn switch_to(&mut self, id: DocumentId) {
-        if !self.studio.is_open(id) || !matches!(self.modal, Modal::None) {
+        if !self.studio.is_open(id) || self.workspace_locked() {
             return;
         }
         if self.document_id == Some(id) {
@@ -915,20 +934,23 @@ impl LascauxApp {
     }
 
     pub(crate) fn close_document(&mut self) {
-        if self.document_id.is_none() || !matches!(self.modal, Modal::None) {
-            return;
-        }
-        if self.unsaved() {
-            self.modal = Modal::ConfirmDiscard(Discard::CloseDocument);
-        } else {
-            self.close_active();
-        }
-    }
-
-    fn close_active(&mut self) {
         let Some(id) = self.document_id else {
             return;
         };
+        if self.workspace_locked() {
+            return;
+        }
+        if self.unsaved() {
+            self.modal = Modal::ConfirmDiscard(Discard::CloseDocument(id));
+        } else {
+            self.close_document_id(id);
+        }
+    }
+
+    fn close_document_id(&mut self, id: DocumentId) {
+        if !self.studio.is_open(id) {
+            return;
+        }
         self.cancel_gestures();
         self.world.end_gesture();
         for view in self.world.close_document(id) {
@@ -941,8 +963,13 @@ impl LascauxApp {
         self.window_status.clear();
     }
 
+    /// A modal dialog owns the workspace until it closes.
+    fn workspace_locked(&self) -> bool {
+        !matches!(self.modal, Modal::None)
+    }
+
     fn close_view(&mut self, view: ViewId) {
-        if !matches!(self.modal, Modal::None) {
+        if self.workspace_locked() {
             return;
         }
         self.cancel_gestures();
@@ -954,7 +981,7 @@ impl LascauxApp {
     }
 
     fn focus_object(&mut self, id: ObjectId) {
-        if !matches!(self.modal, Modal::None) {
+        if self.workspace_locked() {
             return;
         }
         let _ = self.world.focus(id);
@@ -983,6 +1010,9 @@ impl LascauxApp {
     }
 
     fn reset_layout(&mut self) {
+        if self.workspace_locked() {
+            return;
+        }
         self.cancel_gestures();
         self.world.end_gesture();
         self.world.reset_layout();
@@ -990,16 +1020,25 @@ impl LascauxApp {
     }
 
     fn restore_tools(&mut self) {
+        if self.workspace_locked() {
+            return;
+        }
         self.world.restore_tools();
     }
 
     fn focus_artwork(&mut self) {
+        if self.workspace_locked() {
+            return;
+        }
         if self.world.focus_artwork().is_ok() {
             self.sync_focus();
         }
     }
 
     fn maximize_artwork(&mut self) {
+        if self.workspace_locked() {
+            return;
+        }
         if self.world.maximize_artwork().is_ok() {
             self.sync_focus();
         }
@@ -1024,10 +1063,10 @@ impl LascauxApp {
             return "Discard unsaved changes?".to_string();
         };
         match discard {
-            Discard::CloseDocument => {
+            Discard::CloseDocument(id) => {
                 let name = self
-                    .document_id
-                    .and_then(|id| self.contexts.get(&id))
+                    .contexts
+                    .get(id)
                     .map(|context| context.file_name.as_str())
                     .unwrap_or("this document");
                 format!("Discard unsaved changes to {name}?")
@@ -1049,7 +1088,7 @@ impl LascauxApp {
             return;
         };
         match discard {
-            Discard::CloseDocument => self.close_active(),
+            Discard::CloseDocument(id) => self.close_document_id(id),
             Discard::Close => {
                 self.close_confirmed = true;
                 self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1528,6 +1567,7 @@ mod tests {
         let Modal::Resize {
             width_text,
             height_text,
+            ..
         } = &mut app.modal
         else {
             panic!("expected the Resize dialog");
@@ -1537,7 +1577,7 @@ mod tests {
     }
 
     fn set_blur_radius(app: &mut LascauxApp, radius: &str) {
-        let Modal::Blur { radius_text } = &mut app.modal else {
+        let Modal::Blur { radius_text, .. } = &mut app.modal else {
             panic!("expected the Blur dialog");
         };
         *radius_text = radius.to_string();
@@ -1975,7 +2015,7 @@ mod tests {
         app.open_resize();
         assert!(matches!(
             &app.modal,
-            Modal::Resize { width_text, height_text } if width_text == "5" && height_text == "2"
+            Modal::Resize { width_text, height_text, .. } if width_text == "5" && height_text == "2"
         ));
         app.cancel_resize_or_blur();
 
@@ -4066,7 +4106,7 @@ mod tests {
         app.close_document();
         assert!(matches!(
             app.modal,
-            Modal::ConfirmDiscard(Discard::CloseDocument)
+            Modal::ConfirmDiscard(Discard::CloseDocument(_))
         ));
         assert!(app.studio.is_open(wide));
         app.close_modal();
@@ -4447,5 +4487,251 @@ mod tests {
             y: front_frame.y + 40.0,
         };
         assert_eq!(app.world.hit(overlap), Some(back));
+    }
+
+    #[test]
+    fn a_click_on_generate_does_not_focus_the_painting_underneath() {
+        let (mut app, platform) = app();
+        let first = app.document_id.unwrap();
+        app.install(Document::new(4, 4).unwrap(), "other.png".to_string(), false);
+        let second = app.document_id.unwrap();
+        app.switch_to(first);
+        app.open_generate();
+        frame_uploads(&mut app);
+        let underneath = app.world.artwork_for(second).unwrap();
+        let frame = app.world.frame(underneath).unwrap();
+        let target = app.workspace_origin
+            + egui::vec2(frame.x + frame.width * 0.5, frame.y + frame.height * 0.5);
+        place_generate_window(&app, target);
+        frame_uploads(&mut app);
+        click(&mut app, target, egui::Modifiers::NONE);
+        assert_eq!(app.document_id, Some(first));
+        assert_eq!(app.world.focused_document(), Some(first));
+        assert_ne!(app.world.focused(), Some(underneath));
+        app.generate.prompt = "a red square".to_string();
+        app.submit_generation();
+        let (_request, reply) = platform.take_generation();
+        reply.succeed(colored_png(
+            1,
+            1,
+            Rgba {
+                r: 200,
+                g: 0,
+                b: 0,
+                a: 255,
+            },
+        ));
+        app.receive_generation();
+        assert!(
+            app.studio
+                .session(first)
+                .unwrap()
+                .document()
+                .layer_ids()
+                .count()
+                > 1
+        );
+        assert_eq!(
+            app.studio
+                .session(second)
+                .unwrap()
+                .document()
+                .layer_ids()
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_window_that_covers_the_menu_does_not_take_the_menu_click() {
+        let (mut app, _platform) = app();
+        let id = app.document_id.unwrap();
+        frame_uploads(&mut app);
+        let object = app.world.artwork_for(id).unwrap();
+        let frame = app.world.frame(object).unwrap();
+        let from = lascaux_studio::WorldPoint {
+            x: frame.x + 16.0,
+            y: frame.y + 8.0,
+        };
+        app.world
+            .begin_gesture(object, lascaux_studio::GestureKind::Move, from)
+            .unwrap();
+        let shift = app.workspace_origin.y + frame.y + 8.0;
+        app.world
+            .update_gesture(lascaux_studio::WorldPoint {
+                x: from.x,
+                y: from.y - shift,
+            })
+            .unwrap();
+        app.world.end_gesture();
+        frame_uploads(&mut app);
+        let moved = app.world.frame(object).unwrap();
+        let click_at = egui::pos2(22.0, app.workspace_origin.y * 0.5);
+        let screen_top = app.workspace_origin.y + moved.y;
+        assert!(
+            screen_top < click_at.y,
+            "the window should cover the menu click, top {screen_top} click {click_at}"
+        );
+        click(&mut app, click_at, egui::Modifiers::NONE);
+        assert!(app.ctx.any_popup_open(), "the File menu should open");
+        assert_eq!(app.document_id, Some(id));
+        assert!(!app.painting.is_drawing());
+    }
+
+    #[test]
+    fn an_oversized_view_does_not_cancel_another_documents_stroke() {
+        let (mut app, _platform) = app();
+        let small = app.document_id.unwrap();
+        app.install(
+            Document::new(4096, 4).unwrap(),
+            "big.png".to_string(),
+            false,
+        );
+        app.switch_to(small);
+        app.select_tool(Tool::Brush);
+        frame_uploads(&mut app);
+        let from = placement(&app).1.rect.center();
+        send(&mut app, vec![egui::Event::PointerMoved(from)]);
+        send(&mut app, vec![button(from, true)]);
+        send(
+            &mut app,
+            vec![egui::Event::PointerMoved(from + egui::vec2(6.0, 4.0))],
+        );
+        assert!(app.painting.is_drawing());
+        send(
+            &mut app,
+            vec![egui::Event::PointerMoved(from + egui::vec2(10.0, 6.0))],
+        );
+        assert!(
+            app.painting.is_drawing(),
+            "drawing the other document cancelled this stroke"
+        );
+        assert_eq!(app.document_id, Some(small));
+    }
+
+    #[test]
+    fn the_default_layout_can_change_the_brush() {
+        let (mut app, _platform) = app();
+        app.select_tool(Tool::Brush);
+        frame_uploads(&mut app);
+        let options = app
+            .world
+            .chrome(lascaux_studio::ObjectRole::ToolOptions)
+            .unwrap();
+        let frame = app.world.frame(options).unwrap();
+        let content = frame.height - lascaux_studio::TITLE_BAR - 4.0;
+        assert!(content >= 32.0, "tool options content is {content} points");
+        let y = app.workspace_origin.y + frame.y + lascaux_studio::TITLE_BAR + content * 0.5;
+        let body_left = app.workspace_origin.x + frame.x + 8.0;
+        let before = app.brush.size;
+        let mut changed = false;
+        let mut x = body_left;
+        while x < body_left + 420.0 {
+            let from = egui::pos2(x, y);
+            drag(&mut app, from, from + egui::vec2(36.0, 0.0), false);
+            if (app.brush.size - before).abs() > 0.5 {
+                changed = true;
+                break;
+            }
+            x += 28.0;
+        }
+        assert!(changed, "brush size stayed {before}");
+        assert_eq!(app.tool(), Tool::Brush);
+    }
+
+    #[test]
+    fn a_modal_keeps_its_document_when_the_workspace_is_asked_to_move() {
+        let (mut app, _platform) = app();
+        let first = app.document_id.unwrap();
+        app.install(Document::new(6, 6).unwrap(), "other.png".to_string(), false);
+        let second = app.document_id.unwrap();
+        app.switch_to(first);
+        frame_uploads(&mut app);
+        app.open_resize();
+        let object = app.world.artwork_for(first).unwrap();
+        let frame = app.world.frame(object).unwrap();
+        app.maximize_artwork();
+        app.focus_artwork();
+        app.reset_layout();
+        app.restore_tools();
+        app.switch_to(second);
+        assert_eq!(app.document_id, Some(first));
+        assert_eq!(app.world.frame(object).unwrap(), frame);
+        assert!(matches!(
+            app.modal,
+            Modal::Resize { document, .. } if document == first
+        ));
+
+        app.modal = Modal::Resize {
+            document: first,
+            width_text: "7".to_string(),
+            height_text: "3".to_string(),
+        };
+        app.document_id = Some(second);
+        app.studio.switch(second).unwrap();
+        app.confirm_resize();
+        assert_eq!(app.studio.session(first).unwrap().document().width(), 7);
+        assert_eq!(app.studio.session(second).unwrap().document().width(), 6);
+        assert!(matches!(app.modal, Modal::None));
+
+        app.switch_to(second);
+        app.rotate();
+        app.close_document();
+        assert!(matches!(
+            app.modal,
+            Modal::ConfirmDiscard(Discard::CloseDocument(id)) if id == second
+        ));
+        app.document_id = Some(first);
+        app.confirm_discard();
+        assert!(!app.studio.is_open(second));
+        assert!(app.studio.is_open(first));
+    }
+
+    #[test]
+    fn painting_two_documents_keeps_the_brush_and_each_history() {
+        let (mut app, _platform) = app();
+        let first = app.document_id.unwrap();
+        app.select_tool(Tool::Brush);
+        app.install(Document::new(8, 8).unwrap(), "b.png".to_string(), false);
+        let second = app.document_id.unwrap();
+        frame_uploads(&mut app);
+        let before_second = app.studio.session(second).unwrap().revision();
+        let from = placement(&app).1.rect.center();
+        drag(&mut app, from, from + egui::vec2(12.0, 8.0), false);
+        let second_revision = app.studio.session(second).unwrap().revision();
+        assert_ne!(second_revision, before_second);
+        app.switch_to(first);
+        frame_uploads(&mut app);
+        let from = placement(&app).1.rect.center();
+        let before = app.studio.session(first).unwrap().revision();
+        drag(&mut app, from, from + egui::vec2(8.0, 6.0), false);
+        let painted = app.studio.session(first).unwrap().revision();
+        assert_ne!(painted, before);
+        assert_eq!(app.tool(), Tool::Brush);
+        assert_eq!(
+            app.studio.session(second).unwrap().revision(),
+            second_revision
+        );
+        let view = app.world.focused_view().unwrap();
+        app.close_view(view);
+        app.switch_to(first);
+        app.undo();
+        assert_eq!(app.studio.session(first).unwrap().revision(), before);
+        assert_eq!(
+            app.studio.session(second).unwrap().revision(),
+            second_revision
+        );
+    }
+
+    fn place_generate_window(app: &LascauxApp, center: egui::Pos2) {
+        let id = egui::Id::unique("lascaux-generate");
+        let Some(mut state) = egui::AreaState::load(&app.ctx, id) else {
+            panic!("the Generate window has no area yet");
+        };
+        let size = state.size.unwrap_or(egui::vec2(280.0, 180.0));
+        state.set_left_top_pos(center - size * 0.5);
+        let layer = egui::LayerId::new(egui::Order::Middle, id);
+        app.ctx
+            .memory_mut(|memory| memory.areas_mut().set_state(layer, state));
     }
 }

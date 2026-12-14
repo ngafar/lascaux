@@ -6,12 +6,21 @@ const BUTTON: f32 = 28.0;
 pub(crate) fn show(app: &mut LascauxApp, ui: &mut egui::Ui) {
     let tool = app.tool();
     let mut picked = None;
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        show_buttons(ui, tool, &mut picked);
+    });
+    if let Some(tool) = picked {
+        app.select_tool(tool);
+    }
+}
+
+fn show_buttons(ui: &mut egui::Ui, tool: Tool, picked: &mut Option<Tool>) {
     ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
         if button(ui, tool == Tool::Brush, "Brush (B)", Tool::Brush) {
-            picked = Some(Tool::Brush);
+            *picked = Some(Tool::Brush);
         }
         if button(ui, tool == Tool::Eraser, "Eraser (E)", Tool::Eraser) {
-            picked = Some(Tool::Eraser);
+            *picked = Some(Tool::Eraser);
         }
         if button(
             ui,
@@ -19,21 +28,18 @@ pub(crate) fn show(app: &mut LascauxApp, ui: &mut egui::Ui) {
             "Rectangular Marquee (M)",
             Tool::Marquee,
         ) {
-            picked = Some(Tool::Marquee);
+            *picked = Some(Tool::Marquee);
         }
         if button(ui, tool == Tool::Lasso, "Freehand Lasso (L)", Tool::Lasso) {
-            picked = Some(Tool::Lasso);
+            *picked = Some(Tool::Lasso);
         }
         if button(ui, tool == Tool::Hand, "Hand (H)", Tool::Hand) {
-            picked = Some(Tool::Hand);
+            *picked = Some(Tool::Hand);
         }
         if button(ui, tool == Tool::Zoom, "Zoom (Z)", Tool::Zoom) {
-            picked = Some(Tool::Zoom);
+            *picked = Some(Tool::Zoom);
         }
     });
-    if let Some(tool) = picked {
-        app.select_tool(tool);
-    }
 }
 
 fn button(ui: &mut egui::Ui, selected: bool, tip: &str, tool: Tool) -> bool {

@@ -23,7 +23,12 @@ pub(crate) fn show(app: &mut LascauxApp, ui: &mut egui::Ui) {
         app.world.reset_layout();
         app.arranged = true;
     }
-    if ui.input(|input| input.pointer.primary_pressed()) {
+    // Menus, popups, and windows such as Generate live on other egui layers.
+    // A press they already own must not raise or focus a window underneath.
+    if ui.input(|input| input.pointer.primary_pressed())
+        && !app.workspace_locked()
+        && !overlay_owns_pointer(ui)
+    {
         app.world.end_gesture();
         if let Some(pos) = ui.input(|input| input.pointer.interact_pos()) {
             let point = to_world(workspace.min, pos);
@@ -74,7 +79,11 @@ fn show_object(app: &mut LascauxApp, ui: &mut egui::Ui, id: ObjectId, origin: eg
     } else {
         egui::Stroke::new(1.0, egui::Color32::from_gray(70))
     };
-    ui.painter().rect(
+    let visible = rect.intersect(ui.clip_rect());
+    if !visible.is_positive() {
+        return;
+    }
+    ui.painter().with_clip_rect(visible).rect(
         rect,
         4.0,
         egui::Color32::from_gray(36),
@@ -116,22 +125,15 @@ fn show_object(app: &mut LascauxApp, ui: &mut egui::Ui, id: ObjectId, origin: eg
 
     match role {
         ObjectRole::Toolbar => {
-            ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
-                ui.set_clip_rect(body);
-                super::toolbar::show(app, ui);
-            });
+            show_contents(ui, body, |ui| super::toolbar::show(app, ui));
         }
         ObjectRole::ToolOptions => {
-            ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
-                ui.set_clip_rect(body);
-                super::options::show(app, ui);
-            });
+            show_contents(ui, body, |ui| super::options::show(app, ui));
         }
         ObjectRole::Layers => {
-            ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
-                ui.set_clip_rect(body);
+            show_contents(ui, body, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.set_max_width(body.width());
+                    ui.set_max_width(ui.available_width());
                     super::panels::properties(ui, app);
                 });
             });
@@ -139,7 +141,10 @@ fn show_object(app: &mut LascauxApp, ui: &mut egui::Ui, id: ObjectId, origin: eg
         ObjectRole::Artwork => {
             if let Some(view) = app.world.view_of(id) {
                 let drive = drives(app, id, origin, ui);
-                super::panels::artwork(ui, app, view, body, origin, drive);
+                show_contents(ui, body, |ui| {
+                    let content = ui.max_rect().intersect(ui.clip_rect());
+                    super::panels::artwork(ui, app, view, content, origin, drive);
+                });
             }
         }
     }
@@ -149,7 +154,7 @@ fn show_object(app: &mut LascauxApp, ui: &mut egui::Ui, id: ObjectId, origin: eg
         ui.scope_id().with(("lascaux-title", id.raw())),
         egui::Sense::drag(),
     );
-    if title_response.drag_started() {
+    if title_response.drag_started() && !app.workspace_locked() {
         app.focus_object(id);
         if let Some(pos) = title_response.interact_pointer_pos() {
             let _ = app
@@ -184,8 +189,7 @@ fn show_object(app: &mut LascauxApp, ui: &mut egui::Ui, id: ObjectId, origin: eg
             },
         );
         if button.clicked() {
-            let _ = app.world.maximize_artwork();
-            app.sync_focus();
+            app.maximize_artwork();
         }
         button.on_hover_text("Maximize artwork");
     }
@@ -196,7 +200,7 @@ fn show_object(app: &mut LascauxApp, ui: &mut egui::Ui, id: ObjectId, origin: eg
         egui::Sense::click(),
     );
     paint_control(ui, close, "×");
-    if close_button.clicked() {
+    if close_button.clicked() && !app.workspace_locked() {
         match role {
             ObjectRole::Artwork => {
                 if let Some(view) = app.world.view_of(id) {
@@ -288,7 +292,7 @@ fn resize_handles(
         if response.hovered() || response.dragged() {
             ui.ctx().set_cursor_icon(cursor);
         }
-        if response.drag_started() {
+        if response.drag_started() && !app.workspace_locked() {
             app.focus_object(id);
             if let Some(pos) = response.interact_pointer_pos() {
                 let _ =
@@ -308,8 +312,17 @@ fn resize_handles(
 }
 
 fn drives(app: &LascauxApp, object: ObjectId, origin: egui::Pos2, ui: &egui::Ui) -> bool {
+    let owns_content = app
+        .world
+        .gesture()
+        .is_some_and(|gesture| gesture.kind == GestureKind::Content && gesture.object == object);
+    // An overlay or a modal keeps the in-progress stroke with its owner.
+    // It does not hand the pointer to whatever window is underneath.
+    if app.workspace_locked() || overlay_owns_pointer(ui) {
+        return owns_content;
+    }
     match app.world.gesture() {
-        Some(gesture) => gesture.kind == GestureKind::Content && gesture.object == object,
+        Some(_) => owns_content,
         None => match ui
             .input(|input| input.pointer.interact_pos())
             .map(|pos| to_world(origin, pos))
@@ -318,6 +331,34 @@ fn drives(app: &LascauxApp, object: ObjectId, origin: egui::Pos2, ui: &egui::Ui)
             None => app.world.focused() == Some(object),
         },
     }
+}
+
+/// True when the pointer is over an egui layer other than this workspace.
+///
+/// That includes the menu bar, popup menus, the color picker, and the
+/// Generate window. The world only hit-tests its own rectangles, so this
+/// check is what stops a click on those surfaces from focusing a painting
+/// underneath.
+fn overlay_owns_pointer(ui: &egui::Ui) -> bool {
+    let Some(pos) = ui.input(|input| input.pointer.interact_pos()) else {
+        return false;
+    };
+    match ui.ctx().layer_id_at(pos) {
+        Some(layer) => layer != ui.layer_id(),
+        None => false,
+    }
+}
+
+/// Content is clipped to the workspace, then to this window's body.
+fn show_contents(ui: &mut egui::Ui, body: egui::Rect, add: impl FnOnce(&mut egui::Ui)) {
+    let clip = ui.clip_rect().intersect(body);
+    if !clip.is_positive() {
+        return;
+    }
+    ui.scope_builder(egui::UiBuilder::new().max_rect(clip), |ui| {
+        ui.shrink_clip_rect(clip);
+        add(ui);
+    });
 }
 
 fn title_for(app: &LascauxApp, id: ObjectId, role: ObjectRole) -> String {

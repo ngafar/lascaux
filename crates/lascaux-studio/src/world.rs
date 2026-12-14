@@ -21,9 +21,18 @@ pub const SNAP_DISTANCE: f32 = 8.0;
 
 const MARGIN: f32 = 12.0;
 const CASCADE: f32 = 28.0;
+const FRAME_PAD: f32 = 4.0;
+/// Matches the toolbar button, so six tools fit without a resize.
+const TOOL_BUTTON: f32 = 28.0;
+const TOOL_ROWS: f32 = 6.0;
+const TOOL_GAP: f32 = 4.0;
+const TOOLBAR_CONTENT_HEIGHT: f32 = TOOL_ROWS * TOOL_BUTTON + (TOOL_ROWS - 1.0) * TOOL_GAP;
 const TOOLBAR_WIDTH: f32 = 44.0;
-const TOOLBAR_HEIGHT: f32 = 248.0;
-const OPTIONS_HEIGHT: f32 = 40.0;
+const TOOLBAR_HEIGHT: f32 = TITLE_BAR + TOOLBAR_CONTENT_HEIGHT + FRAME_PAD;
+/// One row of the brush sliders and the color control, under the title.
+const OPTIONS_CONTENT_HEIGHT: f32 = 36.0;
+const OPTIONS_HEIGHT: f32 = TITLE_BAR + OPTIONS_CONTENT_HEIGHT + FRAME_PAD;
+const OPTIONS_MIN_WIDTH: f32 = 420.0;
 const LAYERS_WIDTH: f32 = 220.0;
 
 /// One floating object in the workspace.
@@ -838,7 +847,7 @@ fn chrome_frame(role: ObjectRole, bounds: WorldRect) -> WorldRect {
         ObjectRole::Toolbar => WorldRect::new(MARGIN, MARGIN, TOOLBAR_WIDTH, TOOLBAR_HEIGHT),
         ObjectRole::ToolOptions => {
             let x = MARGIN + TOOLBAR_WIDTH + MARGIN;
-            let width = (bounds.width - x - MARGIN - LAYERS_WIDTH - MARGIN).max(160.0);
+            let width = (bounds.width - x - MARGIN - LAYERS_WIDTH - MARGIN).max(OPTIONS_MIN_WIDTH);
             WorldRect::new(x, MARGIN, width, OPTIONS_HEIGHT)
         }
         ObjectRole::Layers => {
@@ -860,8 +869,8 @@ fn content_slot(bounds: WorldRect) -> WorldRect {
 
 fn minimum_size(role: ObjectRole) -> (f32, f32) {
     match role {
-        ObjectRole::Toolbar => (TOOLBAR_WIDTH, 80.0),
-        ObjectRole::ToolOptions => (160.0, OPTIONS_HEIGHT),
+        ObjectRole::Toolbar => (TOOLBAR_WIDTH, TOOLBAR_HEIGHT),
+        ObjectRole::ToolOptions => (OPTIONS_MIN_WIDTH, OPTIONS_HEIGHT),
         ObjectRole::Layers => (160.0, 120.0),
         ObjectRole::Artwork => (180.0, 140.0),
     }

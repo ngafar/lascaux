@@ -330,3 +330,53 @@ fn closing_a_document_removes_only_its_views() {
     assert_eq!(world.focused_document(), Some(first));
     assert!(world.frame(world.artwork_for(first).unwrap()).is_some());
 }
+
+#[test]
+fn tool_windows_keep_enough_room_for_their_controls() {
+    let mut world = World::new(bounds());
+    let options = world.chrome(ObjectRole::ToolOptions).unwrap();
+    let toolbar = world.chrome(ObjectRole::Toolbar).unwrap();
+    let options_frame = world.frame(options).unwrap();
+    let toolbar_frame = world.frame(toolbar).unwrap();
+    assert!(
+        options_frame.height >= lascaux_studio::TITLE_BAR + 36.0,
+        "tool options need a content row under the title, got {}",
+        options_frame.height
+    );
+    assert!(
+        toolbar_frame.height >= lascaux_studio::TITLE_BAR + 6.0 * 28.0,
+        "the toolbar needs six buttons, got {}",
+        toolbar_frame.height
+    );
+
+    let top = WorldPoint {
+        x: options_frame.x + 20.0,
+        y: options_frame.y,
+    };
+    world
+        .begin_gesture(options, GestureKind::Resize(ResizeEdge::North), top)
+        .unwrap();
+    world
+        .update_gesture(WorldPoint {
+            x: top.x,
+            y: options_frame.bottom(),
+        })
+        .unwrap();
+    assert!(world.frame(options).unwrap().height + 0.5 >= lascaux_studio::TITLE_BAR + 36.0);
+    world.end_gesture();
+
+    let toolbar_top = WorldPoint {
+        x: toolbar_frame.x + 8.0,
+        y: toolbar_frame.y,
+    };
+    world
+        .begin_gesture(toolbar, GestureKind::Resize(ResizeEdge::North), toolbar_top)
+        .unwrap();
+    world
+        .update_gesture(WorldPoint {
+            x: toolbar_top.x,
+            y: toolbar_frame.bottom(),
+        })
+        .unwrap();
+    assert!(world.frame(toolbar).unwrap().height + 0.5 >= lascaux_studio::TITLE_BAR + 6.0 * 28.0);
+}

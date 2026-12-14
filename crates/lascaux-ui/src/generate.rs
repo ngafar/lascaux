@@ -344,6 +344,7 @@ pub(crate) fn show(app: &mut LascauxApp, ctx: &egui::Context) {
     let mut submit = false;
     let mut cancel = false;
     egui::Window::new("Generate")
+        .id(egui::Id::unique("lascaux-generate"))
         .collapsible(false)
         .resizable(true)
         .default_width(280.0)
