@@ -38,6 +38,12 @@ pub enum ResidencyError {
     Empty,
     #[error("the studio is missing stored pixels")]
     MissingBlob,
+    /// A newer checkpoint is already stored. Nothing was written.
+    #[error("the studio store kept a newer checkpoint")]
+    Stale { committed: u64 },
+    /// Another process already owns this studio directory.
+    #[error("another Lascaux window is using this studio")]
+    Busy,
     #[error("{0}")]
     Message(String),
 }
@@ -151,6 +157,7 @@ pub fn capture_studio(
     chrome: &StudioChrome,
     cache: &mut Option<CaptureCache>,
     art_stamp: u64,
+    generation: u64,
 ) -> Result<EncodedStudio, ResidencyError> {
     let reused = cache
         .as_ref()
@@ -179,6 +186,7 @@ pub fn capture_studio(
     };
     let manifest = Manifest {
         format_version: FORMAT_VERSION,
+        generation,
         next_document_id: studio.next_document_id(),
         history_budget: studio.budget(),
         active_document: studio.active().map(|id| id.raw()),
@@ -225,7 +233,7 @@ pub fn restore_studio(image: &StudioImage) -> Result<RestoredStudio, ResidencyEr
         let Some(bytes) = blobs.get(hash.as_str()) else {
             return Err(ResidencyError::MissingBlob);
         };
-        if hex_encode(&Sha256::digest(bytes)) != hash {
+        if !blob_matches(&hash, bytes) {
             return Err(ResidencyError::Corrupt);
         }
     }
@@ -525,6 +533,16 @@ fn stitch(
 /// Hashes named by a manifest. A manifest that does not parse returns the error.
 pub fn referenced_blobs(manifest: &[u8]) -> Result<BTreeSet<String>, ResidencyError> {
     Ok(manifest_hashes(&parse_manifest(manifest)?))
+}
+
+/// The generation stored in a checkpoint. A snapshot from before generations reads as 0.
+pub fn checkpoint_generation(manifest: &[u8]) -> Result<u64, ResidencyError> {
+    Ok(parse_manifest(manifest)?.generation)
+}
+
+/// Whether `bytes` are the blob named by `hash`.
+pub fn blob_matches(hash: &str, bytes: &[u8]) -> bool {
+    hex_encode(&Sha256::digest(bytes)) == hash
 }
 
 fn pack_state(
@@ -926,6 +944,9 @@ fn read_u64(bytes: &[u8], cursor: &mut usize) -> Result<u64, ResidencyError> {
 #[serde(deny_unknown_fields)]
 struct Manifest {
     format_version: u32,
+    /// High-water mark for this checkpoint. Older snapshots omit it and read as 0.
+    #[serde(default)]
+    generation: u64,
     next_document_id: u64,
     history_budget: u64,
     active_document: Option<u64>,
@@ -1041,6 +1062,11 @@ pub fn mode_label(mode: SelectionMode) -> &'static str {
 pub struct DirectoryStore {
     root: std::path::PathBuf,
     committed: std::sync::Mutex<u64>,
+    /// Blob names verified in this process, with the mtime we checked.
+    /// A later save reuses a blob only when that mtime is unchanged.
+    trusted: std::sync::Mutex<BTreeMap<String, std::time::SystemTime>>,
+    /// Held for the life of the process that is allowed to write.
+    writer: std::sync::Mutex<Option<DirectoryLock>>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1049,19 +1075,43 @@ impl DirectoryStore {
         Self {
             root: root.into(),
             committed: std::sync::Mutex::new(0),
+            trusted: std::sync::Mutex::new(BTreeMap::new()),
+            writer: std::sync::Mutex::new(None),
         }
+    }
+
+    /// One process writes the studio. A second process gets [`ResidencyError::Busy`].
+    pub fn acquire(&self) -> Result<(), ResidencyError> {
+        let mut writer = self
+            .writer
+            .lock()
+            .map_err(|_| ResidencyError::Message("studio store lock is poisoned".to_string()))?;
+        if writer.is_some() {
+            return Ok(());
+        }
+        *writer = Some(try_exclusive_lock(&self.root)?);
+        Ok(())
+    }
+
+    pub fn is_writer(&self) -> bool {
+        self.writer
+            .lock()
+            .map(|writer| writer.is_some())
+            .unwrap_or(false)
     }
 
     pub fn load(&self) -> Result<Option<StudioImage>, ResidencyError> {
         if !self.root.exists() {
             return Ok(None);
         }
-        let _lock = shared_lock(&self.root)?;
         let current = self.root.join("manifest.json");
         let backup = self.root.join("manifest.json.bak");
         if let Some(bytes) = read_optional(&current)? {
             match self.accept(bytes) {
-                Ok(image) => return Ok(Some(image)),
+                Ok(image) => {
+                    self.trust(&image);
+                    return Ok(Some(image));
+                }
                 Err(ResidencyError::UnsupportedVersion) => {
                     return Err(ResidencyError::UnsupportedVersion);
                 }
@@ -1070,7 +1120,10 @@ impl DirectoryStore {
         }
         if let Some(bytes) = read_optional(&backup)? {
             match self.accept(bytes) {
-                Ok(image) => return Ok(Some(image)),
+                Ok(image) => {
+                    self.trust(&image);
+                    return Ok(Some(image));
+                }
                 Err(ResidencyError::UnsupportedVersion) => {}
                 Err(_) => {}
             }
@@ -1081,33 +1134,57 @@ impl DirectoryStore {
         Ok(None)
     }
 
+    /// The newest generation named by a manifest in this directory, including one
+    /// whose pixels are damaged. The next write must be newer than this.
+    pub fn high_water(&self) -> u64 {
+        let mut high = self.committed.lock().map(|guard| *guard).unwrap_or(0);
+        for name in ["manifest.json", "manifest.json.bak"] {
+            if let Ok(Some(bytes)) = read_optional(&self.root.join(name)) {
+                high = high.max(peek_generation(&bytes));
+            }
+        }
+        high
+    }
+
     pub fn save(&self, generation: u64, encoded: &EncodedStudio) -> Result<(), ResidencyError> {
+        if !self.is_writer() {
+            return Err(ResidencyError::Busy);
+        }
         if encoded.manifest.is_empty() {
             return Err(ResidencyError::Empty);
-        }
-        let manifest = parse_manifest(&encoded.manifest)?;
-        let needed = manifest_hashes(&manifest);
-        let _lock = exclusive_lock(&self.root)?;
-        let mut guard = self
-            .committed
-            .lock()
-            .map_err(|_| ResidencyError::Message("studio store lock is poisoned".to_string()))?;
-        if generation < *guard {
-            return Ok(());
         }
         if let Some(bytes) = read_optional(&self.root.join("manifest.json"))?
             && let Err(ResidencyError::UnsupportedVersion) = parse_manifest(&bytes)
         {
             return Err(ResidencyError::UnsupportedVersion);
         }
+        let manifest = parse_manifest(&encoded.manifest)?;
+        if manifest.generation != generation {
+            return Err(ResidencyError::Message(
+                "studio generation does not match the checkpoint".to_string(),
+            ));
+        }
+        let needed = manifest_hashes(&manifest);
+        let mut guard = self
+            .committed
+            .lock()
+            .map_err(|_| ResidencyError::Message("studio store lock is poisoned".to_string()))?;
+        let committed = (*guard).max(self.disk_generation());
+        if generation < committed {
+            return Err(ResidencyError::Stale { committed });
+        }
         std::fs::create_dir_all(self.root.join("blobs")).map_err(io_error)?;
+        let mut trusted = self
+            .trusted
+            .lock()
+            .map_err(|_| ResidencyError::Message("studio store lock is poisoned".to_string()))?;
         for hash in &needed {
-            let path = self.blob_path(hash);
-            match encoded.blobs.iter().find(|(name, _)| name == hash) {
-                Some((_, bytes)) => write_blob(&path, bytes)?,
-                None if path.is_file() => {}
-                None => return Err(ResidencyError::MissingBlob),
-            }
+            let supplied = encoded
+                .blobs
+                .iter()
+                .find(|(name, _)| name == hash)
+                .map(|(_, bytes)| bytes.as_slice());
+            ensure_blob(&self.blob_path(hash), hash, supplied, &mut trusted)?;
         }
         self.commit_manifest(&encoded.manifest)?;
         *guard = generation;
@@ -1116,6 +1193,22 @@ impl DirectoryStore {
             .unwrap_or_default();
         self.remove_unused(&needed, &backup_hashes)?;
         Ok(())
+    }
+
+    fn disk_generation(&self) -> u64 {
+        read_optional(&self.root.join("manifest.json"))
+            .ok()
+            .flatten()
+            .map(|bytes| peek_generation(&bytes))
+            .unwrap_or(0)
+    }
+
+    fn trust(&self, image: &StudioImage) {
+        if let Ok(mut trusted) = self.trusted.lock() {
+            for (hash, _) in &image.blobs {
+                note_trusted(&self.blob_path(hash), hash, &mut trusted);
+            }
+        }
     }
 
     /// A manifest plus blobs whose bytes hash to the names the manifest uses.
@@ -1198,13 +1291,77 @@ impl DirectoryStore {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn write_blob(path: &std::path::Path, bytes: &[u8]) -> Result<(), ResidencyError> {
-    if let Ok(meta) = std::fs::metadata(path) {
-        if meta.len() == bytes.len() as u64 {
+#[cfg(not(target_arch = "wasm32"))]
+fn peek_generation(bytes: &[u8]) -> u64 {
+    parse_manifest(bytes)
+        .map(|manifest| manifest.generation)
+        .unwrap_or(0)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn note_trusted(
+    path: &std::path::Path,
+    hash: &str,
+    trusted: &mut BTreeMap<String, std::time::SystemTime>,
+) {
+    if let Ok(modified) = std::fs::metadata(path).and_then(|meta| meta.modified()) {
+        trusted.insert(hash.to_string(), modified);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn still_trusted(
+    path: &std::path::Path,
+    hash: &str,
+    trusted: &BTreeMap<String, std::time::SystemTime>,
+) -> bool {
+    let Some(seen) = trusted.get(hash) else {
+        return false;
+    };
+    std::fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .is_ok_and(|modified| modified == *seen)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn ensure_blob(
+    path: &std::path::Path,
+    hash: &str,
+    supplied: Option<&[u8]>,
+    trusted: &mut BTreeMap<String, std::time::SystemTime>,
+) -> Result<(), ResidencyError> {
+    if let Some(bytes) = supplied {
+        if !blob_matches(hash, bytes) {
+            return Err(ResidencyError::Corrupt);
+        }
+        if still_trusted(path, hash, trusted) {
             return Ok(());
         }
+        if path.is_file()
+            && std::fs::read(path)
+                .ok()
+                .is_some_and(|existing| blob_matches(hash, &existing))
+        {
+            note_trusted(path, hash, trusted);
+            return Ok(());
+        }
+        write_blob(path, bytes)?;
+        note_trusted(path, hash, trusted);
+        return Ok(());
+    }
+    if still_trusted(path, hash, trusted) {
+        return Ok(());
+    }
+    let existing = std::fs::read(path).map_err(|_| ResidencyError::MissingBlob)?;
+    if !blob_matches(hash, &existing) {
         return Err(ResidencyError::Corrupt);
     }
+    note_trusted(path, hash, trusted);
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn write_blob(path: &std::path::Path, bytes: &[u8]) -> Result<(), ResidencyError> {
     let partial = path.with_extension("partial");
     {
         let mut file = std::fs::File::create(&partial).map_err(io_error)?;
@@ -1243,7 +1400,7 @@ impl Drop for DirectoryLock {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn exclusive_lock(root: &std::path::Path) -> Result<DirectoryLock, ResidencyError> {
+fn try_exclusive_lock(root: &std::path::Path) -> Result<DirectoryLock, ResidencyError> {
     std::fs::create_dir_all(root).map_err(io_error)?;
     let file = std::fs::OpenOptions::new()
         .create(true)
@@ -1251,19 +1408,15 @@ fn exclusive_lock(root: &std::path::Path) -> Result<DirectoryLock, ResidencyErro
         .truncate(false)
         .open(root.join(".lock"))
         .map_err(io_error)?;
-    file.lock().map_err(io_error)?;
-    Ok(DirectoryLock { file })
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn shared_lock(root: &std::path::Path) -> Result<DirectoryLock, ResidencyError> {
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(root.join(".lock"))
-        .map_err(io_error)?;
-    file.lock_shared().map_err(io_error)?;
-    Ok(DirectoryLock { file })
+    match file.try_lock() {
+        Ok(()) => Ok(DirectoryLock { file }),
+        Err(error) => {
+            let error: std::io::Error = error.into();
+            if error.kind() == std::io::ErrorKind::WouldBlock {
+                Err(ResidencyError::Busy)
+            } else {
+                Err(io_error(error))
+            }
+        }
+    }
 }

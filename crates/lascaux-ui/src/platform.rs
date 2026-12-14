@@ -185,8 +185,14 @@ pub trait Platform {
     }
 
     /// The studio from the last successful store, or nothing on a first launch.
-    fn load_studio(&self) -> Result<Option<StudioImage>, String> {
+    /// `generation` is the newest checkpoint generation the store has seen.
+    fn load_studio(&self) -> Result<Option<LoadedStudio>, String> {
         Ok(None)
+    }
+
+    /// This process may write the studio. A second window returns false.
+    fn studio_is_writer(&self) -> bool {
+        true
     }
 
     /// Stores the studio without blocking the window. `reply` is answered once.
@@ -196,7 +202,12 @@ pub trait Platform {
     }
 
     /// Stores the studio before the window closes.
-    fn save_studio_now(&self, _generation: u64, _encoded: EncodedStudio) -> Result<(), String> {
+    /// [`StudioStored::Stale`] means nothing was written.
+    fn save_studio_now(
+        &self,
+        _generation: u64,
+        _encoded: EncodedStudio,
+    ) -> Result<StudioStored, String> {
         Err("studio storage is not available".to_string())
     }
 
@@ -239,7 +250,23 @@ pub struct PersistReply {
 /// One finished studio write.
 pub struct PersistResult {
     pub generation: u64,
-    pub result: Result<(), String>,
+    pub result: Result<StudioStored, String>,
+}
+
+/// A studio read back from the store, with the generation the next write must pass.
+pub struct LoadedStudio {
+    pub image: StudioImage,
+    pub generation: u64,
+}
+
+/// Whether a studio write replaced the stored checkpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StudioStored {
+    Stored,
+    /// An older write was ignored. `committed` is the generation that remains stored.
+    Stale {
+        committed: u64,
+    },
 }
 
 impl PersistReply {
@@ -256,14 +283,18 @@ impl PersistReply {
     }
 
     pub fn succeed(mut self) {
-        self.deliver(Ok(()));
+        self.deliver(Ok(StudioStored::Stored));
+    }
+
+    pub fn stale(mut self, committed: u64) {
+        self.deliver(Ok(StudioStored::Stale { committed }));
     }
 
     pub fn fail(mut self, message: impl Into<String>) {
         self.deliver(Err(message.into()));
     }
 
-    fn deliver(&mut self, result: Result<(), String>) {
+    fn deliver(&mut self, result: Result<StudioStored, String>) {
         let Some(sender) = self.sender.take() else {
             return;
         };

@@ -4,13 +4,13 @@
 //! [`WebHandle::start`] returns.
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use lascaux_studio::{EncodedStudio, FileAssociation, StudioImage};
 use lascaux_ui::{
-    DocumentId, FileEvent, GenerationAvailability, PersistReply, Platform, ProjectDestinations,
-    ProjectSave, Reply, WebRunner,
+    DocumentId, FileEvent, GenerationAvailability, LoadedStudio, PersistReply, Platform,
+    ProjectDestinations, ProjectSave, Reply, StudioStored, WebRunner,
 };
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::prelude::wasm_bindgen;
@@ -38,7 +38,9 @@ impl WebHandle {
 
     /// Starts the editor on `canvas`.
     pub async fn start(&self, canvas: web_sys::HtmlCanvasElement) -> Result<(), JsValue> {
-        let boot = load_studio_db().await;
+        let writer = acquire_studio_writer().await;
+        let mut boot = load_studio_db().await;
+        boot.writer = writer;
         let platform = WebPlatform::new(boot)?;
         prevent_browser_shortcuts(&canvas)?;
         lascaux_ui::run_web(&self.runner, canvas, Box::new(platform)).await
@@ -110,9 +112,12 @@ struct WebPlatform {
     /// Writable handle from a confirmed project save, one per document.
     /// Opening a file through the file input does not produce one.
     project: Rc<RefCell<ProjectDestinations<web_sys::FileSystemFileHandle>>>,
-    boot: RefCell<Option<Result<Option<StudioImage>, String>>>,
+    boot: RefCell<Option<Result<Option<LoadedStudio>, String>>>,
     /// Handles loaded from IndexedDB, applied when the studio is restored.
     handles: RefCell<BTreeMap<u64, web_sys::FileSystemFileHandle>>,
+    writer: bool,
+    /// Blob names checked while this page has been open.
+    trusted: Rc<RefCell<BTreeSet<String>>>,
 }
 
 impl WebPlatform {
@@ -137,8 +142,21 @@ impl WebPlatform {
         Ok(Self {
             unsaved,
             project: Rc::new(RefCell::new(ProjectDestinations::default())),
-            boot: RefCell::new(Some(boot.image)),
+            boot: RefCell::new(Some(match boot.image {
+                Ok(Some(image)) => {
+                    let stored =
+                        lascaux_studio::checkpoint_generation(&image.manifest).unwrap_or(0);
+                    Ok(Some(LoadedStudio {
+                        generation: boot.generation.max(stored),
+                        image,
+                    }))
+                }
+                Ok(None) => Ok(None),
+                Err(error) => Err(error),
+            })),
             handles: RefCell::new(boot.handles),
+            writer: boot.writer,
+            trusted: Rc::new(RefCell::new(boot.trusted)),
         })
     }
 }
@@ -254,8 +272,12 @@ impl Platform for WebPlatform {
         true
     }
 
-    fn load_studio(&self) -> Result<Option<StudioImage>, String> {
+    fn load_studio(&self) -> Result<Option<LoadedStudio>, String> {
         self.boot.borrow_mut().take().unwrap_or(Ok(None))
+    }
+
+    fn studio_is_writer(&self) -> bool {
+        self.writer
     }
 
     fn save_studio(&self, generation: u64, encoded: EncodedStudio, reply: PersistReply) {
@@ -266,15 +288,25 @@ impl Platform for WebPlatform {
             .into_iter()
             .map(|(id, handle)| (id, handle.clone()))
             .collect();
+        let trusted = Rc::clone(&self.trusted);
+        let known = trusted.borrow().clone();
         spawn_local(async move {
-            match save_studio_db(generation, &encoded, handles).await {
-                Ok(()) => reply.succeed(),
+            match save_studio_db(generation, &encoded, handles, known).await {
+                Ok((StudioStored::Stored, verified)) => {
+                    *trusted.borrow_mut() = verified;
+                    reply.succeed();
+                }
+                Ok((StudioStored::Stale { committed }, _)) => reply.stale(committed),
                 Err(error) => reply.fail(error),
             }
         });
     }
 
-    fn save_studio_now(&self, _generation: u64, _encoded: EncodedStudio) -> Result<(), String> {
+    fn save_studio_now(
+        &self,
+        _generation: u64,
+        _encoded: EncodedStudio,
+    ) -> Result<StudioStored, String> {
         Err("the browser studio is still being stored".to_string())
     }
 
@@ -335,7 +367,10 @@ impl Platform for WebPlatform {
 
 struct StudioBoot {
     image: Result<Option<StudioImage>, String>,
+    generation: u64,
     handles: BTreeMap<u64, web_sys::FileSystemFileHandle>,
+    writer: bool,
+    trusted: BTreeSet<String>,
 }
 
 enum PickerStore {
@@ -566,13 +601,25 @@ const STUDIO_DB: &str = "lascaux-studio";
 
 async fn load_studio_db() -> StudioBoot {
     match read_studio_db().await {
-        Ok((image, handles)) => StudioBoot {
-            image: Ok(image),
-            handles,
-        },
+        Ok((image, handles, generation)) => {
+            let trusted = image
+                .as_ref()
+                .map(|image| image.blobs.iter().map(|(hash, _)| hash.clone()).collect())
+                .unwrap_or_default();
+            StudioBoot {
+                image: Ok(image),
+                generation,
+                handles,
+                writer: true,
+                trusted,
+            }
+        }
         Err(error) => StudioBoot {
             image: Err(error),
+            generation: 0,
             handles: BTreeMap::new(),
+            writer: true,
+            trusted: BTreeSet::new(),
         },
     }
 }
@@ -581,6 +628,7 @@ async fn read_studio_db() -> Result<
     (
         Option<StudioImage>,
         BTreeMap<u64, web_sys::FileSystemFileHandle>,
+        u64,
     ),
     String,
 > {
@@ -596,6 +644,14 @@ async fn read_studio_db() -> Result<
         )
         .map_err(|error| describe(&error))?;
     let meta = tx.object_store("meta").map_err(|error| describe(&error))?;
+    let meta_generation = idb_string(
+        &meta
+            .get(&JsValue::from_str("generation"))
+            .map_err(|error| describe(&error))?,
+    )
+    .await
+    .and_then(|text| text.parse::<u64>().ok())
+    .unwrap_or(0);
     let current = idb_bytes(
         &meta
             .get(&JsValue::from_str("current"))
@@ -624,9 +680,12 @@ async fn read_studio_db() -> Result<
     let current_handles = checkpoint_handles(&handles, "c-");
     let previous_handles = checkpoint_handles(&handles, "p-");
     let had_record = current.is_some() || previous.is_some();
+    let high = meta_generation
+        .max(manifest_generation(current.as_deref()))
+        .max(manifest_generation(previous.as_deref()));
     if let Some(bytes) = current {
         match studio_from_manifest(&bytes, &blob_bytes) {
-            Ok(image) => return Ok((Some(image), current_handles)),
+            Ok(image) => return Ok((Some(image), current_handles, high)),
             Err(error) if error == "unsupported studio version" => return Err(error),
             Err(_) => {}
         }
@@ -634,12 +693,18 @@ async fn read_studio_db() -> Result<
     if let Some(bytes) = previous
         && let Ok(image) = studio_from_manifest(&bytes, &blob_bytes)
     {
-        return Ok((Some(image), previous_handles));
+        return Ok((Some(image), previous_handles, high));
     }
     if had_record {
         return Err("the studio file is damaged".to_string());
     }
-    Ok((None, BTreeMap::new()))
+    Ok((None, BTreeMap::new(), high))
+}
+
+fn manifest_generation(bytes: Option<&[u8]>) -> u64 {
+    bytes
+        .and_then(|bytes| lascaux_studio::checkpoint_generation(bytes).ok())
+        .unwrap_or(0)
 }
 
 fn studio_from_manifest(
@@ -661,7 +726,8 @@ async fn save_studio_db(
     generation: u64,
     encoded: &EncodedStudio,
     handles: Vec<(u64, web_sys::FileSystemFileHandle)>,
-) -> Result<(), String> {
+    mut trusted: BTreeSet<String>,
+) -> Result<(StudioStored, BTreeSet<String>), String> {
     if encoded.manifest.is_empty() {
         return Err("refusing to replace the studio with an empty write".to_string());
     }
@@ -685,9 +751,24 @@ async fn save_studio_db(
     .await
     .and_then(|text| text.parse::<u64>().ok())
     .unwrap_or(0);
+    let current_generation = idb_bytes(
+        &meta
+            .get(&JsValue::from_str("current"))
+            .map_err(|error| describe(&error))?,
+    )
+    .await
+    .as_deref()
+    .and_then(|bytes| lascaux_studio::checkpoint_generation(bytes).ok())
+    .unwrap_or(0);
+    let stored_generation = stored_generation.max(current_generation);
     if generation < stored_generation {
         let _ = tx.abort();
-        return Ok(());
+        return Ok((
+            StudioStored::Stale {
+                committed: stored_generation,
+            },
+            trusted,
+        ));
     }
     let current = idb_bytes(
         &meta
@@ -729,6 +810,7 @@ async fn save_studio_db(
     } else {
         checkpoint_handles(&existing_handles, "p-")
     };
+    trusted = verify_checkpoint(&encoded.manifest, &encoded.blobs, &blob_bytes, trusted)?;
     if current_complete && let Some(bytes) = current.as_ref() {
         let array = js_sys::Uint8Array::from(bytes.as_slice());
         meta.put_with_key(&array, &JsValue::from_str("previous"))
@@ -778,7 +860,90 @@ async fn save_studio_db(
     }
     idb_transaction_done(&tx)
         .await
-        .map_err(|error| describe(&error))
+        .map_err(|error| describe(&error))?;
+    Ok((StudioStored::Stored, trusted))
+}
+
+fn verify_checkpoint(
+    manifest: &[u8],
+    supplied: &[(String, Vec<u8>)],
+    stored: &[(String, Vec<u8>)],
+    mut trusted: BTreeSet<String>,
+) -> Result<BTreeSet<String>, String> {
+    let needed = lascaux_studio::referenced_blobs(manifest).map_err(|error| error.to_string())?;
+    for hash in needed {
+        if let Some((_, bytes)) = supplied.iter().find(|(name, _)| name == &hash) {
+            if !lascaux_studio::blob_matches(&hash, bytes) {
+                return Err("the studio file is damaged".to_string());
+            }
+            trusted.insert(hash);
+            continue;
+        }
+        if trusted.contains(&hash) && stored.iter().any(|(name, _)| name == &hash) {
+            continue;
+        }
+        let Some((_, bytes)) = stored.iter().find(|(name, _)| name == &hash) else {
+            return Err("the studio is missing stored pixels".to_string());
+        };
+        if !lascaux_studio::blob_matches(&hash, bytes) {
+            return Err("the studio file is damaged".to_string());
+        }
+        trusted.insert(hash);
+    }
+    Ok(trusted)
+}
+
+async fn acquire_studio_writer() -> bool {
+    let Ok(window) = window() else {
+        return false;
+    };
+    let locks = js_sys::Reflect::get(window.navigator().as_ref(), &JsValue::from_str("locks"))
+        .unwrap_or(JsValue::UNDEFINED);
+    if locks.is_undefined() || locks.is_null() {
+        return true;
+    }
+    let Ok(request) = js_sys::Reflect::get(&locks, &JsValue::from_str("request")) else {
+        return true;
+    };
+    let Ok(request) = request.dyn_into::<js_sys::Function>() else {
+        return true;
+    };
+    let options = js_sys::Object::new();
+    let _ = js_sys::Reflect::set(
+        &options,
+        &JsValue::from_str("mode"),
+        &JsValue::from_str("exclusive"),
+    );
+    let _ = js_sys::Reflect::set(&options, &JsValue::from_str("ifAvailable"), &JsValue::TRUE);
+    let acquired = Rc::new(Cell::new(false));
+    let flag = Rc::clone(&acquired);
+    let callback = Closure::<dyn FnMut(JsValue) -> js_sys::Promise>::new(move |lock: JsValue| {
+        if lock.is_null() || lock.is_undefined() {
+            return js_sys::Promise::resolve(&JsValue::UNDEFINED);
+        }
+        flag.set(true);
+        js_sys::Promise::new(&mut |_resolve, _reject| {})
+    });
+    if request
+        .call3(
+            &locks,
+            &JsValue::from_str("lascaux-studio"),
+            &options,
+            callback.as_ref().unchecked_ref(),
+        )
+        .is_err()
+    {
+        return true;
+    }
+    let yielded = js_sys::Promise::new(&mut |resolve, _reject| {
+        let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, 0);
+    });
+    let _ = JsFuture::from(yielded).await;
+    let writer = acquired.get();
+    if writer {
+        callback.forget();
+    }
+    writer
 }
 
 fn checkpoint_handles(

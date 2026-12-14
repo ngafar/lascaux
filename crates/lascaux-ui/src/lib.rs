@@ -41,12 +41,14 @@ use canvas::Canvas;
 pub(crate) use dialogs::{Discard, Modal};
 use painting::{BrushSettings, Painting};
 pub use platform::{
-    FileEvent, GenerationAvailability, GenerationReply, GenerationRequest, PersistReply,
-    PersistResult, Platform, ProjectDestinations, ProjectSave, Reply,
+    FileEvent, GenerationAvailability, GenerationReply, GenerationRequest, LoadedStudio,
+    PersistReply, PersistResult, Platform, ProjectDestinations, ProjectSave, Reply, StudioStored,
 };
 use selection::Selecting;
 
 const UNTITLED: &str = "untitled.png";
+const OTHER_WINDOW: &str =
+    "Another Lascaux window is using this studio. This window will not change it.";
 const PERSIST_DELAY: Duration = Duration::from_millis(400);
 
 /// File name, saved revision, and the layer being edited for one open document.
@@ -183,15 +185,30 @@ impl LascauxApp {
             restore_when_stored: false,
         };
         match boot {
-            Ok(Some(image)) => match restore_studio(&image) {
-                Ok(restored) => app.install_restored(restored),
-                Err(error) => app.hold_studio(error.to_string()),
-            },
+            Ok(Some(loaded)) => {
+                app.generation = loaded.generation;
+                app.stored_generation = loaded.generation;
+                match restore_studio(&loaded.image) {
+                    Ok(restored) => app.install_restored(restored),
+                    Err(error) => app.hold_studio(error.to_string()),
+                }
+            }
             Ok(None) if stores => {}
             Ok(None) => app.open_startup_document(),
             Err(error) => app.hold_studio(error),
         }
+        if stores && !app.platform.studio_is_writer() {
+            app.persist_hold = true;
+            app.persist_error = Some(OTHER_WINDOW.to_string());
+            app.set_focused_status(OTHER_WINDOW.to_string());
+        }
         app
+    }
+
+    fn note_stale(&mut self, committed: u64) {
+        if self.generation <= committed {
+            self.generation = committed.wrapping_add(1);
+        }
     }
 
     fn hold_studio(&mut self, message: String) {
@@ -402,6 +419,7 @@ impl LascauxApp {
             &chrome,
             &mut self.art_cache,
             self.art_stamp,
+            self.generation,
         )
         .map_err(|error| error.to_string())
     }
@@ -421,11 +439,22 @@ impl LascauxApp {
         }
         let generation = self.generation;
         let encoded = self.encode_studio()?;
-        self.platform.save_studio_now(generation, encoded)?;
+        if let StudioStored::Stale { committed } =
+            self.platform.save_studio_now(generation, encoded)?
+        {
+            self.note_stale(committed);
+            let generation = self.generation;
+            let encoded = self.encode_studio()?;
+            if let StudioStored::Stale { .. } =
+                self.platform.save_studio_now(generation, encoded)?
+            {
+                return Err("the studio store kept a newer checkpoint".to_string());
+            }
+        }
         if let Some(cache) = self.art_cache.as_mut() {
             cache.mark_sent();
         }
-        self.stored_generation = generation;
+        self.stored_generation = self.generation;
         self.writing = None;
         self.persist_error = None;
         self.debounce = None;
@@ -462,7 +491,7 @@ impl LascauxApp {
                 self.writing = None;
             }
             match event.result {
-                Ok(()) => {
+                Ok(StudioStored::Stored) => {
                     if event.generation >= self.stored_generation {
                         self.stored_generation = event.generation;
                     }
@@ -472,6 +501,10 @@ impl LascauxApp {
                     if event.generation >= self.generation {
                         self.persist_error = None;
                     }
+                }
+                Ok(StudioStored::Stale { committed }) => {
+                    self.note_stale(committed);
+                    self.debounce = Instant::now().checked_sub(PERSIST_DELAY);
                 }
                 Err(message) => {
                     if message.contains("missing stored pixels")
@@ -5392,6 +5425,8 @@ mod tests {
 
     use lascaux_studio::{EncodedStudio, FileAssociation, StudioImage};
 
+    use super::{LoadedStudio, StudioStored};
+
     use super::PersistReply;
 
     #[derive(Clone)]
@@ -5430,9 +5465,11 @@ mod tests {
             LascauxApp::new(Box::new(self), egui::Context::default())
         }
 
-        fn store_encoded(&self, generation: u64, encoded: EncodedStudio) {
+        fn store_encoded(&self, generation: u64, encoded: EncodedStudio) -> StudioStored {
             if generation < self.committed.get() {
-                return;
+                return StudioStored::Stale {
+                    committed: self.committed.get(),
+                };
             }
             self.committed.set(generation);
             let mut image = self.stored.borrow().clone().unwrap_or(StudioImage {
@@ -5449,6 +5486,7 @@ mod tests {
             image.manifest = encoded.manifest;
             *self.stored.borrow_mut() = Some(image);
             self.writes.set(self.writes.get() + 1);
+            StudioStored::Stored
         }
 
         fn relaunch(&self) -> LascauxApp {
@@ -5481,8 +5519,19 @@ mod tests {
             true
         }
 
-        fn load_studio(&self) -> Result<Option<StudioImage>, String> {
-            self.boot.borrow().clone()
+        fn load_studio(&self) -> Result<Option<LoadedStudio>, String> {
+            match self.boot.borrow().clone() {
+                Ok(Some(image)) => {
+                    let stored =
+                        lascaux_studio::checkpoint_generation(&image.manifest).unwrap_or(0);
+                    Ok(Some(LoadedStudio {
+                        generation: self.committed.get().max(stored),
+                        image,
+                    }))
+                }
+                Ok(None) => Ok(None),
+                Err(error) => Err(error),
+            }
         }
 
         fn save_studio(&self, generation: u64, encoded: EncodedStudio, reply: PersistReply) {
@@ -5490,16 +5539,21 @@ mod tests {
                 reply.fail("disk full");
                 return;
             }
-            self.store_encoded(generation, encoded);
-            reply.succeed();
+            match self.store_encoded(generation, encoded) {
+                StudioStored::Stored => reply.succeed(),
+                StudioStored::Stale { committed } => reply.stale(committed),
+            }
         }
 
-        fn save_studio_now(&self, generation: u64, encoded: EncodedStudio) -> Result<(), String> {
+        fn save_studio_now(
+            &self,
+            generation: u64,
+            encoded: EncodedStudio,
+        ) -> Result<StudioStored, String> {
             if self.fail_now.get() {
                 return Err("disk full".to_string());
             }
-            self.store_encoded(generation, encoded);
-            Ok(())
+            Ok(self.store_encoded(generation, encoded))
         }
 
         fn file_association(&self, document: super::DocumentId) -> FileAssociation {
@@ -5747,6 +5801,23 @@ mod tests {
         assert_eq!(context.saved, revision);
         assert!(!again.document_is_unsaved(id));
         assert_eq!(context.active, top);
+    }
+
+    #[test]
+    fn an_edit_after_relaunch_is_stored_for_the_next_launch() {
+        let store = MemoryStudio::default();
+        let mut app = store.clone().open();
+        app.install(Document::new(4, 4).unwrap(), "one.png".to_string(), false);
+        let id = app.document_id.unwrap();
+        app.rotate();
+        app.flush_studio().unwrap();
+        let mut again = store.relaunch();
+        again.rotate();
+        let revision = again.studio.session(id).unwrap().revision();
+        again.flush_studio().unwrap();
+        let third = store.relaunch();
+        assert_eq!(third.studio.session(id).unwrap().revision(), revision);
+        assert!(store.committed.get() > 1);
     }
 
     #[test]

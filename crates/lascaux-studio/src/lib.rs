@@ -224,8 +224,9 @@ impl Studio {
 pub use residency::DirectoryStore;
 pub use residency::{
     CaptureCache, DocumentChrome, EncodedStudio, FileAssociation, ResidencyError, RestoredStudio,
-    StudioChrome, StudioImage, ToolChrome, ViewChrome, capture_studio, from_portable, mode_label,
-    referenced_blobs, restore_studio, to_portable,
+    StudioChrome, StudioImage, ToolChrome, ViewChrome, blob_matches, capture_studio,
+    checkpoint_generation, from_portable, mode_label, referenced_blobs, restore_studio,
+    to_portable,
 };
 pub use world::{
     GestureKind, GestureState, ObjectId, ObjectRole, OpenedView, ResizeEdge, SNAP_DISTANCE,

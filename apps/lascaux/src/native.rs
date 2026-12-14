@@ -7,10 +7,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use lascaux_generate::{ImageProvider, OpenAiProvider};
-use lascaux_studio::{DirectoryStore, EncodedStudio, FileAssociation};
+use lascaux_studio::{DirectoryStore, EncodedStudio, FileAssociation, ResidencyError};
 use lascaux_ui::{
     DocumentId, FileEvent, GenerationAvailability, GenerationReply, GenerationRequest,
-    PersistReply, Platform, ProjectDestinations, ProjectSave, Reply,
+    LoadedStudio, PersistReply, Platform, ProjectDestinations, ProjectSave, Reply, StudioStored,
 };
 use rfd::{AsyncFileDialog, FileHandle};
 
@@ -18,13 +18,17 @@ use rfd::{AsyncFileDialog, FileHandle};
 pub struct NativePlatform {
     paths: Arc<Mutex<ProjectDestinations<PathBuf>>>,
     studio: Arc<DirectoryStore>,
+    writer: bool,
 }
 
 impl NativePlatform {
     pub fn new() -> Self {
+        let studio = Arc::new(DirectoryStore::new(studio_dir()));
+        let writer = studio.acquire().is_ok();
         Self {
             paths: Arc::new(Mutex::new(ProjectDestinations::default())),
-            studio: Arc::new(DirectoryStore::new(studio_dir())),
+            studio,
+            writer,
         }
     }
 }
@@ -181,22 +185,43 @@ impl Platform for NativePlatform {
         true
     }
 
-    fn load_studio(&self) -> Result<Option<lascaux_studio::StudioImage>, String> {
-        self.studio.load().map_err(|error| error.to_string())
+    fn load_studio(&self) -> Result<Option<LoadedStudio>, String> {
+        match self.studio.load() {
+            Ok(Some(image)) => {
+                let stored = lascaux_studio::checkpoint_generation(&image.manifest).unwrap_or(0);
+                Ok(Some(LoadedStudio {
+                    image,
+                    generation: self.studio.high_water().max(stored),
+                }))
+            }
+            Ok(None) => Ok(None),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    fn studio_is_writer(&self) -> bool {
+        self.writer
     }
 
     fn save_studio(&self, generation: u64, encoded: EncodedStudio, reply: PersistReply) {
         let studio = Arc::clone(&self.studio);
         thread::spawn(move || match studio.save(generation, &encoded) {
             Ok(()) => reply.succeed(),
+            Err(ResidencyError::Stale { committed }) => reply.stale(committed),
             Err(error) => reply.fail(error.to_string()),
         });
     }
 
-    fn save_studio_now(&self, generation: u64, encoded: EncodedStudio) -> Result<(), String> {
-        self.studio
-            .save(generation, &encoded)
-            .map_err(|error| error.to_string())
+    fn save_studio_now(
+        &self,
+        generation: u64,
+        encoded: EncodedStudio,
+    ) -> Result<StudioStored, String> {
+        match self.studio.save(generation, &encoded) {
+            Ok(()) => Ok(StudioStored::Stored),
+            Err(ResidencyError::Stale { committed }) => Ok(StudioStored::Stale { committed }),
+            Err(error) => Err(error.to_string()),
+        }
     }
 
     fn file_association(&self, document: DocumentId) -> FileAssociation {
