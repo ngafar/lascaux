@@ -25,7 +25,7 @@ The window's close control closes the view. The document, its undo, and its file
 
 A click on the menu bar, a popup, or another egui window (the Generate panel, the color picker) is not a click on the workspace. The world does not raise or focus the painting underneath. A view that is only being drawn does not cancel a stroke or a selection owned by another view.
 
-Each window is clipped to the workspace, and its contents are clipped again to the window body. A frame that hangs past the edge does not cover the menu or take clicks that belong to it.
+Each window is clipped to the workspace, and its contents are clipped again to the window body. That clip only hides paint and input. The layout rectangle stays the window's own body, so a frame that hangs past the edge does not refit, recenter, or rescale the painting, and it does not cover the menu or take clicks that belong to it.
 
 A hidden tool window comes back with Restore Tools. Reset Layout puts every remaining window back on the default arrangement. Focus Artwork brings the focused painting's title back onto the workspace. Maximize Artwork fills the workspace, and a second time restores the previous frame. After the workspace itself gets smaller, a title that would be left outside is moved back in.
 

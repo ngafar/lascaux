@@ -4543,6 +4543,63 @@ mod tests {
     }
 
     #[test]
+    fn sliding_an_artwork_off_the_workspace_does_not_reflow_its_view() {
+        let (mut app, _platform) = app();
+        frame_uploads(&mut app);
+        let (before_view, before_screen) = placement(&app);
+        let id = app.document_id.unwrap();
+        let object = app.world.artwork_for(id).unwrap();
+        let frame = app.world.frame(object).unwrap();
+        let from = lascaux_studio::WorldPoint {
+            x: frame.x + 16.0,
+            y: frame.y + 8.0,
+        };
+        app.world
+            .begin_gesture(object, lascaux_studio::GestureKind::Move, from)
+            .unwrap();
+        let shift = app.workspace_origin.y + frame.y + frame.height * 0.35;
+        app.world
+            .update_gesture(lascaux_studio::WorldPoint {
+                x: from.x,
+                y: from.y - shift,
+            })
+            .unwrap();
+        app.world.end_gesture();
+        let moved = app.world.frame(object).unwrap();
+        assert!(
+            moved.y < 0.0,
+            "part of the window should leave the workspace"
+        );
+        assert!(
+            moved.y + moved.height > 80.0,
+            "part of the window should remain inside"
+        );
+        assert_eq!(moved.width, frame.width);
+        assert_eq!(moved.height, frame.height);
+        frame_uploads(&mut app);
+        let (after_view, after_screen) = placement(&app);
+        assert_eq!(after_view.zoom(), before_view.zoom());
+        assert_eq!(after_screen.rect.size(), before_screen.rect.size());
+        let origin = egui::Pos2::ZERO;
+        let before_local = before_view
+            .document_to_screen(before_screen)
+            .mul_pos(origin)
+            - before_screen.rect.min.to_vec2();
+        let after_local = after_view.document_to_screen(after_screen).mul_pos(origin)
+            - after_screen.rect.min.to_vec2();
+        assert!(
+            (before_local - after_local).length() < 0.5,
+            "document origin moved inside the window: {before_local:?} -> {after_local:?}"
+        );
+        let window_delta = egui::vec2(moved.x - frame.x, moved.y - frame.y);
+        let screen_delta = after_screen.rect.min - before_screen.rect.min;
+        assert!(
+            (screen_delta - window_delta).length() < 1.0,
+            "canvas rect {screen_delta:?} did not follow the window {window_delta:?}"
+        );
+    }
+
+    #[test]
     fn a_window_that_covers_the_menu_does_not_take_the_menu_click() {
         let (mut app, _platform) = app();
         let id = app.document_id.unwrap();

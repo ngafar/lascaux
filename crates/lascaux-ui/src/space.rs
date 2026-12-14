@@ -142,8 +142,7 @@ fn show_object(app: &mut LascauxApp, ui: &mut egui::Ui, id: ObjectId, origin: eg
             if let Some(view) = app.world.view_of(id) {
                 let drive = drives(app, id, origin, ui);
                 show_contents(ui, body, |ui| {
-                    let content = ui.max_rect().intersect(ui.clip_rect());
-                    super::panels::artwork(ui, app, view, content, origin, drive);
+                    super::panels::artwork(ui, app, view, body, origin, drive);
                 });
             }
         }
@@ -349,13 +348,16 @@ fn overlay_owns_pointer(ui: &egui::Ui) -> bool {
     }
 }
 
-/// Content is clipped to the workspace, then to this window's body.
+/// Lay out `body` at its real size, and clip paint and input to the workspace.
+///
+/// The clip is not the layout rect. A window that hangs off the workspace
+/// keeps its content where it was; only the part outside is hidden.
 fn show_contents(ui: &mut egui::Ui, body: egui::Rect, add: impl FnOnce(&mut egui::Ui)) {
     let clip = ui.clip_rect().intersect(body);
     if !clip.is_positive() {
         return;
     }
-    ui.scope_builder(egui::UiBuilder::new().max_rect(clip), |ui| {
+    ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
         ui.shrink_clip_rect(clip);
         add(ui);
     });
