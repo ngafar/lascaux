@@ -377,6 +377,7 @@ impl LascauxApp {
 
     /// Cancels work that still names documents from the studio being replaced.
     fn retire_runtime(&mut self) {
+        self.drop_preview_for_replaced_studio();
         self.cancel_generation();
         self.studio_epoch = self.studio_epoch.wrapping_add(1);
         self.file_task = None;
@@ -1486,6 +1487,7 @@ impl LascauxApp {
             height,
             pixels,
             name,
+            opacity: 1.0,
         };
         if self.document_id == Some(id) {
             self.clear_drafts();
@@ -1611,6 +1613,7 @@ impl LascauxApp {
         if !self.studio.is_open(id) {
             return;
         }
+        let released = self.release_generation_for(id);
         self.cancel_gestures();
         self.world.end_gesture();
         for view in self.world.close_document(id) {
@@ -1621,6 +1624,11 @@ impl LascauxApp {
         self.platform.release_document(id);
         self.sync_focus();
         self.window_status.clear();
+        if let Some(message) = released
+            && self.document_id.is_none()
+        {
+            self.window_status = message;
+        }
         self.mark_art();
     }
 
@@ -1819,6 +1827,7 @@ impl LascauxApp {
         theme(ui.ctx());
         self.receive_file_events();
         self.receive_generation();
+        self.refresh_generation_preview();
         self.poll_persist();
         egui::Panel::top("menu").show(ui, |ui| menu::show(self, ui));
         if let Some(action) = self.pressed_action(ui.ctx()) {
@@ -1832,6 +1841,7 @@ impl LascauxApp {
         dialogs::show(self, ui.ctx());
         generate::show(self, ui.ctx());
         self.commit_held_generation();
+        self.refresh_generation_preview();
         self.observe_studio();
         // After this frame's layout, so a quit stores the frames the user saw.
         self.guard_close(ui.ctx());
@@ -2236,6 +2246,13 @@ mod tests {
                 .iter()
                 .filter(|request| matches!(request, Request::Generate { .. }))
                 .count()
+        }
+
+        fn take_save(&self) -> (ProjectSave, Vec<u8>) {
+            match self.requests.borrow_mut().pop() {
+                Some(Request::Save { save, bytes, .. }) => (save, bytes),
+                _ => panic!("expected a save request"),
+            }
         }
 
         fn take_export(&self) -> (String, Vec<u8>, Reply) {
@@ -4559,6 +4576,14 @@ mod tests {
         assert_eq!(app.project_name(), project_name.as_deref());
     }
 
+    fn overlay_pixel(app: &LascauxApp, x: u32, y: u32) -> [u8; 4] {
+        let overlay = app
+            .canvas_overlay(app.document_id.expect("a document is open"))
+            .expect("the preview is on the canvas");
+        let width = app.session().document().width() as usize;
+        overlay.pixels[(y as usize) * width + (x as usize)]
+    }
+
     fn colored_png(width: u32, height: u32, pixel: Rgba) -> Vec<u8> {
         let mut document = Document::new(width, height).unwrap();
         let id = document.layer_ids().next().unwrap();
@@ -4610,7 +4635,27 @@ mod tests {
             ("test".to_string(), "test-image".to_string())
         );
         assert_eq!(platform.generation_count(), 0);
+        let revision = app.session().revision();
+        let saved_before = project_bytes(app.session().document()).unwrap();
         finish_generation(&mut app, reply, colored_png(1, 1, color));
+        assert_eq!(app.generate.note, "Preview ready.");
+        assert_eq!(app.session().document().layer_ids().count(), 1);
+        assert_eq!(app.session().revision(), revision);
+        assert!(!app.unsaved());
+        assert_eq!(overlay_pixel(&app, 0, 0), [9, 8, 7, 255]);
+        assert_eq!(overlay_pixel(&app, 1, 0), [9, 8, 7, 255]);
+        assert!(app.canvas_overlay(app.document_id.unwrap()).is_some());
+        assert_eq!(app.generate.note, "Preview ready.");
+        assert_eq!(
+            project_bytes(app.session().document()).unwrap(),
+            saved_before
+        );
+        app.undo();
+        assert_eq!(app.session().revision(), revision);
+        assert_eq!(app.generate.note, "Preview ready.");
+        assert_eq!(platform.generation_count(), 0);
+
+        app.apply_preview();
         let inserted = app.active();
         assert_ne!(inserted, bottom);
         assert_eq!(
@@ -4622,9 +4667,10 @@ mod tests {
             Some(color)
         );
         assert_eq!(
-            app.session().document().pixel(inserted, 1, 0).unwrap(),
-            Some(color)
+            app.session().document().opacity(inserted).unwrap().value(),
+            1.0
         );
+        assert_ne!(app.generate.note, "Preview ready.");
         assert_eq!(app.generate.note, "Inserted a layer.");
         let saved = project_bytes(app.session().document()).unwrap();
         let opened = document_from_project(&saved).unwrap();
@@ -4639,6 +4685,7 @@ mod tests {
                 .layer_ids()
                 .all(|id| id != inserted)
         );
+        assert_eq!(platform.generation_count(), 0);
         app.redo();
         assert_eq!(
             app.session().document().pixel(inserted, 0, 0).unwrap(),
@@ -4654,15 +4701,151 @@ mod tests {
         };
         let (_request, reply) = begin_generation(&mut app, &platform, "blue square");
         finish_generation(&mut app, reply, colored_png(1, 1, second));
+        assert_eq!(app.generate.note, "Preview ready.");
         assert_eq!(
             app.session().document().pixel(inserted, 0, 0).unwrap(),
             Some(color)
         );
+        app.apply_preview();
         assert_eq!(
             app.session().document().pixel(app.active(), 0, 0).unwrap(),
             Some(second)
         );
         assert_ne!(app.active(), inserted);
+    }
+
+    #[test]
+    fn a_scripted_preview_is_not_part_of_the_document_until_apply() {
+        let (mut app, platform) = app();
+        let id = app.document_id.unwrap();
+        let revision = app.session().revision();
+        let pixels = current(&app);
+        let project = project_bytes(app.session().document()).unwrap();
+        let exported = png_bytes(app.session().document()).unwrap();
+        let (_request, reply) = begin_generation(&mut app, &platform, "soft green");
+        finish_generation(
+            &mut app,
+            reply,
+            colored_png(
+                1,
+                1,
+                Rgba {
+                    r: 0,
+                    g: 200,
+                    b: 0,
+                    a: 255,
+                },
+            ),
+        );
+        assert_eq!(app.generate.note, "Preview ready.");
+        assert_eq!(current(&app), pixels);
+        assert_eq!(app.session().revision(), revision);
+        assert!(!app.unsaved());
+        app.set_preview_visible(false);
+        assert!(app.canvas_overlay(id).is_none());
+        app.set_preview_opacity(0.4);
+        app.set_preview_visible(true);
+        assert_eq!(current(&app), pixels);
+        assert_eq!(app.session().revision(), revision);
+        assert!((app.canvas_overlay(id).unwrap().opacity - 0.4).abs() < f32::EPSILON);
+
+        app.generate.open = false;
+        assert!(app.canvas_overlay(id).is_none());
+        assert_eq!(app.generate.note, "Preview ready.");
+        app.generate.open = true;
+        assert!(app.canvas_overlay(id).is_some());
+
+        app.generate.prompt = "another".to_string();
+        app.submit_generation();
+        assert_eq!(platform.generation_count(), 0);
+        assert_eq!(app.generate.note, "Preview ready.");
+
+        let _ = frame_text(&mut app);
+        let painted = frame_text(&mut app);
+        assert!(
+            painted.contains("Apply as Layer"),
+            "open={} {painted}",
+            app.generate.open
+        );
+        assert!(painted.contains("Show Preview"), "{painted}");
+        assert!(painted.contains("Discard"), "{painted}");
+        assert!(painted.contains("soft green"), "{painted}");
+        assert!(painted.contains("Opacity"), "{painted}");
+
+        app.export();
+        let (_name, bytes, _reply) = platform.take_export();
+        assert_eq!(bytes, exported);
+        app.save(false);
+        let (_save, bytes) = platform.take_save();
+        assert_eq!(bytes, project);
+        let studio = app.encode_studio().unwrap();
+        let stored: Vec<u8> = studio
+            .blobs
+            .iter()
+            .flat_map(|(_, bytes)| bytes.iter().copied())
+            .collect();
+        assert!(
+            !stored.windows(4).any(|pixel| pixel == [0, 200, 0, 255]),
+            "the studio snapshot includes the uncommitted preview"
+        );
+
+        app.apply_preview();
+        assert_ne!(app.generate.note, "Preview ready.");
+        assert!(app.unsaved());
+        assert_eq!(
+            app.session()
+                .document()
+                .opacity(app.active())
+                .unwrap()
+                .value(),
+            0.4
+        );
+        assert_eq!(app.session().document().layer_ids().count(), 2);
+        app.undo();
+        assert_eq!(app.session().revision(), revision);
+        assert_eq!(current(&app), pixels);
+        assert_eq!(platform.generation_count(), 0);
+
+        let (_request, reply) = begin_generation(&mut app, &platform, "discard me");
+        finish_generation(
+            &mut app,
+            reply,
+            colored_png(
+                1,
+                1,
+                Rgba {
+                    r: 1,
+                    g: 2,
+                    b: 3,
+                    a: 255,
+                },
+            ),
+        );
+        app.discard_preview();
+        assert_ne!(app.generate.note, "Preview ready.");
+        assert_eq!(app.generate.note, "Discarded the preview.");
+        assert_eq!(current(&app), pixels);
+        assert_eq!(app.session().revision(), revision);
+
+        let (_request, reply) = begin_generation(&mut app, &platform, "goes away");
+        finish_generation(
+            &mut app,
+            reply,
+            colored_png(
+                1,
+                1,
+                Rgba {
+                    r: 4,
+                    g: 5,
+                    b: 6,
+                    a: 255,
+                },
+            ),
+        );
+        app.close_document();
+        assert_ne!(app.generate.note, "Preview ready.");
+        assert!(app.document_id.is_none());
+        assert!(app.status().contains("no longer open"));
     }
 
     #[test]
@@ -4686,6 +4869,10 @@ mod tests {
         source.set_pixel(source_id, 0, 0, near).unwrap();
         source.set_pixel(source_id, 6, 6, far).unwrap();
         finish_generation(&mut app, reply, png_bytes(&source).unwrap());
+        assert_eq!(overlay_pixel(&app, 0, 0), [near.r, near.g, near.b, near.a]);
+        assert_eq!(overlay_pixel(&app, 3, 3), [far.r, far.g, far.b, far.a]);
+        assert_eq!(app.session().document().layer_ids().count(), 1);
+        app.apply_preview();
         let inserted = app.active();
         assert_eq!(app.session().document().width(), 4);
         assert_eq!(app.session().document().height(), 4);
@@ -4730,10 +4917,13 @@ mod tests {
         assert_eq!(app.session().document().composite_rgba8(), snapshot);
         assert_eq!(
             app.generate.note,
-            "The image will be inserted when the current edit finishes."
+            "The image will be ready to review when the current edit finishes."
         );
         send(&mut app, vec![button(to, false)]);
         assert!(!app.painting.is_drawing());
+        assert_eq!(app.session().document().layer_ids().count(), 1);
+        assert_eq!(app.generate.note, "Preview ready.");
+        app.apply_preview();
         assert_eq!(app.session().document().layer_ids().count(), 2);
         assert_eq!(app.generate.note, "Inserted a layer.");
         app.undo();
@@ -4772,8 +4962,11 @@ mod tests {
         assert_eq!(app.session().document().layer_ids().count(), 1);
         send(&mut app, vec![button(to, false)]);
         assert!(!app.selecting.is_gesturing());
-        assert_eq!(app.session().document().layer_ids().count(), 2);
+        assert_eq!(app.session().document().layer_ids().count(), 1);
+        assert_eq!(app.generate.note, "Preview ready.");
         assert!(matches!(app.session().selection(), Selection::Active(_)));
+        app.apply_preview();
+        assert_eq!(app.session().document().layer_ids().count(), 2);
         app.undo();
         assert_eq!(app.session().document().layer_ids().count(), 1);
         assert!(matches!(app.session().selection(), Selection::Active(_)));
@@ -4805,6 +4998,9 @@ mod tests {
         assert_eq!(app.session().document().layer_ids().count(), 1);
         app.cancel_resize_or_blur();
         frame_uploads(&mut app);
+        assert_eq!(app.session().document().layer_ids().count(), 1);
+        assert_eq!(app.generate.note, "Preview ready.");
+        app.apply_preview();
         assert_eq!(app.session().document().layer_ids().count(), 2);
         assert_eq!(app.generate.note, "Inserted a layer.");
     }
@@ -4829,14 +5025,12 @@ mod tests {
         finish_generation(&mut app, reply, colored_png(1, 1, color));
         assert_eq!(app.session().document().width(), 6);
         assert!(app.session().document().layer_ids().any(|id| id == added));
-        let inserted = app.active();
-        let ids: Vec<_> = app.session().document().layer_ids().collect();
-        assert_eq!(ids.iter().position(|id| *id == inserted), Some(1));
-        assert_eq!(ids[0], target);
-        assert_eq!(
-            app.session().document().pixel(inserted, 0, 0).unwrap(),
-            Some(color)
-        );
+        assert!(app.generate.note.contains("canvas size"));
+        let revision = app.session().revision();
+        app.apply_preview();
+        assert_eq!(app.session().revision(), revision);
+        assert!(app.generate.note.contains("canvas size"));
+        assert!(app.session().document().layer_ids().any(|id| id == target));
     }
 
     #[test]
@@ -4856,9 +5050,21 @@ mod tests {
         assert_eq!(app.session().revision(), revision);
         assert_eq!(app.session().document().layer_ids().count(), 1);
         assert_eq!(app.file_name(), "other.png");
+        assert!(app.canvas_overlay(app.document_id.unwrap()).is_none());
+        assert_eq!(app.generate.note, "Preview ready.");
         app.switch_to(original);
+        assert_eq!(app.session().document().layer_ids().count(), 1);
+        assert!(app.canvas_overlay(original).is_some());
+        app.apply_preview();
         assert_eq!(app.session().document().layer_ids().count(), 2);
         assert_eq!(app.generate.note, "Inserted a layer.");
+        assert_eq!(
+            app.session().document().pixel(app.active(), 0, 0).unwrap(),
+            Some(color)
+        );
+        let other = app.studio.documents().find(|id| *id != original).unwrap();
+        app.switch_to(other);
+        assert_eq!(app.session().document().layer_ids().count(), 1);
     }
 
     #[test]
@@ -4987,6 +5193,12 @@ mod tests {
             vec![top]
         );
         assert!(app.status().contains("target layer"));
+        app.apply_preview();
+        assert_eq!(
+            app.session().document().layer_ids().collect::<Vec<_>>(),
+            vec![top]
+        );
+        assert!(app.generate.note.contains("target layer"));
     }
 
     #[test]
@@ -5085,6 +5297,9 @@ mod tests {
                 },
             ),
         );
+        assert_eq!(app.session().document().layer_ids().count(), layers);
+        assert_eq!(app.generate.note, "Preview ready.");
+        app.apply_preview();
         assert_eq!(app.session().document().layer_ids().count(), layers + 1);
         assert_eq!(
             app.session().document().layer_name(app.active()).unwrap(),
@@ -5146,6 +5361,9 @@ mod tests {
             },
         ));
         app.receive_generation();
+        assert_eq!(app.generate.note, "Preview ready.");
+        assert_eq!(app.session().document().layer_ids().count(), 1);
+        app.apply_preview();
         assert_eq!(
             app.session().document().layer_name(app.active()).unwrap(),
             "after held"
@@ -5182,7 +5400,8 @@ mod tests {
             ),
         );
         assert_eq!(platform.generation_count(), 0);
-        assert!(app.session().document().layer_ids().count() > 1);
+        assert_eq!(app.session().document().layer_ids().count(), 1);
+        assert_eq!(app.generate.note, "Preview ready.");
     }
 
     #[test]
@@ -5414,14 +5633,20 @@ mod tests {
     }
 
     fn label_center(app: &mut LascauxApp, label: &str) -> egui::Pos2 {
+        label_centers(app, label)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| panic!("the Generate panel did not paint {label}"))
+    }
+
+    fn label_centers(app: &mut LascauxApp, label: &str) -> Vec<egui::Pos2> {
         let output = run_frame(app);
-        let pos = output
-            .shapes
-            .iter()
-            .find_map(|clipped| text_center(&clipped.shape, label))
-            .unwrap_or_else(|| panic!("the Generate panel did not paint {label}"));
+        let mut centers = Vec::new();
+        for clipped in &output.shapes {
+            collect_text_centers(&clipped.shape, label, &mut centers);
+        }
         output.drop_without_applying_deltas();
-        pos
+        centers
     }
 
     fn frame_text(app: &mut LascauxApp) -> String {
@@ -5443,13 +5668,17 @@ mod tests {
         ctx.run_ui(input, |ui| app.show(ui))
     }
 
-    fn text_center(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+    fn collect_text_centers(shape: &egui::Shape, label: &str, centers: &mut Vec<egui::Pos2>) {
         match shape {
             egui::Shape::Text(text) if text.galley.text() == label => {
-                Some(text.visual_bounding_rect().center())
+                centers.push(text.visual_bounding_rect().center());
             }
-            egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| text_center(shape, label)),
-            _ => None,
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_text_centers(shape, label, centers);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -5460,6 +5689,16 @@ mod tests {
         app.open_generate();
         app.generate.prompt = "a circle".to_string();
         frame_uploads(&mut app);
+        let generate = *label_centers(&mut app, "Generate")
+            .iter()
+            .max_by(|left, right| left.y.total_cmp(&right.y))
+            .expect("the Generate button is painted");
+        click(&mut app, generate, egui::Modifiers::NONE);
+        assert_eq!(platform.generation_count(), 0);
+        assert_eq!(
+            app.generate.note, "",
+            "Generate stays disabled while the provider cannot run"
+        );
         app.submit_generation();
         assert_eq!(platform.generation_count(), 0);
         assert!(app.status().contains("not available"));
@@ -5614,6 +5853,18 @@ mod tests {
             },
         ));
         app.receive_generation();
+        assert_eq!(
+            app.studio
+                .session(first)
+                .unwrap()
+                .document()
+                .layer_ids()
+                .count(),
+            1
+        );
+        assert_eq!(app.generate.note, "Preview ready.");
+        assert!(app.canvas_overlay(second).is_none());
+        app.apply_preview();
         assert!(
             app.studio
                 .session(first)
@@ -5632,6 +5883,7 @@ mod tests {
                 .count(),
             1
         );
+        assert_eq!(app.document_id, Some(first));
     }
 
     #[test]

@@ -591,6 +591,51 @@ impl Document {
         bytes
     }
 
+    /// Display composite with one raster inserted above `above`.
+    ///
+    /// Layers from the bottom through `above` are painted first, then `overlay`
+    /// at `opacity`, then the layers above `above`. Hidden layers are skipped.
+    /// The document is not changed. `overlay` is row-major RGBA for the whole
+    /// canvas. `opacity` is from 0.0 through 1.0.
+    pub fn composite_with_insert(
+        &self,
+        above: LayerId,
+        overlay: &[[u8; 4]],
+        opacity: f32,
+    ) -> Result<Vec<u8>, DocumentError> {
+        if !opacity.is_finite() || !(0.0..=1.0).contains(&opacity) {
+            return Err(DocumentError::InvalidOpacity);
+        }
+        let len = self.layers[0].pixels.len();
+        if overlay.len() != len {
+            return Err(DocumentError::InvalidRaster);
+        }
+        let above_index = self.layer_index(above)?;
+        let mut pixels = vec![Rgba::TRANSPARENT; len];
+        for layer in &self.layers[..=above_index] {
+            composite_layer(&mut pixels, layer);
+        }
+        if opacity > 0.0 {
+            for (dst, src) in pixels.iter_mut().zip(overlay.iter()) {
+                let src = Rgba {
+                    r: src[0],
+                    g: src[1],
+                    b: src[2],
+                    a: src[3],
+                };
+                *dst = source_over(*dst, src, opacity);
+            }
+        }
+        for layer in &self.layers[above_index + 1..] {
+            composite_layer(&mut pixels, layer);
+        }
+        let mut bytes = Vec::with_capacity(len * 4);
+        for pixel in pixels {
+            bytes.extend_from_slice(&[pixel.r, pixel.g, pixel.b, pixel.a]);
+        }
+        Ok(bytes)
+    }
+
     fn allocate_id(&mut self) -> LayerId {
         let id = LayerId(self.next_id);
         self.next_id += 1;
@@ -988,6 +1033,16 @@ fn clamp_to_extent(coord: i64, extent: u32) -> u32 {
 
 fn pixel_offset(width: u32, x: u32, y: u32) -> usize {
     (y as usize) * (width as usize) + (x as usize)
+}
+
+fn composite_layer(pixels: &mut [Rgba], layer: &Layer) {
+    if !layer.visible {
+        return;
+    }
+    let opacity = layer.opacity.value();
+    for (dst, src) in pixels.iter_mut().zip(layer.pixels.iter()) {
+        *dst = source_over(*dst, *src, opacity);
+    }
 }
 
 /// Straight-alpha source-over. `opacity` scales the source coverage.

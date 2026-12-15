@@ -275,6 +275,7 @@ fn import_layer(
         height,
         pixels,
         name,
+        opacity: 1.0,
     })?;
     write_document(output, format, session.document())
 }
@@ -342,6 +343,7 @@ fn generate_into(
         height: planned.height,
         pixels: planned.pixels,
         name: planned.name,
+        opacity: 1.0,
     })?;
     Ok(session.document().clone())
 }

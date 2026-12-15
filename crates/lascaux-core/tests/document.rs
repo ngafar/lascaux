@@ -749,3 +749,59 @@ fn insert_raster_layer_rejects_a_bad_raster_without_changing_the_document() {
     );
     assert_same_pixels(&doc, &failed);
 }
+
+#[test]
+fn composite_with_insert_stacks_above_the_target_and_leaves_the_document() {
+    let mut document = Document::new(1, 1).unwrap();
+    let bottom = only_layer(&document);
+    document
+        .set_pixel(
+            bottom,
+            0,
+            0,
+            Rgba {
+                r: 200,
+                g: 0,
+                b: 0,
+                a: 255,
+            },
+        )
+        .unwrap();
+    let top = document.add_layer();
+    document
+        .set_pixel(
+            top,
+            0,
+            0,
+            Rgba {
+                r: 0,
+                g: 0,
+                b: 200,
+                a: 255,
+            },
+        )
+        .unwrap();
+    let before = document.composite_rgba8();
+    let overlay = [[0, 180, 0, 255]];
+    let between = document
+        .composite_with_insert(bottom, &overlay, 1.0)
+        .unwrap();
+    assert_eq!(between, [0, 0, 200, 255]);
+    let above = document.composite_with_insert(top, &overlay, 1.0).unwrap();
+    assert_eq!(above, [0, 180, 0, 255]);
+    let clear = document.composite_with_insert(top, &overlay, 0.0).unwrap();
+    assert_eq!(clear, before);
+    assert_eq!(document.composite_rgba8(), before);
+    assert_eq!(
+        document
+            .composite_with_insert(bottom, &[[0, 0, 0, 255]], 1.5)
+            .unwrap_err(),
+        DocumentError::InvalidOpacity
+    );
+    assert_eq!(
+        document
+            .composite_with_insert(LayerId::from_raw(90), &overlay, 1.0)
+            .unwrap_err(),
+        DocumentError::MissingLayer
+    );
+}

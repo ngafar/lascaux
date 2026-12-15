@@ -1,5 +1,8 @@
-//! Generate panel. The network call belongs to the shell. This module captures
-//! the document and inserts one layer when the image comes back.
+//! Generate panel. The network call belongs to the shell.
+//!
+//! A successful image stays a preview in this window until Apply as Layer or
+//! Discard. The preview is not a document layer, so it is outside the project,
+//! undo, and the studio snapshot.
 
 use std::mem::replace;
 use std::sync::Arc;
@@ -17,7 +20,7 @@ use super::dialogs::Modal;
 use super::platform::{GenerationDone, GenerationReply};
 
 pub(crate) struct GenerateUi {
-    open: bool,
+    pub(crate) open: bool,
     pub(crate) prompt: String,
     pub(crate) reference: bool,
     /// Empty until the panel or a submit picks the first provider. Kept for this window.
@@ -36,29 +39,88 @@ enum Activity {
     Cancelling {
         id: u64,
     },
-    /// The image is back. Insertion waits until the active gesture or dialog ends.
+    /// The image is back. Review waits until the active gesture or dialog ends.
     Held(Held),
+    /// A result is waiting for Apply as Layer or Discard.
+    Preview(Preview),
 }
 
 const CANCELLED_IN_FLIGHT: &str =
     "Generation cancelled. The image service may still finish this request and charge for it.";
 const CANCELLED_HELD: &str = "Generation cancelled. The image will not be inserted.";
+const REVIEW_AFTER_GESTURE: &str =
+    "The image will be ready to review when the current edit finishes.";
+const PREVIEW_READY: &str = "Preview ready.";
+const DISCARDED_PREVIEW: &str = "Discarded the preview.";
+const INSERTED: &str = "Inserted a layer.";
+const SIZE_CHANGED: &str = "The preview cannot be applied because the canvas size changed.";
+const STUDIO_REPLACED: &str = "The generation was discarded because the studio was replaced.";
 
 struct Pending {
     id: u64,
     document: DocumentId,
     above: LayerId,
     prompt: String,
+    provider: String,
+    model: String,
+    width: u32,
+    height: u32,
     cancel: Arc<AtomicBool>,
     epoch: u64,
 }
 
 struct Held {
+    id: u64,
     document: DocumentId,
     above: LayerId,
     prompt: String,
+    provider: String,
+    model: String,
+    width: u32,
+    height: u32,
     png: Vec<u8>,
     epoch: u64,
+}
+
+struct Preview {
+    token: u64,
+    document: DocumentId,
+    above: LayerId,
+    prompt: String,
+    provider: String,
+    model: String,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    pixels: Arc<Vec<[u8; 4]>>,
+    name: String,
+    /// Show Preview. The panel can be closed without losing this.
+    visible: bool,
+    opacity: f32,
+    epoch: u64,
+    /// Set while the target layer is gone or the canvas size no longer matches.
+    problem: Option<String>,
+    texture: Option<egui::TextureHandle>,
+}
+
+/// Drawn above the target layer. Absent for every other document.
+#[derive(Clone)]
+pub(crate) struct GenerationOverlay {
+    pub token: u64,
+    pub above: LayerId,
+    pub pixels: Arc<Vec<[u8; 4]>>,
+    pub opacity: f32,
+}
+
+struct Review {
+    prompt: String,
+    provider: String,
+    model: String,
+    visible: bool,
+    opacity: f32,
+    blocked: bool,
+    texture: Option<egui::TextureHandle>,
 }
 
 impl GenerateUi {
@@ -81,6 +143,17 @@ impl GenerateUi {
     fn is_pending(&self) -> bool {
         matches!(self.activity, Activity::Pending(_))
     }
+
+    fn request_locked(&self) -> bool {
+        !matches!(self.activity, Activity::Idle | Activity::Preview(_))
+    }
+
+    fn can_cancel(&self) -> bool {
+        matches!(
+            self.activity,
+            Activity::Pending(_) | Activity::Cancelling { .. } | Activity::Held(_)
+        )
+    }
 }
 
 impl LascauxApp {
@@ -91,8 +164,42 @@ impl LascauxApp {
         self.generate.open = true;
     }
 
+    /// Overlay for `document` when the panel is open and Show Preview is on.
+    pub(crate) fn canvas_overlay(&self, document: DocumentId) -> Option<GenerationOverlay> {
+        let Activity::Preview(preview) = &self.generate.activity else {
+            return None;
+        };
+        if !self.generate.open
+            || !preview.visible
+            || preview.problem.is_some()
+            || preview.document != document
+        {
+            return None;
+        }
+        Some(GenerationOverlay {
+            token: preview.token,
+            above: preview.above,
+            pixels: Arc::clone(&preview.pixels),
+            opacity: preview.opacity,
+        })
+    }
+
+    pub(crate) fn set_preview_opacity(&mut self, opacity: f32) {
+        let Activity::Preview(preview) = &mut self.generate.activity else {
+            return;
+        };
+        preview.opacity = opacity.clamp(0.0, 1.0);
+    }
+
+    pub(crate) fn set_preview_visible(&mut self, visible: bool) {
+        let Activity::Preview(preview) = &mut self.generate.activity else {
+            return;
+        };
+        preview.visible = visible;
+    }
+
     pub(crate) fn submit_generation(&mut self) {
-        // One generation at a time, including an image waiting out a gesture.
+        // One generation or preview at a time, including an image waiting out a gesture.
         if self.generate.is_busy() {
             return;
         }
@@ -169,6 +276,10 @@ impl LascauxApp {
             document,
             above: self.active(),
             prompt: prompt.clone(),
+            provider: self.generate.provider.clone(),
+            model: self.generate.model.clone(),
+            width,
+            height,
             cancel: Arc::clone(&cancel),
             epoch: self.studio_epoch,
         });
@@ -199,13 +310,93 @@ impl LascauxApp {
             Activity::Held(_) => {
                 self.generate.note = CANCELLED_HELD.to_string();
             }
-            other => self.generate.activity = other,
+            Activity::Cancelling { id } => {
+                self.generate.activity = Activity::Cancelling { id };
+            }
+            Activity::Preview(preview) => {
+                self.generate.activity = Activity::Preview(preview);
+            }
+            Activity::Idle => {}
         }
+    }
+
+    /// Drops a preview or a held image because the studio was replaced.
+    pub(crate) fn drop_preview_for_replaced_studio(&mut self) {
+        if matches!(
+            self.generate.activity,
+            Activity::Preview(_) | Activity::Held(_)
+        ) {
+            self.generate.activity = Activity::Idle;
+            self.generate.note = STUDIO_REPLACED.to_string();
+        }
+    }
+
+    /// Closing the target document releases a preview or a held image.
+    pub(crate) fn release_generation_for(&mut self, document: DocumentId) -> Option<String> {
+        let targeted = match &self.generate.activity {
+            Activity::Preview(preview) => preview.document == document,
+            Activity::Held(held) => held.document == document,
+            _ => false,
+        };
+        if !targeted {
+            return None;
+        }
+        self.generate.activity = Activity::Idle;
+        let message = skip_message(SkipReason::StaleDocument).to_string();
+        self.generate.note = message.clone();
+        Some(message)
     }
 
     pub(crate) fn receive_generation(&mut self) {
         while let Ok(done) = self.gen_events.try_recv() {
             self.complete_generation(done);
+        }
+    }
+
+    /// Recomputes whether the current preview can still be applied.
+    pub(crate) fn refresh_generation_preview(&mut self) {
+        let Activity::Preview(preview) = &self.generate.activity else {
+            return;
+        };
+        if preview.epoch != self.studio_epoch {
+            self.generate.activity = Activity::Idle;
+            self.generate.note = STUDIO_REPLACED.to_string();
+            return;
+        }
+        let document = preview.document;
+        if !self.studio.is_open(document) {
+            self.generate.activity = Activity::Idle;
+            let message = skip_message(SkipReason::StaleDocument).to_string();
+            self.generate.note = message.clone();
+            self.set_context_status(document, message);
+            return;
+        }
+        let Activity::Preview(preview) = &self.generate.activity else {
+            return;
+        };
+        let problem = self.preview_problem(preview);
+        let Activity::Preview(preview) = &mut self.generate.activity else {
+            return;
+        };
+        if preview.problem.as_deref() == problem {
+            return;
+        }
+        let previous = preview.problem.clone();
+        preview.problem = problem.map(str::to_string);
+        let document = preview.document;
+        if let Some(message) = problem {
+            self.generate.note = message.to_string();
+            self.set_context_status(document, message.to_string());
+        } else {
+            self.generate.note = PREVIEW_READY.to_string();
+            if let Some(previous) = previous
+                && self
+                    .contexts
+                    .get(&document)
+                    .is_some_and(|context| context.status == previous)
+            {
+                self.set_context_status(document, String::new());
+            }
         }
     }
 
@@ -237,7 +428,7 @@ impl LascauxApp {
         };
         if pending.cancel.load(Ordering::Relaxed) || pending.epoch != self.studio_epoch {
             self.generate.note = if pending.epoch != self.studio_epoch {
-                "The generation was discarded because the studio was replaced.".to_string()
+                STUDIO_REPLACED.to_string()
             } else {
                 CANCELLED_IN_FLIGHT.to_string()
             };
@@ -250,10 +441,15 @@ impl LascauxApp {
                 return;
             }
         };
-        self.hold_or_insert(Held {
+        self.present_held(Held {
+            id: pending.id,
             document: pending.document,
             above: pending.above,
             prompt: pending.prompt,
+            provider: pending.provider,
+            model: pending.model,
+            width: pending.width,
+            height: pending.height,
             png,
             epoch: pending.epoch,
         });
@@ -269,17 +465,20 @@ impl LascauxApp {
         let Activity::Held(held) = replace(&mut self.generate.activity, Activity::Idle) else {
             return;
         };
-        self.insert_held(held);
+        self.present_held(held);
     }
 
-    fn hold_or_insert(&mut self, held: Held) {
-        if self.edit_in_progress() {
-            self.generate.activity = Activity::Held(held);
-            self.generate.note =
-                "The image will be inserted when the current edit finishes.".to_string();
+    fn present_held(&mut self, held: Held) {
+        if held.epoch != self.studio_epoch {
+            self.generate.note = STUDIO_REPLACED.to_string();
             return;
         }
-        self.insert_held(held);
+        if self.edit_in_progress() {
+            self.generate.activity = Activity::Held(held);
+            self.generate.note = REVIEW_AFTER_GESTURE.to_string();
+            return;
+        }
+        self.open_preview(held);
     }
 
     fn edit_in_progress(&self) -> bool {
@@ -288,82 +487,185 @@ impl LascauxApp {
             || !matches!(self.modal, Modal::None)
     }
 
-    fn insert_held(&mut self, held: Held) {
+    fn open_preview(&mut self, held: Held) {
         if held.epoch != self.studio_epoch {
-            self.generate.note =
-                "The generation was discarded because the studio was replaced.".to_string();
+            self.generate.note = STUDIO_REPLACED.to_string();
             return;
         }
         if !self.studio.is_open(held.document) {
+            self.generate.activity = Activity::Idle;
             self.reject_generation(skip_message(SkipReason::StaleDocument));
             return;
         }
-        let (width, height, before, revision) = {
-            let session = self
-                .studio
-                .session(held.document)
-                .expect("the targeted document is open");
-            let document = session.document();
-            (
-                document.width(),
-                document.height(),
-                document.layer_ids().collect::<Vec<_>>(),
-                session.revision(),
-            )
-        };
-        if !before.contains(&held.above) {
-            self.reject_generation(skip_message(SkipReason::MissingLayer));
-            return;
-        }
-        let planned = match plan_raster(&held.prompt, &held.png, width, height) {
+        let planned = match plan_raster(&held.prompt, &held.png, held.width, held.height) {
             Ok(planned) => planned,
             Err(error) => {
                 self.reject_generation(plan_message(error));
                 return;
             }
         };
-        let visible = self.document_id == Some(held.document);
-        if visible {
+        let mut preview = Preview {
+            token: held.id,
+            document: held.document,
+            above: held.above,
+            prompt: held.prompt,
+            provider: held.provider,
+            model: held.model,
+            x: planned.x,
+            y: planned.y,
+            width: planned.width,
+            height: planned.height,
+            pixels: Arc::new(planned.pixels),
+            name: planned.name,
+            visible: true,
+            opacity: 1.0,
+            epoch: held.epoch,
+            problem: None,
+            texture: None,
+        };
+        let problem = self.preview_problem(&preview).map(str::to_string);
+        if let Some(message) = &problem {
+            self.generate.note = message.clone();
+            self.set_context_status(preview.document, message.clone());
+        } else {
+            self.generate.note = PREVIEW_READY.to_string();
+        }
+        preview.problem = problem;
+        self.generate.activity = Activity::Preview(preview);
+    }
+
+    fn preview_problem(&self, preview: &Preview) -> Option<&'static str> {
+        let session = self.studio.session(preview.document).ok()?;
+        let document = session.document();
+        if !document.layer_ids().any(|id| id == preview.above) {
+            return Some(skip_message(SkipReason::MissingLayer));
+        }
+        if document.width() != preview.width || document.height() != preview.height {
+            return Some(SIZE_CHANGED);
+        }
+        None
+    }
+
+    pub(crate) fn discard_preview(&mut self) {
+        if !matches!(self.generate.activity, Activity::Preview(_)) {
+            return;
+        }
+        self.generate.activity = Activity::Idle;
+        self.generate.note = DISCARDED_PREVIEW.to_string();
+    }
+
+    pub(crate) fn apply_preview(&mut self) {
+        self.refresh_generation_preview();
+        let Activity::Preview(preview) = &self.generate.activity else {
+            return;
+        };
+        if preview.problem.is_some() {
+            return;
+        }
+        let Activity::Preview(preview) = replace(&mut self.generate.activity, Activity::Idle)
+        else {
+            return;
+        };
+        let document = preview.document;
+        if !self.studio.is_open(document) {
+            self.reject_generation(skip_message(SkipReason::StaleDocument));
+            return;
+        }
+        let (before, revision) = {
+            let session = self
+                .studio
+                .session(document)
+                .expect("the targeted document is open");
+            let ids = session.document().layer_ids().collect::<Vec<_>>();
+            (ids, session.revision())
+        };
+        if self.document_id == Some(document) {
             self.clear_drafts();
         }
+        let pixels = preview.pixels.as_ref().clone();
         if let Err(error) = self.studio.execute(
-            held.document,
+            document,
             Command::InsertRasterLayer {
-                above: held.above,
-                x: planned.x,
-                y: planned.y,
-                width: planned.width,
-                height: planned.height,
-                pixels: planned.pixels,
-                name: planned.name,
+                above: preview.above,
+                x: preview.x,
+                y: preview.y,
+                width: preview.width,
+                height: preview.height,
+                pixels,
+                name: preview.name.clone(),
+                opacity: preview.opacity,
             },
         ) {
             let message = error.to_string();
-            self.set_context_status(held.document, message.clone());
+            self.set_context_status(document, message.clone());
             self.generate.note = message;
+            self.generate.activity = Activity::Preview(preview);
             return;
         }
-        let session = self
-            .studio
-            .session(held.document)
-            .expect("the targeted document is open");
-        if session.revision() == revision {
-            if visible {
-                self.generate.note = self.status().to_string();
-            }
+        let (changed, added) = {
+            let session = self
+                .studio
+                .session(document)
+                .expect("the targeted document is open");
+            let added = session
+                .document()
+                .layer_ids()
+                .find(|id| !before.contains(id));
+            (session.revision() != revision, added)
+        };
+        if !changed {
+            self.generate.activity = Activity::Preview(preview);
             return;
         }
-        let added = session
-            .document()
-            .layer_ids()
-            .find(|id| !before.contains(id));
+        self.mark_art();
         if let Some(added) = added
-            && let Some(context) = self.contexts.get_mut(&held.document)
+            && let Some(context) = self.contexts.get_mut(&document)
         {
             context.active = added;
+            context.name_draft = None;
+            context.opacity_draft = None;
             context.status.clear();
         }
-        self.generate.note = "Inserted a layer.".to_string();
+        self.generate.note = INSERTED.to_string();
+    }
+
+    fn preview_review(&mut self, ctx: &egui::Context) -> Option<Review> {
+        let Activity::Preview(preview) = &mut self.generate.activity else {
+            return None;
+        };
+        if preview.texture.is_none() {
+            let limit =
+                u32::try_from(ctx.input(|input| input.max_texture_side)).unwrap_or(u32::MAX);
+            let (width, height, pixels) = thumbnail_pixels(
+                preview.pixels.as_slice(),
+                preview.width,
+                preview.height,
+                limit.min(THUMBNAIL_MAX_SIDE),
+            );
+            let mut bytes = Vec::with_capacity(pixels.len() * 4);
+            for pixel in &pixels {
+                bytes.extend_from_slice(pixel);
+            }
+            let image =
+                egui::ColorImage::from_rgba_unmultiplied([width as usize, height as usize], &bytes);
+            preview.texture = Some(ctx.load_texture(
+                "lascaux-generation-preview",
+                image,
+                egui::TextureOptions::NEAREST,
+            ));
+        }
+        let Activity::Preview(preview) = &self.generate.activity else {
+            return None;
+        };
+        Some(Review {
+            prompt: preview.prompt.clone(),
+            provider: preview.provider.clone(),
+            model: preview.model.clone(),
+            visible: preview.visible,
+            opacity: preview.opacity,
+            blocked: preview.problem.is_some(),
+            texture: preview.texture.clone(),
+        })
     }
 }
 
@@ -447,6 +749,45 @@ fn effective_reference(preference: bool, allows_prompt: bool, allows_reference: 
     }
 }
 
+/// Longest side of the panel thumbnail. The canvas overlay stays full resolution.
+const THUMBNAIL_MAX_SIDE: u32 = 512;
+
+/// Nearest-neighbor thumbnail. Both sides stay within `limit`, and a small image is kept.
+fn thumbnail_pixels(
+    pixels: &[[u8; 4]],
+    width: u32,
+    height: u32,
+    limit: u32,
+) -> (u32, u32, Vec<[u8; 4]>) {
+    let (dst_width, dst_height) = thumbnail_size(width, height, limit);
+    if dst_width == width && dst_height == height {
+        return (dst_width, dst_height, pixels.to_vec());
+    }
+    let mut dst = Vec::with_capacity(dst_width as usize * dst_height as usize);
+    for y in 0..dst_height {
+        let src_y = (u64::from(y) * u64::from(height) / u64::from(dst_height)) as u32;
+        let row = src_y as usize * width as usize;
+        for x in 0..dst_width {
+            let src_x = (u64::from(x) * u64::from(width) / u64::from(dst_width)) as u32;
+            dst.push(pixels[row + src_x as usize]);
+        }
+    }
+    (dst_width, dst_height, dst)
+}
+
+fn thumbnail_size(width: u32, height: u32, limit: u32) -> (u32, u32) {
+    let limit = limit.max(1);
+    let width = width.max(1);
+    let height = height.max(1);
+    let long = width.max(height);
+    if long <= limit {
+        return (width, height);
+    }
+    let dst_width = (u64::from(width) * u64::from(limit) / u64::from(long)).max(1) as u32;
+    let dst_height = (u64::from(height) * u64::from(limit) / u64::from(long)).max(1) as u32;
+    (dst_width.min(limit), dst_height.min(limit))
+}
+
 fn plan_message(error: PlanError) -> &'static str {
     match error {
         PlanError::EmptyPrompt => "Enter a prompt.",
@@ -457,6 +798,7 @@ fn plan_message(error: PlanError) -> &'static str {
 }
 
 pub(crate) fn show(app: &mut LascauxApp, ctx: &egui::Context) {
+    app.refresh_generation_preview();
     if !app.generate.open {
         return;
     }
@@ -465,7 +807,9 @@ pub(crate) fn show(app: &mut LascauxApp, ctx: &egui::Context) {
     let mut provider_id = app.generate.provider.clone();
     let mut model_id = app.generate.model.clone();
     let busy = app.generate.is_busy();
+    let locked = app.generate.request_locked();
     let waiting = app.generate.is_pending();
+    let can_cancel = app.generate.can_cancel();
     let note = app.generate.note.clone();
     let catalog = app.platform.generation_providers();
     align_selection(&mut provider_id, &mut model_id, &catalog);
@@ -479,8 +823,16 @@ pub(crate) fn show(app: &mut LascauxApp, ctx: &egui::Context) {
     let can_choose_reference = allows_prompt && allows_reference;
     let mut shown_reference =
         effective_reference(app.generate.reference, allows_prompt, allows_reference);
+    let review = app.preview_review(ctx);
+    let mut shown_preview = review.as_ref().is_some_and(|review| review.visible);
+    let mut opacity_percent = review
+        .as_ref()
+        .map(|review| review.opacity * 100.0)
+        .unwrap_or(100.0);
     let mut submit = false;
     let mut cancel = false;
+    let mut apply = false;
+    let mut discard = false;
     egui::Window::new("Generate")
         .id(egui::Id::unique("lascaux-generate"))
         .collapsible(false)
@@ -491,7 +843,7 @@ pub(crate) fn show(app: &mut LascauxApp, ctx: &egui::Context) {
             if catalog.is_empty() {
                 ui.label("Image generation is not available in this build.");
             } else {
-                ui.add_enabled_ui(!busy, |ui| {
+                ui.add_enabled_ui(!locked, |ui| {
                     let provider_before = provider_id.clone();
                     ui.label("Provider");
                     egui::ComboBox::from_id_salt("lascaux-generate-provider")
@@ -532,7 +884,7 @@ pub(crate) fn show(app: &mut LascauxApp, ctx: &egui::Context) {
             }
             ui.label("Prompt");
             let inputs_ready = unavailable.is_none() && !catalog.is_empty();
-            ui.add_enabled_ui(inputs_ready, |ui| {
+            ui.add_enabled_ui(inputs_ready && !locked, |ui| {
                 ui.add(
                     egui::TextEdit::multiline(&mut prompt)
                         .desired_rows(3)
@@ -549,12 +901,44 @@ pub(crate) fn show(app: &mut LascauxApp, ctx: &egui::Context) {
                 {
                     submit = true;
                 }
-                if ui.add_enabled(busy, egui::Button::new("Cancel")).clicked() {
+                if ui
+                    .add_enabled(can_cancel, egui::Button::new("Cancel"))
+                    .clicked()
+                {
                     cancel = true;
                 }
             });
             if waiting {
                 ui.label("Generating…");
+            }
+            if let Some(review) = &review {
+                ui.separator();
+                if let Some(texture) = &review.texture {
+                    ui.add(
+                        egui::Image::new((texture.id(), texture.resolution_vec2()))
+                            .max_width(220.0),
+                    );
+                }
+                ui.label(review.prompt.as_str());
+                ui.label(format!(
+                    "{} / {}",
+                    provider_label(&catalog, &review.provider),
+                    model_label(&catalog, &review.provider, &review.model)
+                ));
+                ui.checkbox(&mut shown_preview, "Show Preview");
+                ui.label("Opacity");
+                ui.add(egui::Slider::new(&mut opacity_percent, 0.0..=100.0).suffix("%"));
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(!review.blocked, egui::Button::new("Apply as Layer"))
+                        .clicked()
+                    {
+                        apply = true;
+                    }
+                    if ui.button("Discard").clicked() {
+                        discard = true;
+                    }
+                });
             }
             if !note.is_empty() {
                 ui.label(note);
@@ -567,10 +951,51 @@ pub(crate) fn show(app: &mut LascauxApp, ctx: &egui::Context) {
     }
     app.generate.provider = provider_id;
     app.generate.model = model_id;
+    if review.is_some() {
+        app.set_preview_visible(shown_preview);
+        app.set_preview_opacity(opacity_percent / 100.0);
+    }
     if cancel {
         app.cancel_generation();
     }
+    if discard {
+        app.discard_preview();
+    }
+    if apply {
+        app.apply_preview();
+    }
     if submit {
         app.submit_generation();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{thumbnail_pixels, thumbnail_size};
+
+    #[test]
+    fn thumbnail_keeps_a_small_image_and_bounds_the_long_side() {
+        let pixels = vec![
+            [1, 2, 3, 4],
+            [5, 6, 7, 8],
+            [9, 10, 11, 12],
+            [13, 14, 15, 16],
+        ];
+        assert_eq!(thumbnail_size(2, 2, 512), (2, 2));
+        let (width, height, out) = thumbnail_pixels(&pixels, 2, 2, 512);
+        assert_eq!((width, height), (2, 2));
+        assert_eq!(out, pixels);
+
+        assert_eq!(thumbnail_size(3000, 1000, 512), (512, 170));
+        assert_eq!(thumbnail_size(1000, 3000, 512), (170, 512));
+        assert_eq!(thumbnail_size(8000, 8000, 256), (256, 256));
+
+        let mut wide = vec![[0, 0, 0, 255]; 8 * 2];
+        wide[0] = [1, 0, 0, 255];
+        wide[6] = [0, 0, 9, 255];
+        let (width, height, out) = thumbnail_pixels(&wide, 8, 2, 4);
+        assert_eq!((width, height), (4, 1));
+        assert_eq!(out[0], [1, 0, 0, 255]);
+        assert_eq!(out[3], [0, 0, 9, 255]);
     }
 }
