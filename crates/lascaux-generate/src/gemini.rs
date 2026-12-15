@@ -392,9 +392,11 @@ fn image_base64(png: &[u8]) -> Result<String, ProviderError> {
 /// Aspect ratio and resolution tier for `model` and a canvas of `width` by `height`.
 ///
 /// Nano Banana 3 and 2.1 accept the extended ratios `1:4`, `4:1`, `1:8`, and
-/// `8:1`. Nano Banana Pro does not. Nano Banana 3 also accepts `8K`. Every
-/// model here accepts `1K`, `2K`, and `4K`. The tier is the one whose pixel
-/// area is closest to the canvas. An equal distance keeps the smaller tier.
+/// `8:1`. Nano Banana Pro does not. Every model is asked for `1K`, `2K`, or
+/// `4K`. Nano Banana 3 can return `8K`, and an 8192×8192 PNG is 67_108_864
+/// pixels, past the decoder limit of 64_000_000, so that tier is not requested.
+/// The chosen tier is the one whose pixel area is closest to the canvas. An
+/// equal distance keeps the smaller tier.
 #[cfg(not(target_arch = "wasm32"))]
 fn output_format(model: &str, width: u32, height: u32) -> (&'static str, &'static str) {
     let width = width.max(1);
@@ -411,13 +413,8 @@ fn output_format(model: &str, width: u32, height: u32) -> (&'static str, &'stati
             left_scaled.cmp(&right_scaled)
         })
         .expect("gemini has an aspect ratio");
-    let tiers: &[(&str, u32)] = if model == NANO_BANANA_3 {
-        &[("1K", 1), ("2K", 2), ("4K", 4), ("8K", 8)]
-    } else {
-        &[("1K", 1), ("2K", 2), ("4K", 4)]
-    };
     let target = u64::from(width).saturating_mul(u64::from(height));
-    let image_size = tiers
+    let image_size = RESOLUTION_TIERS
         .iter()
         .min_by_key(|(_, scale)| {
             let scale = u64::from(*scale);
@@ -442,6 +439,30 @@ fn aspect_error(width: u32, height: u32, ratio_w: u32, ratio_h: u32) -> u128 {
         .saturating_mul(ratio_h)
         .abs_diff(height.saturating_mul(ratio_w))
 }
+
+/// `1K`, `2K`, and `4K`. `8K` is omitted: its square is larger than a document.
+#[cfg(not(target_arch = "wasm32"))]
+const RESOLUTION_TIERS: &[(&str, u32)] = &[("1K", 1), ("2K", 2), ("4K", 4)];
+
+/// Decoded PNG bytes for a 4096×4096 RGBA image, including one filter byte per
+/// row and a chunk allowance. That is the largest 4K tier.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_DECODED_PNG_BYTES: usize = 4096 * (4096 * 4 + 1) + 64 * 1024;
+
+/// Base64 expansion of [`MAX_DECODED_PNG_BYTES`], plus the interaction JSON
+/// around the image. The HTTP reader stops at this many bytes.
+#[cfg(not(target_arch = "wasm32"))]
+const RESPONSE_JSON_OVERHEAD: usize = 1024 * 1024;
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_RESPONSE_BYTES: usize = MAX_DECODED_PNG_BYTES.div_ceil(3) * 4 + RESPONSE_JSON_OVERHEAD;
+
+#[cfg(not(target_arch = "wasm32"))]
+const _: () = {
+    assert!(MAX_DECODED_PNG_BYTES >= 4096 * (4096 * 4 + 1));
+    assert!(MAX_DECODED_PNG_BYTES > 32 * 1024 * 1024);
+    assert!(MAX_RESPONSE_BYTES == MAX_DECODED_PNG_BYTES.div_ceil(3) * 4 + RESPONSE_JSON_OVERHEAD);
+    assert!(MAX_RESPONSE_BYTES > MAX_DECODED_PNG_BYTES);
+};
 
 /// 1K pixel size for each Interactions API aspect ratio, from the Nano Banana 3 table.
 #[cfg(not(target_arch = "wasm32"))]
@@ -547,8 +568,6 @@ fn png_from_interaction(body: &str) -> Result<Vec<u8>, ProviderError> {
     use base64::engine::general_purpose::STANDARD;
     use serde_json::Value;
 
-    /// Response JSON, including the base64 image, is not read past this many bytes.
-    const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
     let value: Value = serde_json::from_str(body).map_err(|_| ProviderError::Malformed)?;
     let mut encoded = None;
     let mut mime = None;
@@ -556,6 +575,9 @@ fn png_from_interaction(body: &str) -> Result<Vec<u8>, ProviderError> {
         return Err(ProviderError::Malformed);
     };
     for step in steps {
+        if step.get("type").and_then(Value::as_str) != Some("model_output") {
+            continue;
+        }
         let Some(content) = step.get("content").and_then(Value::as_array) else {
             continue;
         };
@@ -586,7 +608,7 @@ fn png_from_interaction(body: &str) -> Result<Vec<u8>, ProviderError> {
     let encoded = encoded
         .strip_prefix("data:image/png;base64,")
         .unwrap_or(encoded);
-    if encoded.len() / 4 * 3 > MAX_RESPONSE_BYTES {
+    if encoded_png_too_large(encoded.len()) {
         return Err(ProviderError::Failed(
             "the image service returned a response that is too large".to_string(),
         ));
@@ -594,17 +616,27 @@ fn png_from_interaction(body: &str) -> Result<Vec<u8>, ProviderError> {
     let bytes = STANDARD
         .decode(encoded)
         .map_err(|_| ProviderError::Malformed)?;
+    if bytes.len() > MAX_DECODED_PNG_BYTES {
+        return Err(ProviderError::Failed(
+            "the image service returned a response that is too large".to_string(),
+        ));
+    }
     if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Err(ProviderError::Malformed);
     }
     Ok(bytes)
 }
 
+/// `true` when base64 text cannot decode into [`MAX_DECODED_PNG_BYTES`].
+#[cfg(not(target_arch = "wasm32"))]
+fn encoded_png_too_large(encoded_len: usize) -> bool {
+    encoded_len > MAX_DECODED_PNG_BYTES.div_ceil(3) * 4
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn read_body(response: reqwest::blocking::Response) -> Result<String, ProviderError> {
     use std::io::Read;
 
-    const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
     if response
         .content_length()
         .is_some_and(|len| len > MAX_RESPONSE_BYTES as u64)
@@ -739,7 +771,7 @@ mod tests {
         assert_eq!(output_format(NANO_BANANA_3, 2000, 1000), ("16:9", "1K"));
         assert_eq!(output_format(NANO_BANANA_3, 1000, 2000), ("9:16", "1K"));
         assert_eq!(output_format(NANO_BANANA_3, 4096, 4096), ("1:1", "4K"));
-        assert_eq!(output_format(NANO_BANANA_3, 8000, 8000), ("1:1", "8K"));
+        assert_eq!(output_format(NANO_BANANA_3, 8000, 8000), ("1:1", "4K"));
         assert_eq!(output_format(NANO_BANANA_2_1, 8000, 8000), ("1:1", "4K"));
         assert_eq!(output_format(NANO_BANANA_PRO, 8000, 8000), ("1:1", "4K"));
         assert_eq!(output_format(NANO_BANANA_3, 8000, 1000), ("8:1", "2K"));
@@ -797,13 +829,50 @@ mod tests {
             png_from_interaction("not-json"),
             Err(ProviderError::Malformed)
         );
-        let bad =
-            r#"{"steps":[{"content":[{"type":"image","mime_type":"image/png","data":"@@@@"}]}]}"#;
+        let bad = r#"{"steps":[{"type":"model_output","content":[{"type":"image","mime_type":"image/png","data":"@@@@"}]}]}"#;
         assert_eq!(png_from_interaction(bad), Err(ProviderError::Malformed));
         let jpeg = interaction_json(&png, "image/jpeg");
         assert_eq!(png_from_interaction(&jpeg), Err(ProviderError::Malformed));
-        let not_png = r#"{"steps":[{"content":[{"type":"image","mime_type":"image/png","data":"aGVsbG8="}]}]}"#;
+        let not_png = r#"{"steps":[{"type":"model_output","content":[{"type":"image","mime_type":"image/png","data":"aGVsbG8="}]}]}"#;
         assert_eq!(png_from_interaction(not_png), Err(ProviderError::Malformed));
+
+        let encoded = STANDARD.encode(&png);
+        let thought_only = format!(
+            r#"{{"steps":[{{"type":"thought","content":[{{"type":"image","mime_type":"image/png","data":"{encoded}"}}]}}]}}"#
+        );
+        assert_eq!(
+            png_from_interaction(&thought_only),
+            Err(ProviderError::Malformed)
+        );
+        let mut other = Document::new(1, 1).unwrap();
+        let id = other.layer_ids().next().unwrap();
+        other
+            .set_pixel(
+                id,
+                0,
+                0,
+                Rgba {
+                    r: 9,
+                    g: 9,
+                    b: 9,
+                    a: 255,
+                },
+            )
+            .unwrap();
+        let other = png_bytes(&other).unwrap();
+        let both = format!(
+            r#"{{"steps":[{{"type":"thought","content":[{{"type":"image","mime_type":"image/png","data":"{}"}}]}},{{"type":"model_output","content":[{{"type":"text","text":"done"}},{{"type":"image","mime_type":"image/png","data":"{encoded}"}}]}}]}}"#,
+            STANDARD.encode(&other)
+        );
+        assert_eq!(png_from_interaction(&both).unwrap(), png);
+        assert_ne!(other, png);
+    }
+
+    #[test]
+    fn the_response_budget_accepts_a_max_sized_png_and_rejects_the_next_byte() {
+        let encoded_limit = MAX_DECODED_PNG_BYTES.div_ceil(3) * 4;
+        assert!(!encoded_png_too_large(encoded_limit));
+        assert!(encoded_png_too_large(encoded_limit + 1));
     }
 
     #[test]
@@ -964,7 +1033,7 @@ mod tests {
         assert!(error.contains("exhausted"), "{error}");
         assert!(!error.contains(secret));
 
-        let (base, _requests) = exchange(200, "x", Some(40_000_000), None, None);
+        let (base, _requests) = exchange(200, "x", Some(MAX_RESPONSE_BYTES + 1), None, None);
         let provider = GeminiProvider::with_endpoint(secret.to_string(), base).unwrap();
         let error = provider
             .generate(NANO_BANANA_3, &request, &AtomicBool::new(false))
