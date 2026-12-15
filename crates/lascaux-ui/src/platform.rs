@@ -2,15 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, mpsc};
 
-pub use lascaux_generate::GenerationRequest;
+pub use lascaux_generate::{GenerationRequest, ProviderListing};
+use lascaux_generate::{ProviderRegistry, generate_with};
 use lascaux_studio::{DocumentId, EncodedStudio, FileAssociation, StudioImage};
-
-/// Whether this shell can send a prompt to an image provider.
-pub enum GenerationAvailability {
-    Available,
-    /// Shown as-is. The browser build uses this so the API key never enters the page.
-    Unavailable(&'static str),
-}
 
 /// The image a provider returned for one request.
 pub(crate) struct GenerationDone {
@@ -160,23 +154,37 @@ pub trait Platform {
     /// The browser shell warns before the tab closes while this is true.
     fn set_unsaved(&self, _unsaved: bool) {}
 
-    /// The desktop shell can generate when `OPENAI_API_KEY` is set.
-    /// The browser shell is unavailable and does not read that variable.
-    fn generation_availability(&self) -> GenerationAvailability {
-        GenerationAvailability::Unavailable(
-            "Image generation runs in the desktop app and the CLI. This build does not send the canvas or the prompt to OpenAI.",
-        )
+    /// Providers the panel can offer. The default is the built-in registry.
+    /// A shell with no HTTP client still lists providers so the panel can show
+    /// why they are unavailable. The list is not stored in the document.
+    fn generation_providers(&self) -> Vec<ProviderListing> {
+        ProviderRegistry::builtin().list()
     }
 
     /// Starts one generation. The shell answers `reply` once, from any thread.
     /// `cancel` is set when the user cancels. A set flag must not insert a layer.
+    ///
+    /// The default runs on the caller. The desktop shell overrides this and
+    /// moves the same resolution onto a worker thread. `provider_id` and
+    /// `model_id` come from [`Self::generation_providers`].
     fn start_generation(
         &self,
-        _request: GenerationRequest,
-        _cancel: Arc<AtomicBool>,
+        provider_id: String,
+        model_id: String,
+        request: GenerationRequest,
+        cancel: Arc<AtomicBool>,
         reply: GenerationReply,
     ) {
-        reply.fail("Image generation is not available in this build.");
+        match generate_with(
+            &ProviderRegistry::builtin(),
+            Some(&provider_id),
+            Some(&model_id),
+            &request,
+            &cancel,
+        ) {
+            Ok(png) => reply.succeed(png),
+            Err(error) => reply.fail(error.to_string()),
+        }
     }
 
     /// The shell keeps a studio across launches. The test shell does not.

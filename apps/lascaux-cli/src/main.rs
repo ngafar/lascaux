@@ -10,8 +10,8 @@ use lascaux_engine::{
     document_from_png, document_from_project, png_bytes, project_bytes, raster_from_png,
 };
 use lascaux_generate::{
-    GenerationRequest, ImageProvider, OpenAiProvider, ProviderError, layer_name_from_prompt,
-    output_size, plan_raster,
+    GenerationRequest, ProviderError, ProviderRegistry, generate_with, layer_name_from_prompt,
+    plan_raster,
 };
 use serde_json::{Map, Value, json};
 use thiserror::Error;
@@ -128,11 +128,19 @@ enum CliCommand {
         /// Sends the flattened input image with the prompt.
         #[arg(long)]
         reference: bool,
+        /// Provider id. Defaults to the first built-in provider.
+        #[arg(long)]
+        provider: Option<String>,
+        /// Model id for `--provider`. Defaults to that provider's first model.
+        #[arg(long)]
+        model: Option<String>,
         #[arg(long, value_enum)]
         format: Option<ImageFormat>,
         #[arg(short, long)]
         output: PathBuf,
     },
+    /// Lists built-in image providers and their models.
+    Providers,
 }
 
 struct Workflow {
@@ -206,20 +214,29 @@ fn run() -> Result<(), CliError> {
             input,
             prompt,
             reference,
+            provider,
+            model,
             format,
             output,
         } => {
-            let provider = OpenAiProvider::from_env()
-                .map_err(|error| CliError::Generate(error.to_string()))?;
+            let registry = ProviderRegistry::builtin();
             generate_file(
                 &input,
                 &prompt,
                 reference,
                 &output,
                 format,
-                &provider,
+                &ProviderChoice {
+                    registry: &registry,
+                    provider: provider.as_deref(),
+                    model: model.as_deref(),
+                },
                 &AtomicBool::new(false),
             )
+        }
+        CliCommand::Providers => {
+            println!("{}", ProviderRegistry::builtin().describe());
+            Ok(())
         }
     }
 }
@@ -262,18 +279,24 @@ fn import_layer(
     write_document(output, format, session.document())
 }
 
+struct ProviderChoice<'a> {
+    registry: &'a ProviderRegistry,
+    provider: Option<&'a str>,
+    model: Option<&'a str>,
+}
+
 fn generate_file(
     input: &Path,
     prompt: &str,
     reference: bool,
     output: &Path,
     format: Option<ImageFormat>,
-    provider: &dyn ImageProvider,
+    choice: &ProviderChoice<'_>,
     cancel: &AtomicBool,
 ) -> Result<(), CliError> {
     let format = output_format(output, format)?;
     let document = open_document(input)?;
-    let document = generate_into(document, prompt, reference, provider, cancel)?;
+    let document = generate_into(document, prompt, reference, choice, cancel)?;
     write_document(output, format, &document)
 }
 
@@ -281,28 +304,30 @@ fn generate_into(
     document: Document,
     prompt: &str,
     reference: bool,
-    provider: &dyn ImageProvider,
+    choice: &ProviderChoice<'_>,
     cancel: &AtomicBool,
 ) -> Result<Document, CliError> {
     layer_name_from_prompt(prompt).map_err(|error| CliError::Generate(error.to_string()))?;
     let above = document.layer_ids().last().expect("a document has a layer");
-    let (width, height) = output_size(document.width(), document.height());
     let reference_png = if reference {
         Some(png_bytes(&document)?)
     } else {
         None
     };
-    let png = provider
-        .generate(
-            &GenerationRequest {
-                prompt: prompt.to_string(),
-                reference_png,
-                width,
-                height,
-            },
-            cancel,
-        )
-        .map_err(|error| CliError::Generate(error.to_string()))?;
+    let request = GenerationRequest {
+        prompt: prompt.to_string(),
+        reference_png,
+        width: document.width(),
+        height: document.height(),
+    };
+    let png = generate_with(
+        choice.registry,
+        choice.provider,
+        choice.model,
+        &request,
+        cancel,
+    )
+    .map_err(|error| CliError::Generate(error.to_string()))?;
     if cancel.load(Ordering::Relaxed) {
         return Err(CliError::Generate(ProviderError::Cancelled.to_string()));
     }
@@ -489,7 +514,9 @@ mod tests {
     use std::sync::atomic::AtomicBool;
 
     use lascaux_engine::{Document, Rgba, document_from_project, png_bytes, project_bytes};
-    use lascaux_generate::{ProviderError, ScriptedProvider};
+    use std::sync::Arc;
+
+    use lascaux_generate::{ImageProvider, ProviderError, ProviderRegistry, ScriptedProvider};
 
     use super::*;
 
@@ -527,14 +554,15 @@ mod tests {
             b: 7,
             a: 255,
         };
-        let provider = ScriptedProvider::new(Ok(dot(color)));
+        let provider = Arc::new(ScriptedProvider::new(Ok(dot(color))));
+        let registry = registry_of(&provider);
         let source = canvas();
         let before = source.layer_ids().count();
         let document = generate_into(
             source,
             "  red   circle ",
             false,
-            &provider,
+            &chosen(&registry),
             &AtomicBool::new(false),
         )
         .unwrap();
@@ -543,23 +571,34 @@ mod tests {
         assert_eq!(document.layer_name(id).unwrap(), "red circle");
         assert_eq!(document.pixel(id, 0, 0).unwrap(), Some(color));
         assert_eq!(document.pixel(id, 1, 0).unwrap(), Some(color));
+        assert_eq!(provider.calls()[0].model, "scripted");
         assert_eq!(
-            (provider.calls()[0].width, provider.calls()[0].height),
-            lascaux_generate::output_size(4, 2)
+            (
+                provider.calls()[0].request.width,
+                provider.calls()[0].request.height
+            ),
+            (4, 2)
         );
-        assert!(provider.calls()[0].reference_png.is_none());
+        assert!(provider.calls()[0].request.reference_png.is_none());
         let opened = document_from_project(&project_bytes(&document).unwrap()).unwrap();
         let opened_id = opened.layer_ids().last().unwrap();
         assert_eq!(opened.pixel(opened_id, 0, 0).unwrap(), Some(color));
 
-        let again = ScriptedProvider::new(Ok(dot(Rgba {
+        let again = Arc::new(ScriptedProvider::new(Ok(dot(Rgba {
             r: 1,
             g: 2,
             b: 3,
             a: 255,
-        })));
-        let twice =
-            generate_into(document, "second", false, &again, &AtomicBool::new(false)).unwrap();
+        }))));
+        let again_registry = registry_of(&again);
+        let twice = generate_into(
+            document,
+            "second",
+            false,
+            &chosen(&again_registry),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
         assert_eq!(twice.layer_ids().count(), before + 2);
         assert_eq!(twice.pixel(id, 0, 0).unwrap(), Some(color));
     }
@@ -568,22 +607,23 @@ mod tests {
     fn generate_sends_the_flattened_input_when_asked() {
         let source = canvas();
         let flat = png_bytes(&source).unwrap();
-        let provider = ScriptedProvider::new(Ok(dot(Rgba {
+        let provider = Arc::new(ScriptedProvider::new(Ok(dot(Rgba {
             r: 1,
             g: 0,
             b: 0,
             a: 255,
-        })));
+        }))));
+        let registry = registry_of(&provider);
         generate_into(
             source,
             "from this",
             true,
-            &provider,
+            &chosen(&registry),
             &AtomicBool::new(false),
         )
         .unwrap();
         assert_eq!(
-            provider.calls()[0].reference_png.as_deref(),
+            provider.calls()[0].request.reference_png.as_deref(),
             Some(flat.as_slice())
         );
     }
@@ -596,47 +636,80 @@ mod tests {
         let input = dir.join("in.png");
         fs::write(&input, png_bytes(&canvas()).unwrap()).unwrap();
         let output = dir.join("out.lascaux");
-        let provider = ScriptedProvider::new(Err(ProviderError::Failed(
+        let provider = Arc::new(ScriptedProvider::new(Err(ProviderError::Failed(
             "the image service rejected the request".to_string(),
-        )));
+        ))));
+        let registry = registry_of(&provider);
         let error = generate_file(
             &input,
             "a circle",
             false,
             &output,
             None,
-            &provider,
+            &chosen(&registry),
             &AtomicBool::new(false),
         )
         .unwrap_err();
         assert!(error.to_string().contains("rejected"));
         assert!(!output.exists());
 
-        let cancelled = ScriptedProvider::new(Ok(dot(Rgba::TRANSPARENT)));
-        let error =
-            generate_into(canvas(), "   ", false, &cancelled, &AtomicBool::new(false)).unwrap_err();
+        let cancelled = Arc::new(ScriptedProvider::new(Ok(dot(Rgba::TRANSPARENT))));
+        let cancelled_registry = registry_of(&cancelled);
+        let error = generate_into(
+            canvas(),
+            "   ",
+            false,
+            &chosen(&cancelled_registry),
+            &AtomicBool::new(false),
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("prompt"));
         assert!(cancelled.calls().is_empty());
 
-        let malformed = ScriptedProvider::new(Ok(b"not a png".to_vec()));
+        let malformed = Arc::new(ScriptedProvider::new(Ok(b"not a png".to_vec())));
+        let malformed_registry = registry_of(&malformed);
         assert!(
             generate_into(
                 canvas(),
                 "a circle",
                 false,
-                &malformed,
+                &chosen(&malformed_registry),
                 &AtomicBool::new(false),
             )
             .is_err()
         );
         let cancel = AtomicBool::new(true);
-        let skipped = ScriptedProvider::new(Ok(dot(Rgba {
+        let skipped = Arc::new(ScriptedProvider::new(Ok(dot(Rgba {
             r: 1,
             g: 1,
             b: 1,
             a: 255,
-        })));
-        assert!(generate_into(canvas(), "a circle", false, &skipped, &cancel).is_err());
+        }))));
+        let skipped_registry = registry_of(&skipped);
+        assert!(
+            generate_into(
+                canvas(),
+                "a circle",
+                false,
+                &chosen(&skipped_registry),
+                &cancel,
+            )
+            .is_err()
+        );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn registry_of(provider: &Arc<ScriptedProvider>) -> ProviderRegistry {
+        let mut registry = ProviderRegistry::new();
+        registry.register(Arc::clone(provider) as Arc<dyn ImageProvider>);
+        registry
+    }
+
+    fn chosen(registry: &ProviderRegistry) -> ProviderChoice<'_> {
+        ProviderChoice {
+            registry,
+            provider: None,
+            model: None,
+        }
     }
 }
