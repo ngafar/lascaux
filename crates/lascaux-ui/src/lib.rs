@@ -2363,6 +2363,50 @@ mod tests {
         Frame { uploads, commands }
     }
 
+    /// egui paints "First use" / "Second use" when two scroll areas share an id.
+    #[test]
+    fn floating_panels_do_not_reuse_one_scroll_id() {
+        let (mut app, _) = app();
+        app.ctx
+            .options_mut(|options| options.warn_on_id_clash = true);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(960.0, 640.0),
+            )),
+            ..Default::default()
+        };
+        let ctx = app.ctx.clone();
+        let output = ctx.run_ui(input, |ui| app.show(ui));
+        let painted = painted_text(&output);
+        let clash = painted.contains("use of ScrollArea ID");
+        output.drop_without_applying_deltas();
+        assert!(!clash, "{painted}");
+    }
+
+    fn painted_text(output: &egui::FullOutput) -> String {
+        let mut text = String::new();
+        for clipped in &output.shapes {
+            append_shape_text(&clipped.shape, &mut text);
+        }
+        text
+    }
+
+    fn append_shape_text(shape: &egui::Shape, text: &mut String) {
+        match shape {
+            egui::Shape::Text(text_shape) => {
+                text.push_str(text_shape.galley.text());
+                text.push('\n');
+            }
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    append_shape_text(shape, text);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn focused_texture(app: &LascauxApp) -> Option<egui::TextureId> {
         let view = app.world.focused_view()?;
         app.views.get(&view)?.document_texture()

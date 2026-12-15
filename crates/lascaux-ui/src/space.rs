@@ -126,23 +126,25 @@ fn show_object(app: &mut LascauxApp, ui: &mut egui::Ui, id: ObjectId, origin: eg
 
     match role {
         ObjectRole::Toolbar => {
-            show_contents(ui, body, |ui| super::toolbar::show(app, ui));
+            show_contents(ui, id, body, |ui| super::toolbar::show(app, ui));
         }
         ObjectRole::ToolOptions => {
-            show_contents(ui, body, |ui| super::options::show(app, ui));
+            show_contents(ui, id, body, |ui| super::options::show(app, ui));
         }
         ObjectRole::Layers => {
-            show_contents(ui, body, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.set_max_width(ui.available_width());
-                    super::panels::properties(ui, app);
-                });
+            show_contents(ui, id, body, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("layers")
+                    .show(ui, |ui| {
+                        ui.set_max_width(ui.available_width());
+                        super::panels::properties(ui, app);
+                    });
             });
         }
         ObjectRole::Artwork => {
             if let Some(view) = app.world.view_of(id) {
                 let drive = drives(app, id, origin, ui);
-                show_contents(ui, body, |ui| {
+                show_contents(ui, id, body, |ui| {
                     super::panels::artwork(ui, app, view, body, origin, drive);
                 });
             }
@@ -353,15 +355,28 @@ fn overlay_owns_pointer(ui: &egui::Ui) -> bool {
 ///
 /// The clip is not the layout rect. A window that hangs off the workspace
 /// keeps its content where it was; only the part outside is hidden.
-fn show_contents(ui: &mut egui::Ui, body: egui::Rect, add: impl FnOnce(&mut egui::Ui)) {
+///
+/// `id` is the window's egui scope. Sibling windows otherwise share the parent
+/// scope, so two default scroll areas persist under one id.
+fn show_contents(
+    ui: &mut egui::Ui,
+    id: ObjectId,
+    body: egui::Rect,
+    add: impl FnOnce(&mut egui::Ui),
+) {
     let clip = ui.clip_rect().intersect(body);
     if !clip.is_positive() {
         return;
     }
-    ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
-        ui.shrink_clip_rect(clip);
-        add(ui);
-    });
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .id_salt(("lascaux-panel", id.raw()))
+            .max_rect(body),
+        |ui| {
+            ui.shrink_clip_rect(clip);
+            add(ui);
+        },
+    );
 }
 
 fn title_for(app: &LascauxApp, id: ObjectId, role: ObjectRole) -> String {
