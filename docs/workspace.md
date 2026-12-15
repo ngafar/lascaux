@@ -14,6 +14,7 @@ The workspace is a bounded desktop. Each thing on it is a window: the toolbar, t
 | Shared tools | `LascauxApp` | the current tool, the brush, the selection mode. They do not move when the focused painting changes |
 | Transient gesture | `World` plus `LascauxApp` | a title drag, an edge drag, or a stroke, pan, or selection. The world remembers which window owns it until the pointer comes up |
 | Transient GPU | the focused and other visible `Canvas` values | the texture, the checkerboard, and the selection outline. A hidden or fully off-screen view drops them. An unchanged revision is not uploaded again |
+| Generation preview | `LascauxApp` | the raster, the target document and layer, the prompt, the provider and model, visibility, and opacity. It is drawn only on that document, and it is not a layer until Apply |
 
 `World` can hold two views of one document. The window does not open the second one.
 
@@ -29,6 +30,6 @@ Each window is clipped to the workspace, and its contents are clipped again to t
 
 A hidden tool window comes back with Restore Tools. Reset Layout puts every remaining window back on the default arrangement. Focus Artwork brings the focused painting's title back onto the workspace. Maximize Artwork fills the workspace, and a second time restores the previous frame. After the workspace itself gets smaller, a title that would be left outside is moved back in.
 
-Layers show the focused painting. Toolbar and brush settings do not. A command still carries the `DocumentId` captured when it started, so a save or a generation that finishes later does not follow whichever painting is in front at that moment.
+Layers show the focused painting. Toolbar and brush settings do not. A command still carries the `DocumentId` captured when it started, so a save or a generation that finishes later does not follow whichever painting is in front at that moment. A preview is drawn only on the document it targeted. Switching away hides it, and switching back shows it. Closing that document releases it.
 
 The world is plain data: ids, rectangles, and enums. The studio snapshot stores that data. A gesture in progress is not stored.

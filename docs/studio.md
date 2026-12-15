@@ -31,6 +31,8 @@ A save copies its destination when the request starts. Closing that document doe
 
 The studio crate does not depend on egui, a window, a browser, or file storage. The CLI still runs one `Session` and does not go through the studio.
 
+An image that has been generated and not applied is a preview on the window. The session does not hold it, so save, export, and the studio snapshot leave it out. Apply as Layer is the command that inserts it.
+
 ## Later
 
 The open studio is stored by the shell, as [studio residency](residency.md) describes. An object system, inspectors, scripting, and instruments are not part of this runtime. `Studio::documents` is the open order. Zoom and pan stay on the view, outside the session. The world model is plain data, and the snapshot stores those frames without egui types or GPU handles.

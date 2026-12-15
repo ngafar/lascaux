@@ -20,7 +20,7 @@ The manifest keeps:
 
 A restored session keeps redo that sits above the current history share until the next edit. `Session::restore` does not trim.
 
-These are not stored: GPU textures, egui widgets, a gesture still in progress, open dialogs, file-dialog replies, generation requests, and status text. A restored world has no gesture. Textures upload again from the documents.
+These are not stored: GPU textures, egui widgets, a gesture still in progress, open dialogs, file-dialog replies, generation requests, an uncommitted generation preview, and status text. A restored world has no gesture. Textures upload again from the documents.
 
 ## Where it is stored
 
@@ -44,4 +44,4 @@ Closing the desktop window stores first. A stored studio closes even when a pain
 
 A missing external path stays on the document. The painting remains, and the status line says the file is missing.
 
-File → Backup Studio writes a portable `.lascaux-studio` file and does not change the live studio. File → Restore Studio asks before replacing the open studio. The current studio is stored first. A bad file leaves the open studio where it was. The backup does not gain permission to overwrite the files named in it; Save asks for a destination. Replacing the studio cancels a generation that was still in flight and drops the previous studio's file destinations. The next successful store moves the previous manifest aside.
+File → Backup Studio writes a portable `.lascaux-studio` file and does not change the live studio. File → Restore Studio asks before replacing the open studio. The current studio is stored first. A bad file leaves the open studio where it was. The backup does not gain permission to overwrite the files named in it; Save asks for a destination. Replacing the studio cancels a generation that was still in flight, drops an uncommitted preview, and drops the previous studio's file destinations. The next successful store moves the previous manifest aside.

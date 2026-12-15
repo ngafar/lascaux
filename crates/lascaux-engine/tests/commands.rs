@@ -1741,6 +1741,7 @@ fn insert_raster_layer_undo_restores_pixels_and_redo_restores_the_import() {
             height: 1,
             pixels: source,
             name: "Imported".into(),
+            opacity: 1.0,
         })
         .unwrap();
     let imported = other_id(session.document(), bottom);
@@ -1775,6 +1776,7 @@ fn a_failed_insert_raster_layer_leaves_the_session() {
         height: 1,
         pixels: vec![[1, 2, 3, 4]],
         name: "Stamp".into(),
+        opacity: 1.0,
     };
     let outside = Command::InsertRasterLayer {
         above: bottom,
@@ -1784,6 +1786,7 @@ fn a_failed_insert_raster_layer_leaves_the_session() {
         height: 1,
         pixels: vec![[1, 2, 3, 4]],
         name: "Stamp".into(),
+        opacity: 1.0,
     };
     let count = Command::InsertRasterLayer {
         above: bottom,
@@ -1793,6 +1796,7 @@ fn a_failed_insert_raster_layer_leaves_the_session() {
         height: 1,
         pixels: vec![[1, 2, 3, 4]],
         name: "Stamp".into(),
+        opacity: 1.0,
     };
     assert_eq!(
         session.execute(missing).unwrap_err(),
@@ -1830,6 +1834,7 @@ fn insert_raster_layer_ignores_an_active_selection() {
             height: 1,
             pixels: vec![[1, 2, 3, 255], [4, 5, 6, 0]],
             name: "In".into(),
+            opacity: 1.0,
         })
         .unwrap();
     let imported = other_id(session.document(), bottom);
@@ -1857,6 +1862,7 @@ fn undo_of_insert_raster_layer_does_not_reuse_that_layer_id() {
             height: 1,
             pixels: vec![[9, 8, 7, 255]],
             name: "Once".into(),
+            opacity: 1.0,
         })
         .unwrap();
     let imported = other_id(session.document(), original);
@@ -1875,6 +1881,7 @@ fn command_from_json_round_trips_insert_raster_layer() {
         height: 1,
         pixels: vec![[1, 2, 3, 0]],
         name: "Dot".into(),
+        opacity: 1.0,
     };
     let json = serde_json::to_string(&command).unwrap();
     assert_eq!(command_from_json(&json).unwrap(), command);
@@ -1882,10 +1889,54 @@ fn command_from_json_round_trips_insert_raster_layer() {
     assert_eq!(value["type"], "insert_raster_layer");
     assert!(value["above"].is_number());
     assert_eq!(value["pixels"], serde_json::json!([[1, 2, 3, 0]]));
+    assert!(!json.contains("opacity"));
     assert!(matches!(
         command_from_json(
             r#"{"type":"insert_raster_layer","above":3,"x":0,"y":0,"width":1,"height":1,"pixels":[[0,0,0,255]],"name":"Dot","extra":true}"#
         ),
         Err(EngineError::InvalidCommand(_))
     ));
+    let faded = Command::InsertRasterLayer {
+        above: LayerId::from_raw(3),
+        x: 0,
+        y: 0,
+        width: 1,
+        height: 1,
+        pixels: vec![[1, 2, 3, 255]],
+        name: "Dot".into(),
+        opacity: 0.4,
+    };
+    let faded_json = serde_json::to_string(&faded).unwrap();
+    assert_eq!(command_from_json(&faded_json).unwrap(), faded);
+    assert!(faded_json.contains("opacity"));
+}
+
+#[test]
+fn insert_raster_layer_opacity_is_one_undo() {
+    let mut session = Session::new(Document::new(1, 1).unwrap());
+    let bottom = only_id(session.document());
+    session
+        .execute(Command::InsertRasterLayer {
+            above: bottom,
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+            pixels: vec![[9, 8, 7, 255]],
+            name: "Faded".into(),
+            opacity: 0.4,
+        })
+        .unwrap();
+    let imported = other_id(session.document(), bottom);
+    assert_eq!(session.document().opacity(imported).unwrap().value(), 0.4);
+    assert_eq!(session.document().layer_ids().count(), 2);
+    session.execute(Command::Undo).unwrap();
+    assert_eq!(layer_ids(session.document()), vec![bottom]);
+    session.execute(Command::Redo).unwrap();
+    let imported = other_id(session.document(), bottom);
+    assert_eq!(session.document().opacity(imported).unwrap().value(), 0.4);
+    assert_eq!(
+        session.document().pixel(imported, 0, 0).unwrap(),
+        Some(rgba(9, 8, 7, 255))
+    );
 }

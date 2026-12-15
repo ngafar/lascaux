@@ -18,6 +18,8 @@ pub(crate) struct PaintInput<'a> {
     /// When false, this view is drawn and does not take the pointer.
     /// A covered view must not cancel a stroke owned by the view in front.
     pub drive: bool,
+    /// A generation held above `active` until the artist applies or discards it.
+    pub generation: Option<&'a crate::generate::GenerationOverlay>,
 }
 
 pub(crate) struct SelectionInput<'a> {
@@ -189,6 +191,8 @@ pub(crate) struct Canvas {
     viewport: Viewport,
     screen: Option<Screen>,
     texture: Option<DocumentTexture>,
+    /// Composite with a generation preview inserted above its target layer.
+    generation_overlay: Option<OverlayTexture>,
     checkerboard: Option<egui::TextureHandle>,
     outline: Option<OutlineCache>,
     changed: bool,
@@ -213,12 +217,27 @@ struct DocumentTexture {
     handle: egui::TextureHandle,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct OverlayKey {
+    document: DocumentId,
+    revision: Revision,
+    token: u64,
+    opacity_bits: u32,
+    stroke: bool,
+}
+
+struct OverlayTexture {
+    key: OverlayKey,
+    handle: egui::TextureHandle,
+}
+
 impl Canvas {
     pub fn new() -> Self {
         Self {
             viewport: Viewport::default(),
             screen: None,
             texture: None,
+            generation_overlay: None,
             checkerboard: None,
             outline: None,
             changed: false,
@@ -256,6 +275,7 @@ impl Canvas {
     /// Drops textures for a view that is not on screen. Zoom and pan stay.
     pub fn release_presentation(&mut self) {
         self.texture = None;
+        self.generation_overlay = None;
         self.checkerboard = None;
         self.outline = None;
     }
@@ -375,12 +395,35 @@ impl Canvas {
             document: document_id,
             revision,
         };
-        let texture = if let Some(preview) = preview {
-            self.show_preview(ui.ctx(), key, preview, stroke.is_some(), patch, options)
+        let texture = if let Some(insert) = paint.generation {
+            let stroke_live = preview.is_some();
+            let source = preview.unwrap_or(document);
+            let overlay_key = OverlayKey {
+                document: document_id,
+                revision,
+                token: insert.token,
+                opacity_bits: insert.opacity.to_bits(),
+                stroke: stroke_live,
+            };
+            match self.overlay_texture(ui.ctx(), source, insert, overlay_key, options) {
+                Some(id) => id,
+                None => self
+                    .show_document(ui.ctx(), key, document, options)
+                    .handle
+                    .id(),
+            }
         } else {
-            self.show_document(ui.ctx(), key, document, options)
+            self.generation_overlay = None;
+            if let Some(preview) = preview {
+                self.show_preview(ui.ctx(), key, preview, stroke.is_some(), patch, options)
+                    .handle
+                    .id()
+            } else {
+                self.show_document(ui.ctx(), key, document, options)
+                    .handle
+                    .id()
+            }
         };
-        let texture = texture.handle.id();
 
         let document_rect = view
             .document_to_screen(screen)
@@ -552,6 +595,35 @@ impl Canvas {
         {
             paint.painting.extend(point_at(pos));
         }
+    }
+
+    fn overlay_texture(
+        &mut self,
+        ctx: &egui::Context,
+        source: &Document,
+        insert: &crate::generate::GenerationOverlay,
+        key: OverlayKey,
+        options: egui::TextureOptions,
+    ) -> Option<egui::TextureId> {
+        let bytes = source
+            .composite_with_insert(insert.above, insert.pixels.as_slice(), insert.opacity)
+            .ok()?;
+        let image = egui::ColorImage::from_rgba_unmultiplied(
+            [source.width() as usize, source.height() as usize],
+            &bytes,
+        );
+        if let Some(cached) = &mut self.generation_overlay {
+            if cached.key == key && !key.stroke {
+                return Some(cached.handle.id());
+            }
+            cached.handle.set(image, options);
+            cached.key = key;
+            return Some(cached.handle.id());
+        }
+        let handle = ctx.load_texture("lascaux-generation-overlay", image, options);
+        let id = handle.id();
+        self.generation_overlay = Some(OverlayTexture { key, handle });
+        Some(id)
     }
 
     fn show_document(

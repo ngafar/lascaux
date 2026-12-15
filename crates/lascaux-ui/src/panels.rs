@@ -109,6 +109,7 @@ fn paint_canvas(
         .expect("an open document keeps its context")
         .active;
     let enabled = matches!(app.modal, super::Modal::None);
+    let insert = app.canvas_overlay(document_id);
     let settings = app.brush;
     let super::LascauxApp {
         studio,
@@ -140,6 +141,7 @@ fn paint_canvas(
                 enabled,
                 tool,
                 drive,
+                generation: insert.as_ref(),
             },
             SelectionInput {
                 selection: session.selection(),

@@ -37,7 +37,8 @@ pub enum EngineError {
 ///
 /// JSON is one object with a `type` field of `resize`, `rotate`, `gaussian_blur`,
 /// `add_layer`, `delete_layer`, `duplicate_layer`, `rename_layer`, `move_layer`,
-/// `set_layer_visibility`, `set_layer_opacity`, `insert_raster_layer`, `paint_stroke`,
+/// `set_layer_visibility`, `set_layer_opacity`, `insert_raster_layer` (optional
+/// `opacity`, default 1), `paint_stroke`,
 /// `select_rectangle`, `select_polygon`, `select_all`, `deselect`, `invert_selection`,
 /// `undo`, or `redo`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -93,6 +94,12 @@ pub enum Command {
         height: u32,
         pixels: Vec<[u8; 4]>,
         name: String,
+        /// Layer opacity from 0 through 1. Omitted JSON means fully opaque.
+        #[serde(
+            default = "default_layer_opacity",
+            skip_serializing_if = "layer_opacity_is_opaque"
+        )]
+        opacity: f32,
     },
     /// One whole stroke. `tool` is `brush` or `eraser`. A brush requires `color`
     /// as `[r, g, b]`. `points` are `[x, y]` document coordinates.
@@ -201,9 +208,15 @@ pub fn command_from_json(json: &str) -> Result<Command, EngineError> {
         Command::MoveLayer { .. } => &["type", "id", "index"],
         Command::SetLayerVisibility { .. } => &["type", "id", "visible"],
         Command::SetLayerOpacity { .. } => &["type", "id", "opacity"],
-        Command::InsertRasterLayer { .. } => &[
-            "type", "above", "x", "y", "width", "height", "pixels", "name",
-        ],
+        Command::InsertRasterLayer { .. } => {
+            return if insert_raster_fields_ok(fields) {
+                Ok(command)
+            } else {
+                Err(EngineError::InvalidCommand(
+                    "command json has unknown or missing fields".to_string(),
+                ))
+            };
+        }
         Command::PaintStroke {
             tool: StrokeTool::Brush,
             ..
@@ -227,6 +240,25 @@ pub fn command_from_json(json: &str) -> Result<Command, EngineError> {
 
 fn invalid_command(error: serde_json::Error) -> EngineError {
     EngineError::InvalidCommand(error.to_string())
+}
+
+fn default_layer_opacity() -> f32 {
+    1.0
+}
+
+fn layer_opacity_is_opaque(opacity: &f32) -> bool {
+    *opacity == 1.0
+}
+
+/// `opacity` may be omitted. Every other field is required, and unknown fields fail.
+fn insert_raster_fields_ok(fields: &serde_json::Map<String, serde_json::Value>) -> bool {
+    const REQUIRED: &[&str] = &[
+        "type", "above", "x", "y", "width", "height", "pixels", "name",
+    ];
+    REQUIRED.iter().all(|key| fields.contains_key(*key))
+        && fields
+            .keys()
+            .all(|key| REQUIRED.contains(&key.as_str()) || key == "opacity")
 }
 
 /// One revision of a session's document.
@@ -380,8 +412,9 @@ impl Session {
     /// changes. `add_layer`, `duplicate_layer`, and `insert_raster_layer` always
     /// change it. The new id from a duplicate or an inserted raster is the id
     /// that [`Document::layer_ids`] gains. `insert_raster_layer` copies source
-    /// pixels that land on the canvas. The canvas size stays the same, so the
-    /// selection stays. The same visibility, opacity, name, or index returns
+    /// pixels that land on the canvas and sets that layer's opacity in the same
+    /// commit. Omitted opacity is fully opaque. The canvas size stays the same,
+    /// so the selection stays. The same visibility, opacity, name, or index returns
     /// `Ok` and keeps the revision.
     /// [`Opacity::new`] and a move index that does not fit `usize` fail before commit.
     ///
@@ -520,13 +553,18 @@ impl Session {
                 height,
                 pixels,
                 name,
+                opacity,
             } => {
+                let opacity = Opacity::new(opacity)?;
                 let pixels: Vec<Rgba> = pixels
                     .into_iter()
                     .map(|[r, g, b, a]| Rgba { r, g, b, a })
                     .collect();
                 let mut next = self.document().clone();
-                next.insert_raster_layer(above, x, y, width, height, &pixels, &name)?;
+                let id = next.insert_raster_layer(above, x, y, width, height, &pixels, &name)?;
+                if opacity != Opacity::OPAQUE {
+                    next.set_opacity(id, opacity)?;
+                }
                 next
             }
             Command::PaintStroke {
