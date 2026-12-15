@@ -44,8 +44,8 @@ use canvas::Canvas;
 pub(crate) use dialogs::{Discard, Modal};
 use painting::{BrushSettings, Painting};
 pub use platform::{
-    FileEvent, GenerationAvailability, GenerationReply, GenerationRequest, LoadedStudio,
-    PersistReply, PersistResult, Platform, ProjectDestinations, ProjectSave, Reply, StudioStored,
+    FileEvent, GenerationReply, GenerationRequest, LoadedStudio, PersistReply, PersistResult,
+    Platform, ProjectDestinations, ProjectSave, Reply, StudioStored,
 };
 use selection::Selecting;
 
@@ -2099,8 +2099,8 @@ mod tests {
     use std::sync::atomic::AtomicBool;
 
     use super::{
-        Discard, FileEvent, GenerationAvailability, GenerationReply, GenerationRequest, LascauxApp,
-        Modal, Platform, ProjectSave, Reply,
+        Discard, FileEvent, GenerationReply, GenerationRequest, LascauxApp, Modal, Platform,
+        ProjectSave, Reply,
     };
 
     enum Request {
@@ -2130,6 +2130,9 @@ mod tests {
         bind_count: Rc<Cell<u32>>,
         /// When set, the shell reports that generation is unavailable.
         generation_blocked: Rc<Cell<bool>>,
+        /// Empty uses one test provider that accepts a prompt and a reference.
+        providers: Rc<RefCell<Vec<lascaux_generate::ProviderListing>>>,
+        last_route: Rc<RefCell<(String, String)>>,
     }
 
     impl Platform for FakePlatform {
@@ -2163,22 +2166,29 @@ mod tests {
             self.unsaved.set(unsaved);
         }
 
-        fn generation_availability(&self) -> GenerationAvailability {
-            if self.generation_blocked.get() {
-                GenerationAvailability::Unavailable(
-                    "Image generation is not available in this build.",
-                )
-            } else {
-                GenerationAvailability::Available
+        fn generation_providers(&self) -> Vec<lascaux_generate::ProviderListing> {
+            let mut providers = self.providers.borrow().clone();
+            if providers.is_empty() {
+                providers = default_test_providers();
             }
+            if self.generation_blocked.get() {
+                for provider in &mut providers {
+                    provider.unavailable =
+                        Some("Image generation is not available in this build.".to_string());
+                }
+            }
+            providers
         }
 
         fn start_generation(
             &self,
+            provider_id: String,
+            model_id: String,
             request: GenerationRequest,
             _cancel: Arc<AtomicBool>,
             reply: GenerationReply,
         ) {
+            *self.last_route.borrow_mut() = (provider_id.clone(), model_id.clone());
             self.requests
                 .borrow_mut()
                 .push(Request::Generate { request, reply });
@@ -2216,6 +2226,10 @@ mod tests {
             }
         }
 
+        fn generation_route(&self) -> (String, String) {
+            self.last_route.borrow().clone()
+        }
+
         fn generation_count(&self) -> usize {
             self.requests
                 .borrow()
@@ -2234,6 +2248,25 @@ mod tests {
                 _ => panic!("expected an export request"),
             }
         }
+    }
+
+    fn default_test_providers() -> Vec<lascaux_generate::ProviderListing> {
+        use lascaux_generate::{ModelCapabilities, ModelDescriptor, ProviderListing};
+
+        vec![ProviderListing {
+            id: "test".to_string(),
+            name: "Test".to_string(),
+            unavailable: None,
+            models: vec![ModelDescriptor {
+                id: "test-image".to_string(),
+                name: "Test Image".to_string(),
+                capabilities: ModelCapabilities {
+                    text_to_image: true,
+                    image_to_image: true,
+                    max_reference_images: 1,
+                },
+            }],
+        }]
     }
 
     fn app() -> (LascauxApp, FakePlatform) {
@@ -4571,9 +4604,10 @@ mod tests {
         };
         let (request, reply) = begin_generation(&mut app, &platform, "  red   circle ");
         assert!(request.reference_png.is_none());
+        assert_eq!((request.width, request.height), (4, 4));
         assert_eq!(
-            (request.width, request.height),
-            lascaux_generate::output_size(4, 4)
+            platform.generation_route(),
+            ("test".to_string(), "test-image".to_string())
         );
         assert_eq!(platform.generation_count(), 0);
         finish_generation(&mut app, reply, colored_png(1, 1, color));
@@ -5149,6 +5183,78 @@ mod tests {
         );
         assert_eq!(platform.generation_count(), 0);
         assert!(app.session().document().layer_ids().count() > 1);
+    }
+
+    #[test]
+    fn the_panel_follows_the_scripted_provider_capabilities() {
+        use std::sync::Arc;
+
+        use lascaux_generate::{ImageProvider, ProviderRegistry, ScriptedProvider};
+
+        let scripted = Arc::new(ScriptedProvider::contrasting(Ok(Vec::new())));
+        let mut registry = ProviderRegistry::new();
+        registry.register(Arc::clone(&scripted) as Arc<dyn ImageProvider>);
+        let openai = ProviderRegistry::builtin().list().remove(0);
+        let (mut app, platform) = app();
+        *platform.providers.borrow_mut() = registry.list();
+        let models = &platform.providers.borrow()[0].models;
+        assert_ne!(
+            models[0].capabilities, openai.models[0].capabilities,
+            "the scripted models differ from OpenAI"
+        );
+        assert_ne!(models[1].capabilities, openai.models[0].capabilities);
+
+        app.open_generate();
+        app.generate.prompt = "default".to_string();
+        app.submit_generation();
+        assert_eq!(
+            platform.generation_route(),
+            ("scripted".to_string(), "scripted-prompt".to_string())
+        );
+        assert_eq!(
+            (app.generate.provider.as_str(), app.generate.model.as_str()),
+            ("scripted", "scripted-prompt")
+        );
+        let (_request, reply) = platform.take_generation();
+        reply.fail("stop");
+        app.receive_generation();
+
+        app.generate.reference = true;
+        app.generate.prompt = "a circle".to_string();
+        app.submit_generation();
+        assert_eq!(platform.generation_count(), 0);
+        assert!(
+            app.generate.note.contains("does not accept a reference"),
+            "{}",
+            app.generate.note
+        );
+        assert_eq!(app.generate.provider, "scripted");
+
+        app.generate.model = "scripted-edit".to_string();
+        app.generate.reference = false;
+        app.generate.prompt = "edit this".to_string();
+        app.submit_generation();
+        assert_eq!(platform.generation_count(), 0);
+        assert!(
+            app.generate
+                .note
+                .contains("does not generate from a prompt alone"),
+            "{}",
+            app.generate.note
+        );
+
+        app.generate.reference = true;
+        app.submit_generation();
+        assert_eq!(
+            platform.generation_route(),
+            ("scripted".to_string(), "scripted-edit".to_string())
+        );
+        let (request, reply) = platform.take_generation();
+        assert!(request.reference_png.is_some());
+        assert_eq!((request.width, request.height), canvas_size(&app));
+        reply.fail("stop");
+        app.receive_generation();
+        assert_eq!(app.generate.model, "scripted-edit");
     }
 
     #[test]

@@ -6,11 +6,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use lascaux_generate::{ImageProvider, OpenAiProvider};
+use lascaux_generate::{ProviderRegistry, generate_with};
 use lascaux_studio::{DirectoryStore, EncodedStudio, FileAssociation, ResidencyError};
 use lascaux_ui::{
-    DocumentId, FileEvent, GenerationAvailability, GenerationReply, GenerationRequest,
-    LoadedStudio, PersistReply, Platform, ProjectDestinations, ProjectSave, Reply, StudioStored,
+    DocumentId, FileEvent, GenerationReply, GenerationRequest, LoadedStudio, PersistReply,
+    Platform, ProjectDestinations, ProjectSave, Reply, StudioStored,
 };
 use rfd::{AsyncFileDialog, FileHandle};
 
@@ -143,18 +143,10 @@ impl Platform for NativePlatform {
         });
     }
 
-    fn generation_availability(&self) -> GenerationAvailability {
-        if OpenAiProvider::credentials_available() {
-            GenerationAvailability::Available
-        } else {
-            GenerationAvailability::Unavailable(
-                "Set OPENAI_API_KEY to generate images in this window.",
-            )
-        }
-    }
-
     fn start_generation(
         &self,
+        provider_id: String,
+        model_id: String,
         request: GenerationRequest,
         cancel: Arc<AtomicBool>,
         reply: GenerationReply,
@@ -164,19 +156,20 @@ impl Platform for NativePlatform {
                 reply.fail("generation was cancelled");
                 return;
             }
-            let result = match OpenAiProvider::from_env() {
-                Ok(provider) => provider
-                    .generate(&request, &cancel)
-                    .map_err(|error| error.to_string()),
-                Err(error) => Err(error.to_string()),
-            };
+            let result = generate_with(
+                &ProviderRegistry::builtin(),
+                Some(&provider_id),
+                Some(&model_id),
+                &request,
+                &cancel,
+            );
             if cancel.load(Ordering::Relaxed) {
                 reply.fail("generation was cancelled");
                 return;
             }
             match result {
                 Ok(png) => reply.succeed(png),
-                Err(message) => reply.fail(message),
+                Err(error) => reply.fail(error.to_string()),
             }
         });
     }

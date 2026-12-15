@@ -1198,3 +1198,70 @@ fn generate_without_a_key_writes_nothing() {
     assert!(!stderr.contains("sk-"), "{stderr}");
     assert!(!scratch.path().join("out.lascaux").exists());
 }
+
+#[test]
+fn providers_lists_models_and_unknown_names_write_nothing() {
+    let scratch = Scratch::new("providers");
+    write_sample(scratch.path());
+    let listed = Command::new(env!("CARGO_BIN_EXE_lascaux-cli"))
+        .current_dir(scratch.path())
+        .args(["providers"])
+        .env_remove("OPENAI_API_KEY")
+        .output()
+        .unwrap();
+    assert!(
+        listed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&listed.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&listed.stdout);
+    assert!(stdout.contains("openai"), "{stdout}");
+    assert!(stdout.contains("OpenAI"), "{stdout}");
+    assert!(stdout.contains("gpt-image-2.5-flare"), "{stdout}");
+    assert!(stdout.contains("text-to-image"), "{stdout}");
+    assert!(stdout.contains("image-to-image"), "{stdout}");
+    assert!(stdout.contains("references 1"), "{stdout}");
+    assert!(stdout.contains("OPENAI_API_KEY is not set"), "{stdout}");
+    assert!(!stdout.contains("sk-"), "{stdout}");
+
+    let unknown_provider = Command::new(env!("CARGO_BIN_EXE_lascaux-cli"))
+        .current_dir(scratch.path())
+        .args([
+            "generate",
+            "in.png",
+            "--prompt",
+            "a red circle",
+            "--provider",
+            "missing",
+            "-o",
+            "out.lascaux",
+        ])
+        .env_remove("OPENAI_API_KEY")
+        .output()
+        .unwrap();
+    assert!(!unknown_provider.status.success());
+    let stderr = String::from_utf8_lossy(&unknown_provider.stderr);
+    assert!(stderr.contains("unknown provider missing"), "{stderr}");
+    assert!(!scratch.path().join("out.lascaux").exists());
+
+    let unknown_model = Command::new(env!("CARGO_BIN_EXE_lascaux-cli"))
+        .current_dir(scratch.path())
+        .args([
+            "generate",
+            "in.png",
+            "--prompt",
+            "a red circle",
+            "--model",
+            "missing",
+            "-o",
+            "out.lascaux",
+        ])
+        .env_remove("OPENAI_API_KEY")
+        .output()
+        .unwrap();
+    assert!(!unknown_model.status.success());
+    let stderr = String::from_utf8_lossy(&unknown_model.stderr);
+    assert!(stderr.contains("unknown model missing"), "{stderr}");
+    assert!(!stderr.contains("OPENAI_API_KEY"), "{stderr}");
+    assert!(!scratch.path().join("out.lascaux").exists());
+}

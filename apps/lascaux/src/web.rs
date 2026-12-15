@@ -9,8 +9,8 @@ use std::rc::Rc;
 
 use lascaux_studio::{EncodedStudio, FileAssociation, StudioImage};
 use lascaux_ui::{
-    DocumentId, FileEvent, GenerationAvailability, LoadedStudio, PersistReply, Platform,
-    ProjectDestinations, ProjectSave, Reply, StudioStored, WebRunner,
+    DocumentId, FileEvent, LoadedStudio, PersistReply, Platform, ProjectDestinations, ProjectSave,
+    Reply, StudioStored, WebRunner,
 };
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::prelude::wasm_bindgen;
@@ -162,13 +162,6 @@ impl WebPlatform {
 }
 
 impl Platform for WebPlatform {
-    fn generation_availability(&self) -> GenerationAvailability {
-        // The Images API cannot be called from the page without exposing the key.
-        GenerationAvailability::Unavailable(
-            "Image generation runs in the desktop app and the CLI. This browser build does not send the canvas or the prompt to OpenAI.",
-        )
-    }
-
     fn open_file(&self, reply: Reply) {
         pick_file(".png,.lascaux,image/png", reply);
     }

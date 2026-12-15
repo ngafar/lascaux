@@ -1,25 +1,23 @@
 //! OpenAI Images API. Native only. The key is read from the environment and
-//! is not stored on the request.
+//! is not stored on the request. The WebAssembly build lists the same model
+//! and reports that this process cannot call the service.
 
-use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
-use serde_json::{Value, json};
-
-use crate::plan::flare_size_ok;
-use crate::{GenerationRequest, ImageProvider, ProviderError, redact};
+use crate::{GenerationRequest, ImageProvider, ModelCapabilities, ModelDescriptor, ProviderError};
 
 const MODEL: &str = "gpt-image-2.5-flare";
+#[cfg(not(target_arch = "wasm32"))]
 const DEFAULT_BASE: &str = "https://api.openai.com/v1";
-/// `image_url` accepts at most this many characters, including the data-URL prefix.
-const MAX_IMAGE_URL_CHARS: usize = 20_971_520;
-/// Response JSON, including the base64 image, is not read past this many bytes.
-const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 
 pub struct OpenAiProvider {
+    models: Vec<ModelDescriptor>,
+    #[cfg(not(target_arch = "wasm32"))]
+    endpoint: Option<FixedEndpoint>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct FixedEndpoint {
     api_key: String,
     base: String,
     client: reqwest::blocking::Client,
@@ -32,64 +30,88 @@ impl std::fmt::Debug for OpenAiProvider {
 }
 
 impl OpenAiProvider {
-    /// True when `OPENAI_API_KEY` is set to a non-empty value.
-    /// The value is not returned.
-    pub fn credentials_available() -> bool {
-        std::env::var("OPENAI_API_KEY").is_ok_and(|key| !key.is_empty())
+    /// The built-in provider. A native request reads `OPENAI_API_KEY` when it starts.
+    pub fn builtin() -> Self {
+        Self {
+            models: flare_models(),
+            #[cfg(not(target_arch = "wasm32"))]
+            endpoint: None,
+        }
     }
 
-    /// Reads `OPENAI_API_KEY`. An absent or empty value is [`ProviderError::Unavailable`].
-    pub fn from_env() -> Result<Self, ProviderError> {
-        let key = std::env::var("OPENAI_API_KEY").map_err(|_| ProviderError::Unavailable)?;
-        if key.is_empty() {
-            return Err(ProviderError::Unavailable);
+    fn known_model(&self, model: &str) -> Result<(), ProviderError> {
+        if self.models.iter().any(|candidate| candidate.id == model) {
+            Ok(())
+        } else {
+            Err(ProviderError::UnknownModel(model.to_string()))
         }
-        Self::with_endpoint(key, DEFAULT_BASE.to_string())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl OpenAiProvider {
+    /// Reads `OPENAI_API_KEY`. An absent or empty value is unavailable.
+    pub fn from_env() -> Result<Self, ProviderError> {
+        let key = std::env::var("OPENAI_API_KEY").ok();
+        availability_for_key(key.as_deref())?;
+        Self::with_endpoint(key.ok_or_else(missing_key)?, DEFAULT_BASE.to_string())
     }
 
     pub fn with_endpoint(api_key: String, base: String) -> Result<Self, ProviderError> {
-        if api_key.is_empty() {
-            return Err(ProviderError::Unavailable);
-        }
+        availability_for_key(Some(api_key.as_str()))?;
         let client = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(180))
+            .timeout(std::time::Duration::from_secs(180))
             .user_agent("lascaux")
             .build()
             .map_err(|_| ProviderError::Failed("could not start the image client".to_string()))?;
         Ok(Self {
-            api_key,
-            base,
-            client,
+            models: flare_models(),
+            endpoint: Some(FixedEndpoint {
+                api_key,
+                base,
+                client,
+            }),
         })
     }
-}
 
-impl ImageProvider for OpenAiProvider {
-    fn generate(
+    fn connection(&self) -> Result<(reqwest::blocking::Client, String, String), ProviderError> {
+        if let Some(endpoint) = &self.endpoint {
+            return Ok((
+                endpoint.client.clone(),
+                endpoint.api_key.clone(),
+                endpoint.base.clone(),
+            ));
+        }
+        let provider = Self::from_env()?;
+        let endpoint = provider.endpoint.expect("from_env stores an endpoint");
+        Ok((endpoint.client, endpoint.api_key, endpoint.base))
+    }
+
+    fn generate_native(
         &self,
+        model: &str,
         request: &GenerationRequest,
         cancel: &AtomicBool,
     ) -> Result<Vec<u8>, ProviderError> {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(ProviderError::Cancelled);
-        }
-        let (path, body) = request_json(request)?;
-        let url = format!("{}/{}", self.base.trim_end_matches('/'), path);
+        use std::sync::atomic::Ordering;
+
+        let (path, body) = request_json(model, request)?;
+        let (client, api_key, base) = self.connection()?;
+        let url = format!("{}/{}", base.trim_end_matches('/'), path);
         // Cancel is checked around the request. The socket is not aborted, so a
         // request the service has accepted may still be billed.
-        let response = self
-            .client
+        let response = client
             .post(url)
-            .bearer_auth(&self.api_key)
+            .bearer_auth(&api_key)
             .json(&body)
             .send()
-            .map_err(|error| failed(&self.api_key, &error.to_string()))?;
+            .map_err(|error| failed(&api_key, &error.to_string()))?;
         if cancel.load(Ordering::Relaxed) {
             return Err(ProviderError::Cancelled);
         }
         let status = response.status();
         let text = read_body(response).map_err(|error| match error {
-            ProviderError::Failed(message) => failed(&self.api_key, &message),
+            ProviderError::Failed(message) => failed(&api_key, &message),
             other => other,
         })?;
         if cancel.load(Ordering::Relaxed) {
@@ -98,14 +120,97 @@ impl ImageProvider for OpenAiProvider {
         if !status.is_success() {
             let message = error_message(&text)
                 .unwrap_or_else(|| "the image service rejected the request".to_string());
-            return Err(failed(&self.api_key, &message));
+            return Err(failed(&api_key, &message));
         }
         png_from_images_body(&text)
     }
 }
 
+impl ImageProvider for OpenAiProvider {
+    fn id(&self) -> &str {
+        "openai"
+    }
+
+    fn display_name(&self) -> &str {
+        "OpenAI"
+    }
+
+    fn models(&self) -> &[ModelDescriptor] {
+        &self.models
+    }
+
+    fn availability(&self) -> Result<(), ProviderError> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            return Err(browser_blocked());
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if self.endpoint.is_some() {
+                return Ok(());
+            }
+            let key = std::env::var("OPENAI_API_KEY").ok();
+            availability_for_key(key.as_deref())
+        }
+    }
+
+    fn generate(
+        &self,
+        model: &str,
+        request: &GenerationRequest,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<u8>, ProviderError> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(ProviderError::Cancelled);
+        }
+        self.known_model(model)?;
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = request;
+            Err(browser_blocked())
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.generate_native(model, request, cancel)
+        }
+    }
+}
+
+fn flare_models() -> Vec<ModelDescriptor> {
+    vec![ModelDescriptor {
+        id: MODEL.to_string(),
+        name: "GPT Image 2.5 Flare".to_string(),
+        capabilities: ModelCapabilities {
+            text_to_image: true,
+            image_to_image: true,
+            max_reference_images: 1,
+        },
+    }]
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn missing_key() -> ProviderError {
+    ProviderError::Unavailable("OPENAI_API_KEY is not set".to_string())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn availability_for_key(key: Option<&str>) -> Result<(), ProviderError> {
+    match key {
+        Some(key) if !key.is_empty() => Ok(()),
+        _ => Err(missing_key()),
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn browser_blocked() -> ProviderError {
+    ProviderError::Unavailable(
+        "Image generation runs in the desktop app and the CLI. This browser build does not send the canvas or the prompt to OpenAI.".to_string(),
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn failed(secret: &str, message: &str) -> ProviderError {
-    let scrubbed = redact(message, secret);
+    let scrubbed = crate::redact(message, secret);
     if leaks_credential(&scrubbed, secret) {
         return ProviderError::Failed("the image service rejected the credentials".to_string());
     }
@@ -114,6 +219,7 @@ fn failed(secret: &str, message: &str) -> ProviderError {
 
 /// OpenAI's error text can include the start and end of a rejected key.
 /// That text is not shown.
+#[cfg(not(target_arch = "wasm32"))]
 fn leaks_credential(text: &str, secret: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     if lower.contains("api key") || lower.contains("api_key") {
@@ -123,15 +229,24 @@ fn leaks_credential(text: &str, secret: &str) -> bool {
 }
 
 /// Generations for a prompt. Edits when a reference PNG is attached.
-fn request_json(request: &GenerationRequest) -> Result<(&'static str, Value), ProviderError> {
-    if !flare_size_ok(request.width, request.height) {
+///
+/// `request` carries the canvas size. The body uses the flare size for that canvas.
+#[cfg(not(target_arch = "wasm32"))]
+fn request_json(
+    model: &str,
+    request: &GenerationRequest,
+) -> Result<(&'static str, serde_json::Value), ProviderError> {
+    use serde_json::json;
+
+    let (width, height) = output_size(request.width, request.height);
+    if !flare_size_ok(width, height) {
         return Err(ProviderError::Failed(
             "the requested size is not supported by the image service".to_string(),
         ));
     }
-    let size = format!("{}x{}", request.width, request.height);
+    let size = format!("{width}x{height}");
     let mut body = json!({
-        "model": MODEL,
+        "model": model,
         "prompt": request.prompt,
         "n": 1,
         "size": size,
@@ -146,7 +261,13 @@ fn request_json(request: &GenerationRequest) -> Result<(&'static str, Value), Pr
     Ok(("images/edits", body))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn data_url(png: &[u8]) -> Result<String, ProviderError> {
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
+
+    /// `image_url` accepts at most this many characters, including the data-URL prefix.
+    const MAX_IMAGE_URL_CHARS: usize = 20_971_520;
     let encoded = STANDARD.encode(png);
     let url = format!("data:image/png;base64,{encoded}");
     if url.chars().count() > MAX_IMAGE_URL_CHARS {
@@ -157,7 +278,14 @@ fn data_url(png: &[u8]) -> Result<String, ProviderError> {
     Ok(url)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn png_from_images_body(body: &str) -> Result<Vec<u8>, ProviderError> {
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
+    use serde_json::Value;
+
+    /// Response JSON, including the base64 image, is not read past this many bytes.
+    const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
     let value: Value = serde_json::from_str(body).map_err(|_| ProviderError::Malformed)?;
     let Some(b64) = value
         .get("data")
@@ -183,7 +311,11 @@ pub(crate) fn png_from_images_body(body: &str) -> Result<Vec<u8>, ProviderError>
     Ok(bytes)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn read_body(response: reqwest::blocking::Response) -> Result<String, ProviderError> {
+    use std::io::Read;
+
+    const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
     if response
         .content_length()
         .is_some_and(|len| len > MAX_RESPONSE_BYTES as u64)
@@ -205,7 +337,10 @@ fn read_body(response: reqwest::blocking::Response) -> Result<String, ProviderEr
     String::from_utf8(body).map_err(|_| ProviderError::Malformed)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn error_message(body: &str) -> Option<String> {
+    use serde_json::Value;
+
     let value: Value = serde_json::from_str(body).ok()?;
     value
         .get("error")
@@ -216,10 +351,141 @@ fn error_message(body: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Size to request from `gpt-image-2.5-flare` for a canvas of `width` by `height`.
+///
+/// The service requires both sides to be multiples of 16, an aspect ratio from
+/// 1:3 through 3:1, neither side above 3840, and a pixel count from 655_360
+/// through 8_294_400. The canvas aspect is clamped into that ratio. Among the
+/// sizes that follow it, this picks the closest aspect, then the area closest
+/// to the canvas area after that area is clamped into the same pixel range.
+/// A small canvas scales up. A large canvas scales down. The returned image is
+/// resampled onto the canvas later, so this size is only the request.
+#[cfg(not(target_arch = "wasm32"))]
+fn output_size(width: u32, height: u32) -> (u32, u32) {
+    let width = u64::from(width.max(1));
+    let height = u64::from(height.max(1));
+    let (ratio_w, ratio_h) = clamped_ratio(width, height);
+    let target_area = width.saturating_mul(height).clamp(MIN_PIXELS, MAX_PIXELS);
+    let mut best: Option<SizeChoice> = None;
+    let mut edge = 16u64;
+    while edge <= MAX_EDGE {
+        for long_is_width in [true, false] {
+            let (long_ratio, short_ratio) = if long_is_width {
+                (ratio_w, ratio_h)
+            } else {
+                (ratio_h, ratio_w)
+            };
+            if long_ratio == 0 {
+                continue;
+            }
+            let short = nearest_multiple_of_16(edge * short_ratio / long_ratio);
+            let (sized_width, sized_height) = if long_is_width {
+                (edge, short)
+            } else {
+                (short, edge)
+            };
+            if !flare_size(sized_width, sized_height) {
+                continue;
+            }
+            if (sized_width >= sized_height) != (ratio_w >= ratio_h) && sized_width != sized_height
+            {
+                continue;
+            }
+            let aspect_error = (u128::from(sized_width) * u128::from(ratio_h))
+                .abs_diff(u128::from(sized_height) * u128::from(ratio_w));
+            let area = sized_width * sized_height;
+            let choice = SizeChoice {
+                width: sized_width,
+                height: sized_height,
+                aspect_error,
+                area_error: area.abs_diff(target_area),
+            };
+            best = Some(match best {
+                Some(current) if !choice.better_than(&current) => current,
+                _ => choice,
+            });
+        }
+        edge += 16;
+    }
+    let best = best.expect("gpt-image-2.5-flare has a legal size");
+    (best.width as u32, best.height as u32)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+const MIN_PIXELS: u64 = 655_360;
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_PIXELS: u64 = 8_294_400;
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_EDGE: u64 = 3840;
+
+#[cfg(not(target_arch = "wasm32"))]
+struct SizeChoice {
+    width: u64,
+    height: u64,
+    aspect_error: u128,
+    area_error: u64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SizeChoice {
+    fn better_than(&self, other: &Self) -> bool {
+        (
+            self.aspect_error,
+            self.area_error,
+            self.width * self.height,
+            self.width,
+        ) < (
+            other.aspect_error,
+            other.area_error,
+            other.width * other.height,
+            other.width,
+        )
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn clamped_ratio(width: u64, height: u64) -> (u64, u64) {
+    if width > height.saturating_mul(3) {
+        (height.saturating_mul(3), height)
+    } else if height > width.saturating_mul(3) {
+        (width, width.saturating_mul(3))
+    } else {
+        (width, height)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn nearest_multiple_of_16(value: u64) -> u64 {
+    (value.saturating_add(8) / 16 * 16).clamp(16, MAX_EDGE)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn flare_size_ok(width: u32, height: u32) -> bool {
+    flare_size(u64::from(width), u64::from(height))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn flare_size(width: u64, height: u64) -> bool {
+    width > 0
+        && height > 0
+        && width.is_multiple_of(16)
+        && height.is_multiple_of(16)
+        && width <= MAX_EDGE
+        && height <= MAX_EDGE
+        && width <= height.saturating_mul(3)
+        && height <= width.saturating_mul(3)
+        && {
+            let area = width.saturating_mul(height);
+            (MIN_PIXELS..=MAX_PIXELS).contains(&area)
+        }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::AtomicBool;
 
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
     use lascaux_core::{Document, Rgba, png_bytes};
 
     use super::*;
@@ -242,6 +508,54 @@ mod tests {
             )
             .unwrap();
         png_bytes(&document).unwrap()
+    }
+
+    #[test]
+    fn a_missing_or_empty_key_is_unavailable_and_a_key_is_not() {
+        assert_eq!(
+            availability_for_key(None).unwrap_err().to_string(),
+            "OPENAI_API_KEY is not set"
+        );
+        assert_eq!(
+            availability_for_key(Some("")).unwrap_err().to_string(),
+            "OPENAI_API_KEY is not set"
+        );
+        assert!(availability_for_key(Some("present")).is_ok());
+    }
+
+    #[test]
+    fn output_size_matches_flare_limits() {
+        assert_eq!(output_size(4, 4), (816, 816));
+        assert_eq!(output_size(704, 704), (816, 816));
+        assert_eq!(output_size(1024, 1024), (1024, 1024));
+        assert_eq!(output_size(4000, 4000), (2880, 2880));
+        assert_eq!(output_size(2000, 1000), (1984, 992));
+        assert_eq!(output_size(1000, 2000), (992, 1984));
+        assert_eq!(output_size(1024, 512), (1152, 576));
+        assert_eq!(output_size(100, 3000), (480, 1440));
+        assert_eq!(output_size(3000, 100), (1440, 480));
+        for (width, height) in [
+            (1, 1),
+            (4, 4),
+            (704, 704),
+            (816, 816),
+            (1024, 1024),
+            (1024, 512),
+            (2000, 1000),
+            (1000, 2000),
+            (100, 3000),
+            (3000, 100),
+            (4000, 4000),
+            (640, 480),
+            (8000, 100),
+            (100, 8000),
+        ] {
+            let (sized_width, sized_height) = output_size(width, height);
+            assert!(
+                flare_size(u64::from(sized_width), u64::from(sized_height)),
+                "{width}x{height} -> {sized_width}x{sized_height}"
+            );
+        }
     }
 
     #[test]
@@ -270,31 +584,40 @@ mod tests {
             width: 1024,
             height: 1024,
         };
-        let (path, body) = request_json(&prompt).unwrap();
+        let (path, body) = request_json(MODEL, &prompt).unwrap();
         assert_eq!(path, "images/generations");
         let text = body.to_string();
         assert!(!text.contains(secret));
         assert_eq!(body["model"], MODEL);
         assert_eq!(body["output_format"], "png");
+        assert_eq!(body["size"], "1024x1024");
         assert!(body.get("images").is_none());
 
         let with_reference = GenerationRequest {
             reference_png: Some(tiny_png()),
             ..prompt
         };
-        let (path, body) = request_json(&with_reference).unwrap();
+        let (path, body) = request_json(MODEL, &with_reference).unwrap();
         assert_eq!(path, "images/edits");
         let url = body["images"][0]["image_url"].as_str().unwrap();
         assert!(url.starts_with("data:image/png;base64,"));
         assert!(!body.to_string().contains(secret));
 
-        let illegal = GenerationRequest {
+        let canvas = GenerationRequest {
             prompt: "a red circle".to_string(),
             reference_png: None,
+            width: 4,
+            height: 4,
+        };
+        let (_path, body) = request_json(MODEL, &canvas).unwrap();
+        assert_eq!(body["size"], "816x816");
+        let odd = GenerationRequest {
             width: 704,
             height: 704,
+            ..canvas
         };
-        assert!(request_json(&illegal).is_err());
+        let (_path, body) = request_json(MODEL, &odd).unwrap();
+        assert_eq!(body["size"], "816x816");
     }
 
     #[test]
@@ -310,11 +633,18 @@ mod tests {
             height: 1024,
         };
         let cancelled = provider
-            .generate(&request, &AtomicBool::new(true))
+            .generate(MODEL, &request, &AtomicBool::new(true))
             .unwrap_err();
         assert_eq!(cancelled, ProviderError::Cancelled);
+        let unknown = provider
+            .generate("not-a-model", &request, &AtomicBool::new(false))
+            .unwrap_err();
+        assert_eq!(
+            unknown,
+            ProviderError::UnknownModel("not-a-model".to_string())
+        );
         let refused = provider
-            .generate(&request, &AtomicBool::new(false))
+            .generate(MODEL, &request, &AtomicBool::new(false))
             .unwrap_err();
         let text = refused.to_string();
         assert!(!text.contains(secret), "{text}");
@@ -357,10 +687,12 @@ mod tests {
             height: 1024,
         };
         let returned = provider
-            .generate(&request, &AtomicBool::new(false))
+            .generate(MODEL, &request, &AtomicBool::new(false))
             .unwrap();
         assert_eq!(returned, png);
-        let recorded = requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        let recorded = requests
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
         let (headers, payload) = split_request(&recorded);
         assert!(headers.contains("POST /v1/images/generations"), "{headers}");
         assert!(
@@ -380,10 +712,12 @@ mod tests {
             ..request
         };
         let returned = provider
-            .generate(&request, &AtomicBool::new(false))
+            .generate(MODEL, &request, &AtomicBool::new(false))
             .unwrap();
         assert_eq!(returned, png);
-        let recorded = requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        let recorded = requests
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
         let (headers, payload) = split_request(&recorded);
         assert!(headers.contains("POST /v1/images/edits"), "{headers}");
         assert!(payload.contains("data:image/png;base64,"));
@@ -403,7 +737,7 @@ mod tests {
             height: 1024,
         };
         let error = provider
-            .generate(&request, &AtomicBool::new(false))
+            .generate(MODEL, &request, &AtomicBool::new(false))
             .unwrap_err()
             .to_string();
         assert_eq!(error, "the image service rejected the credentials");
@@ -412,7 +746,7 @@ mod tests {
         let (base, _requests) = exchange(200, "x", Some(40_000_000));
         let provider = OpenAiProvider::with_endpoint(secret.to_string(), base).unwrap();
         let error = provider
-            .generate(&request, &AtomicBool::new(false))
+            .generate(MODEL, &request, &AtomicBool::new(false))
             .unwrap_err()
             .to_string();
         assert!(error.contains("too large"), "{error}");
@@ -430,6 +764,7 @@ mod tests {
     ) -> (String, std::sync::mpsc::Receiver<String>) {
         use std::io::{Read, Write};
         use std::net::TcpListener;
+        use std::time::Duration;
 
         let (sender, receiver) = std::sync::mpsc::channel();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
