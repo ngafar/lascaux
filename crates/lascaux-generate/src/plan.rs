@@ -118,28 +118,51 @@ pub fn capture_coverage(selection: &Selection) -> Result<CapturedCoverage, Captu
     }
 }
 
+/// Label and emptiness of the selection the artist sees, from one scan.
+///
+/// An empty active selection still reads as the current selection. `empty` is
+/// what disables Generate. Inactive and a mask of all 255 are the whole canvas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveCoverage {
+    pub label: &'static str,
+    pub empty: bool,
+}
+
+/// Classifies `selection` in one pass over its samples.
+pub fn live_coverage(selection: &Selection) -> LiveCoverage {
+    match selection {
+        Selection::Inactive => LiveCoverage {
+            label: GenerationScope::EntireCanvas.label(),
+            empty: false,
+        },
+        Selection::Active(mask) => match coverage_extent(mask.samples()) {
+            CoverageExtent::Full => LiveCoverage {
+                label: GenerationScope::EntireCanvas.label(),
+                empty: false,
+            },
+            CoverageExtent::Empty => LiveCoverage {
+                label: GenerationScope::CurrentSelection.label(),
+                empty: true,
+            },
+            CoverageExtent::Partial => LiveCoverage {
+                label: GenerationScope::CurrentSelection.label(),
+                empty: false,
+            },
+        },
+    }
+}
+
 /// Scope label for the selection the artist sees before a request starts.
 ///
 /// An empty active selection still reads as the current selection. The panel
 /// uses that to explain why Generate is disabled.
 pub fn scope_label_for(selection: &Selection) -> &'static str {
-    match selection {
-        Selection::Inactive => GenerationScope::EntireCanvas.label(),
-        Selection::Active(mask) => match coverage_extent(mask.samples()) {
-            CoverageExtent::Full => GenerationScope::EntireCanvas.label(),
-            CoverageExtent::Empty | CoverageExtent::Partial => {
-                GenerationScope::CurrentSelection.label()
-            }
-        },
-    }
+    live_coverage(selection).label
 }
 
 /// An active mask whose samples are all 0. Inactive is not empty.
 pub fn active_selection_is_empty(selection: &Selection) -> bool {
-    match selection {
-        Selection::Inactive => false,
-        Selection::Active(mask) => coverage_extent(mask.samples()) == CoverageExtent::Empty,
-    }
+    live_coverage(selection).empty
 }
 
 /// Scales each generated alpha by 8-bit coverage, once.
@@ -446,6 +469,20 @@ mod tests {
         );
         assert!(active_selection_is_empty(&selected));
         assert_eq!(scope_label_for(&selected), "Current selection");
+        assert_eq!(
+            live_coverage(&selected),
+            LiveCoverage {
+                label: "Current selection",
+                empty: true,
+            }
+        );
+        assert_eq!(
+            live_coverage(&Selection::Inactive),
+            LiveCoverage {
+                label: "Entire canvas",
+                empty: false,
+            }
+        );
     }
 
     #[test]

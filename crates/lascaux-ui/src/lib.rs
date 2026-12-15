@@ -5811,6 +5811,73 @@ mod tests {
     }
 
     #[test]
+    fn live_coverage_is_classified_once_per_mask_and_the_empty_warning_waits() {
+        let (mut app, platform) = app();
+        app.open_generate();
+        app.execute(Command::SelectRectangle {
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 4,
+            mode: SelectionMode::Replace,
+        });
+        let (label, empty) = app.panel_scope();
+        assert_eq!(label, "Current selection");
+        assert!(!empty);
+        let allocation = app.cached_live_allocation().expect("the mask is cached");
+        assert_eq!(allocation, active_mask(&app).allocation());
+        let (label, empty) = app.panel_scope();
+        assert_eq!((label, empty), ("Current selection", false));
+        assert_eq!(app.cached_live_allocation(), Some(allocation));
+
+        let (_request, reply) = begin_generation(&mut app, &platform, "wing");
+        app.execute(Command::SelectRectangle {
+            x: 100,
+            y: 100,
+            width: 2,
+            height: 2,
+            mode: SelectionMode::Replace,
+        });
+        let (label, empty) = app.panel_scope();
+        assert_eq!((label, empty), ("Current selection", false));
+        let _ = frame_text(&mut app);
+        let pending = frame_text(&mut app);
+        assert!(pending.contains("Current selection"), "{pending}");
+        assert!(!pending.contains("The selection is empty."), "{pending}");
+        finish_generation(
+            &mut app,
+            reply,
+            colored_png(
+                1,
+                1,
+                Rgba {
+                    r: 200,
+                    g: 10,
+                    b: 10,
+                    a: 255,
+                },
+            ),
+        );
+        let _ = frame_text(&mut app);
+        let preview = frame_text(&mut app);
+        assert!(preview.contains("Current selection"), "{preview}");
+        assert!(!preview.contains("The selection is empty."), "{preview}");
+        assert!(preview.contains("Apply as Layer"), "{preview}");
+
+        app.discard_preview();
+        let (label, empty) = app.panel_scope();
+        assert_eq!((label, empty), ("Current selection", true));
+        assert_ne!(app.cached_live_allocation(), Some(allocation));
+        assert_eq!(
+            app.cached_live_allocation(),
+            Some(active_mask(&app).allocation())
+        );
+        let _ = frame_text(&mut app);
+        let idle = frame_text(&mut app);
+        assert!(idle.contains("The selection is empty."), "{idle}");
+    }
+
+    #[test]
     fn the_panel_follows_the_scripted_provider_capabilities() {
         use std::sync::Arc;
 

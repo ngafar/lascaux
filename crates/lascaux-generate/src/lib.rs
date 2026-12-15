@@ -16,9 +16,9 @@ mod registry;
 pub use gemini::GeminiProvider;
 pub use openai::OpenAiProvider;
 pub use plan::{
-    CaptureError, CapturedCoverage, DocumentEpoch, GenerationScope, PlanError, PlannedRaster,
-    SkipReason, active_selection_is_empty, apply_coverage, capture_coverage,
-    layer_name_from_prompt, plan_raster, scope_label_for, target_still_valid,
+    CaptureError, CapturedCoverage, DocumentEpoch, GenerationScope, LiveCoverage, PlanError,
+    PlannedRaster, SkipReason, active_selection_is_empty, apply_coverage, capture_coverage,
+    layer_name_from_prompt, live_coverage, plan_raster, scope_label_for, target_still_valid,
 };
 pub use registry::{ProviderListing, ProviderRegistry, check_request, generate_with};
 

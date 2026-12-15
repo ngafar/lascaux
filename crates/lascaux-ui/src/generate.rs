@@ -10,11 +10,13 @@ use std::mem::replace;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use lascaux_engine::{Command, CoverageMask, LayerId, png_bytes};
+use lascaux_engine::{Command, CoverageMask, LayerId, Selection, png_bytes};
+#[cfg(test)]
+use lascaux_generate::active_selection_is_empty;
 use lascaux_generate::{
     CaptureError, GenerationRequest, GenerationScope, ModelDescriptor, PlanError, ProviderListing,
-    SkipReason, active_selection_is_empty, apply_coverage, capture_coverage, check_request,
-    layer_name_from_prompt, plan_raster, scope_label_for,
+    SkipReason, apply_coverage, capture_coverage, check_request, layer_name_from_prompt,
+    live_coverage, plan_raster, scope_label_for,
 };
 use lascaux_studio::DocumentId;
 
@@ -32,6 +34,14 @@ pub(crate) struct GenerateUi {
     pub(crate) model: String,
     pub(crate) note: String,
     activity: Activity,
+    /// Live selection classified once per shared mask allocation.
+    coverage: Option<LiveCoverageCache>,
+}
+
+struct LiveCoverageCache {
+    mask: CoverageMask,
+    label: &'static str,
+    empty: bool,
 }
 
 enum Activity {
@@ -145,6 +155,7 @@ impl GenerateUi {
             model: String::new(),
             note: String::new(),
             activity: Activity::Idle,
+            coverage: None,
         }
     }
 
@@ -191,8 +202,56 @@ impl LascauxApp {
     }
 
     /// An empty active selection cannot start a provider request.
+    #[cfg(test)]
     pub(crate) fn selection_blocks_generation(&self) -> bool {
         self.document_id.is_some() && active_selection_is_empty(self.session().selection())
+    }
+
+    /// Scope label and whether the empty-selection warning should show.
+    ///
+    /// The live mask is classified once and reused until its allocation
+    /// changes. The warning is only for an idle panel, where Generate can
+    /// start a request. A preview keeps the captured scope, so an empty
+    /// selection made later does not call that preview invalid.
+    pub(crate) fn panel_scope(&mut self) -> (&'static str, bool) {
+        let (label, empty) = self.cached_live_coverage();
+        if matches!(self.generate.activity, Activity::Idle) {
+            (label, empty)
+        } else {
+            (self.generation_scope_label(), false)
+        }
+    }
+
+    fn cached_live_coverage(&mut self) -> (&'static str, bool) {
+        if self.document_id.is_none() {
+            self.generate.coverage = None;
+            return (GenerationScope::EntireCanvas.label(), false);
+        }
+        let selection = self.session().selection().clone();
+        let Selection::Active(mask) = &selection else {
+            self.generate.coverage = None;
+            return (GenerationScope::EntireCanvas.label(), false);
+        };
+        if let Some(cached) = &self.generate.coverage
+            && cached.mask.shares_allocation(mask)
+        {
+            return (cached.label, cached.empty);
+        }
+        let live = live_coverage(&selection);
+        self.generate.coverage = Some(LiveCoverageCache {
+            mask: mask.clone(),
+            label: live.label,
+            empty: live.empty,
+        });
+        (live.label, live.empty)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_live_allocation(&self) -> Option<usize> {
+        self.generate
+            .coverage
+            .as_ref()
+            .map(|cached| cached.mask.allocation())
     }
 
     /// Allocation of a mask still waiting to be applied, when it shares the selection.
@@ -888,8 +947,7 @@ pub(crate) fn show(app: &mut LascauxApp, ctx: &egui::Context) {
     let mut shown_reference =
         effective_reference(app.generate.reference, allows_prompt, allows_reference);
     let review = app.preview_review(ctx);
-    let scope_label = app.generation_scope_label();
-    let selection_empty = app.selection_blocks_generation();
+    let (scope_label, selection_empty) = app.panel_scope();
     let mut shown_preview = review.as_ref().is_some_and(|review| review.visible);
     let mut opacity_percent = review
         .as_ref()
