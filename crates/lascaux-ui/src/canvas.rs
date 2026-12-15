@@ -605,6 +605,14 @@ impl Canvas {
         key: OverlayKey,
         options: egui::TextureOptions,
     ) -> Option<egui::TextureId> {
+        // A live stroke changes pixels without a new document revision, so that
+        // frame always composites. A still preview reuses the texture.
+        if !key.stroke
+            && let Some(cached) = &self.generation_overlay
+            && cached.key == key
+        {
+            return Some(cached.handle.id());
+        }
         let bytes = source
             .composite_with_insert(insert.above, insert.pixels.as_slice(), insert.opacity)
             .ok()?;
@@ -613,9 +621,6 @@ impl Canvas {
             &bytes,
         );
         if let Some(cached) = &mut self.generation_overlay {
-            if cached.key == key && !key.stroke {
-                return Some(cached.handle.id());
-            }
             cached.handle.set(image, options);
             cached.key = key;
             return Some(cached.handle.id());

@@ -634,14 +634,20 @@ impl LascauxApp {
             return None;
         };
         if preview.texture.is_none() {
-            let mut bytes = Vec::with_capacity(preview.pixels.len() * 4);
-            for pixel in preview.pixels.iter() {
+            let limit =
+                u32::try_from(ctx.input(|input| input.max_texture_side)).unwrap_or(u32::MAX);
+            let (width, height, pixels) = thumbnail_pixels(
+                preview.pixels.as_slice(),
+                preview.width,
+                preview.height,
+                limit.min(THUMBNAIL_MAX_SIDE),
+            );
+            let mut bytes = Vec::with_capacity(pixels.len() * 4);
+            for pixel in &pixels {
                 bytes.extend_from_slice(pixel);
             }
-            let image = egui::ColorImage::from_rgba_unmultiplied(
-                [preview.width as usize, preview.height as usize],
-                &bytes,
-            );
+            let image =
+                egui::ColorImage::from_rgba_unmultiplied([width as usize, height as usize], &bytes);
             preview.texture = Some(ctx.load_texture(
                 "lascaux-generation-preview",
                 image,
@@ -741,6 +747,45 @@ fn effective_reference(preference: bool, allows_prompt: bool, allows_reference: 
     } else {
         preference
     }
+}
+
+/// Longest side of the panel thumbnail. The canvas overlay stays full resolution.
+const THUMBNAIL_MAX_SIDE: u32 = 512;
+
+/// Nearest-neighbor thumbnail. Both sides stay within `limit`, and a small image is kept.
+fn thumbnail_pixels(
+    pixels: &[[u8; 4]],
+    width: u32,
+    height: u32,
+    limit: u32,
+) -> (u32, u32, Vec<[u8; 4]>) {
+    let (dst_width, dst_height) = thumbnail_size(width, height, limit);
+    if dst_width == width && dst_height == height {
+        return (dst_width, dst_height, pixels.to_vec());
+    }
+    let mut dst = Vec::with_capacity(dst_width as usize * dst_height as usize);
+    for y in 0..dst_height {
+        let src_y = (u64::from(y) * u64::from(height) / u64::from(dst_height)) as u32;
+        let row = src_y as usize * width as usize;
+        for x in 0..dst_width {
+            let src_x = (u64::from(x) * u64::from(width) / u64::from(dst_width)) as u32;
+            dst.push(pixels[row + src_x as usize]);
+        }
+    }
+    (dst_width, dst_height, dst)
+}
+
+fn thumbnail_size(width: u32, height: u32, limit: u32) -> (u32, u32) {
+    let limit = limit.max(1);
+    let width = width.max(1);
+    let height = height.max(1);
+    let long = width.max(height);
+    if long <= limit {
+        return (width, height);
+    }
+    let dst_width = (u64::from(width) * u64::from(limit) / u64::from(long)).max(1) as u32;
+    let dst_height = (u64::from(height) * u64::from(limit) / u64::from(long)).max(1) as u32;
+    (dst_width.min(limit), dst_height.min(limit))
 }
 
 fn plan_message(error: PlanError) -> &'static str {
@@ -851,7 +896,7 @@ pub(crate) fn show(app: &mut LascauxApp, ctx: &egui::Context) {
             });
             ui.horizontal(|ui| {
                 if ui
-                    .add_enabled(!busy, egui::Button::new("Generate"))
+                    .add_enabled(inputs_ready && !busy, egui::Button::new("Generate"))
                     .clicked()
                 {
                     submit = true;
@@ -921,5 +966,36 @@ pub(crate) fn show(app: &mut LascauxApp, ctx: &egui::Context) {
     }
     if submit {
         app.submit_generation();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{thumbnail_pixels, thumbnail_size};
+
+    #[test]
+    fn thumbnail_keeps_a_small_image_and_bounds_the_long_side() {
+        let pixels = vec![
+            [1, 2, 3, 4],
+            [5, 6, 7, 8],
+            [9, 10, 11, 12],
+            [13, 14, 15, 16],
+        ];
+        assert_eq!(thumbnail_size(2, 2, 512), (2, 2));
+        let (width, height, out) = thumbnail_pixels(&pixels, 2, 2, 512);
+        assert_eq!((width, height), (2, 2));
+        assert_eq!(out, pixels);
+
+        assert_eq!(thumbnail_size(3000, 1000, 512), (512, 170));
+        assert_eq!(thumbnail_size(1000, 3000, 512), (170, 512));
+        assert_eq!(thumbnail_size(8000, 8000, 256), (256, 256));
+
+        let mut wide = vec![[0, 0, 0, 255]; 8 * 2];
+        wide[0] = [1, 0, 0, 255];
+        wide[6] = [0, 0, 9, 255];
+        let (width, height, out) = thumbnail_pixels(&wide, 8, 2, 4);
+        assert_eq!((width, height), (4, 1));
+        assert_eq!(out[0], [1, 0, 0, 255]);
+        assert_eq!(out[3], [0, 0, 9, 255]);
     }
 }

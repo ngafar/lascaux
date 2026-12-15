@@ -5633,14 +5633,20 @@ mod tests {
     }
 
     fn label_center(app: &mut LascauxApp, label: &str) -> egui::Pos2 {
+        label_centers(app, label)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| panic!("the Generate panel did not paint {label}"))
+    }
+
+    fn label_centers(app: &mut LascauxApp, label: &str) -> Vec<egui::Pos2> {
         let output = run_frame(app);
-        let pos = output
-            .shapes
-            .iter()
-            .find_map(|clipped| text_center(&clipped.shape, label))
-            .unwrap_or_else(|| panic!("the Generate panel did not paint {label}"));
+        let mut centers = Vec::new();
+        for clipped in &output.shapes {
+            collect_text_centers(&clipped.shape, label, &mut centers);
+        }
         output.drop_without_applying_deltas();
-        pos
+        centers
     }
 
     fn frame_text(app: &mut LascauxApp) -> String {
@@ -5662,13 +5668,17 @@ mod tests {
         ctx.run_ui(input, |ui| app.show(ui))
     }
 
-    fn text_center(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+    fn collect_text_centers(shape: &egui::Shape, label: &str, centers: &mut Vec<egui::Pos2>) {
         match shape {
             egui::Shape::Text(text) if text.galley.text() == label => {
-                Some(text.visual_bounding_rect().center())
+                centers.push(text.visual_bounding_rect().center());
             }
-            egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| text_center(shape, label)),
-            _ => None,
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_text_centers(shape, label, centers);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -5679,6 +5689,16 @@ mod tests {
         app.open_generate();
         app.generate.prompt = "a circle".to_string();
         frame_uploads(&mut app);
+        let generate = *label_centers(&mut app, "Generate")
+            .iter()
+            .max_by(|left, right| left.y.total_cmp(&right.y))
+            .expect("the Generate button is painted");
+        click(&mut app, generate, egui::Modifiers::NONE);
+        assert_eq!(platform.generation_count(), 0);
+        assert_eq!(
+            app.generate.note, "",
+            "Generate stays disabled while the provider cannot run"
+        );
         app.submit_generation();
         assert_eq!(platform.generation_count(), 0);
         assert!(app.status().contains("not available"));
