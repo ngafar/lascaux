@@ -133,9 +133,16 @@ impl LascauxApp {
             let document = self.session().document();
             (document.width(), document.height())
         };
+        // The checkbox remembers what the artist asked for. A model that cannot
+        // use a reference, or that cannot run without one, adjusts this request only.
+        let send_reference = effective_reference(
+            self.generate.reference,
+            model_allows_prompt(model),
+            model_allows_reference(model),
+        );
         let probe = GenerationRequest {
             prompt: prompt.clone(),
-            reference_png: self.generate.reference.then(Vec::new),
+            reference_png: send_reference.then(Vec::new),
             width,
             height,
         };
@@ -143,7 +150,7 @@ impl LascauxApp {
             self.reject_generation(&error.to_string());
             return;
         }
-        let reference_png = if self.generate.reference {
+        let reference_png = if send_reference {
             match png_bytes(self.session().document()) {
                 Ok(bytes) => Some(bytes),
                 Err(error) => {
@@ -427,6 +434,19 @@ fn model_allows_reference(model: &ModelDescriptor) -> bool {
     model.capabilities.image_to_image && model.capabilities.max_reference_images >= 1
 }
 
+/// The request's reference flag. `preference` is what the artist last chose on
+/// a model that can do either. A text-only model never sends the canvas. An
+/// edit-only model always does. Neither case changes `preference`.
+fn effective_reference(preference: bool, allows_prompt: bool, allows_reference: bool) -> bool {
+    if !allows_reference {
+        false
+    } else if !allows_prompt {
+        true
+    } else {
+        preference
+    }
+}
+
 fn plan_message(error: PlanError) -> &'static str {
     match error {
         PlanError::EmptyPrompt => "Enter a prompt.",
@@ -442,10 +462,9 @@ pub(crate) fn show(app: &mut LascauxApp, ctx: &egui::Context) {
     }
     let mut open = app.generate.open;
     let mut prompt = app.generate.prompt.clone();
-    let mut reference = app.generate.reference;
     let mut provider_id = app.generate.provider.clone();
     let mut model_id = app.generate.model.clone();
-    let pending = app.generate.is_busy();
+    let busy = app.generate.is_busy();
     let waiting = app.generate.is_pending();
     let note = app.generate.note.clone();
     let catalog = app.platform.generation_providers();
@@ -457,11 +476,9 @@ pub(crate) fn show(app: &mut LascauxApp, ctx: &egui::Context) {
         .and_then(|provider| provider.unavailable.clone());
     let allows_prompt = selected.is_some_and(model_allows_prompt);
     let allows_reference = selected.is_some_and(model_allows_reference);
-    if !allows_reference {
-        reference = false;
-    } else if !allows_prompt {
-        reference = true;
-    }
+    let can_choose_reference = allows_prompt && allows_reference;
+    let mut shown_reference =
+        effective_reference(app.generate.reference, allows_prompt, allows_reference);
     let mut submit = false;
     let mut cancel = false;
     egui::Window::new("Generate")
@@ -474,67 +491,67 @@ pub(crate) fn show(app: &mut LascauxApp, ctx: &egui::Context) {
             if catalog.is_empty() {
                 ui.label("Image generation is not available in this build.");
             } else {
-                let provider_before = provider_id.clone();
-                ui.label("Provider");
-                egui::ComboBox::from_id_salt("lascaux-generate-provider")
-                    .selected_text(provider_label(&catalog, &provider_id))
-                    .show_ui(ui, |ui| {
-                        for provider in &catalog {
-                            ui.selectable_value(
-                                &mut provider_id,
-                                provider.id.clone(),
-                                provider.name.clone(),
-                            );
-                        }
-                    });
-                if provider_id != provider_before {
-                    model_id.clear();
-                    align_selection(&mut provider_id, &mut model_id, &catalog);
-                }
-                ui.label("Model");
-                egui::ComboBox::from_id_salt("lascaux-generate-model")
-                    .selected_text(model_label(&catalog, &provider_id, &model_id))
-                    .show_ui(ui, |ui| {
-                        if let Some(provider) =
-                            catalog.iter().find(|provider| provider.id == provider_id)
-                        {
-                            for model in &provider.models {
+                ui.add_enabled_ui(!busy, |ui| {
+                    let provider_before = provider_id.clone();
+                    ui.label("Provider");
+                    egui::ComboBox::from_id_salt("lascaux-generate-provider")
+                        .selected_text(provider_label(&catalog, &provider_id))
+                        .show_ui(ui, |ui| {
+                            for provider in &catalog {
                                 ui.selectable_value(
-                                    &mut model_id,
-                                    model.id.clone(),
-                                    model.name.clone(),
+                                    &mut provider_id,
+                                    provider.id.clone(),
+                                    provider.name.clone(),
                                 );
                             }
-                        }
-                    });
+                        });
+                    if provider_id != provider_before {
+                        model_id.clear();
+                        align_selection(&mut provider_id, &mut model_id, &catalog);
+                    }
+                    ui.label("Model");
+                    egui::ComboBox::from_id_salt("lascaux-generate-model")
+                        .selected_text(model_label(&catalog, &provider_id, &model_id))
+                        .show_ui(ui, |ui| {
+                            if let Some(provider) =
+                                catalog.iter().find(|provider| provider.id == provider_id)
+                            {
+                                for model in &provider.models {
+                                    ui.selectable_value(
+                                        &mut model_id,
+                                        model.id.clone(),
+                                        model.name.clone(),
+                                    );
+                                }
+                            }
+                        });
+                });
             }
             if let Some(message) = &unavailable {
                 ui.label(message);
             }
             ui.label("Prompt");
-            ui.add_enabled_ui(unavailable.is_none() && !catalog.is_empty(), |ui| {
+            let inputs_ready = unavailable.is_none() && !catalog.is_empty();
+            ui.add_enabled_ui(inputs_ready, |ui| {
                 ui.add(
                     egui::TextEdit::multiline(&mut prompt)
                         .desired_rows(3)
                         .hint_text("Describe the image"),
                 );
-                ui.add_enabled_ui(allows_reference && allows_prompt, |ui| {
-                    ui.checkbox(&mut reference, "Use current canvas as reference");
+                ui.add_enabled_ui(can_choose_reference, |ui| {
+                    ui.checkbox(&mut shown_reference, "Use current canvas as reference");
                 });
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(!pending, egui::Button::new("Generate"))
-                        .clicked()
-                    {
-                        submit = true;
-                    }
-                    if ui
-                        .add_enabled(pending, egui::Button::new("Cancel"))
-                        .clicked()
-                    {
-                        cancel = true;
-                    }
-                });
+            });
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(inputs_ready && !busy, egui::Button::new("Generate"))
+                    .clicked()
+                {
+                    submit = true;
+                }
+                if ui.add_enabled(busy, egui::Button::new("Cancel")).clicked() {
+                    cancel = true;
+                }
             });
             if waiting {
                 ui.label("Generating…");
@@ -543,15 +560,11 @@ pub(crate) fn show(app: &mut LascauxApp, ctx: &egui::Context) {
                 ui.label(note);
             }
         });
-    let selected = selected_model(&catalog, &provider_id, &model_id);
-    if !selected.is_some_and(model_allows_reference) {
-        reference = false;
-    } else if !selected.is_some_and(model_allows_prompt) {
-        reference = true;
-    }
     app.generate.open = open;
     app.generate.prompt = prompt;
-    app.generate.reference = reference;
+    if can_choose_reference {
+        app.generate.reference = shown_reference;
+    }
     app.generate.provider = provider_id;
     app.generate.model = model_id;
     if cancel {

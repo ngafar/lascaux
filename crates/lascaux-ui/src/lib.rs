@@ -5222,26 +5222,22 @@ mod tests {
         app.generate.reference = true;
         app.generate.prompt = "a circle".to_string();
         app.submit_generation();
-        assert_eq!(platform.generation_count(), 0);
-        assert!(
-            app.generate.note.contains("does not accept a reference"),
-            "{}",
-            app.generate.note
-        );
+        assert!(app.generate.reference);
+        let (request, reply) = platform.take_generation();
+        assert!(request.reference_png.is_none());
+        reply.fail("stop");
+        app.receive_generation();
         assert_eq!(app.generate.provider, "scripted");
 
         app.generate.model = "scripted-edit".to_string();
         app.generate.reference = false;
         app.generate.prompt = "edit this".to_string();
         app.submit_generation();
-        assert_eq!(platform.generation_count(), 0);
-        assert!(
-            app.generate
-                .note
-                .contains("does not generate from a prompt alone"),
-            "{}",
-            app.generate.note
-        );
+        assert!(!app.generate.reference);
+        let (request, reply) = platform.take_generation();
+        assert!(request.reference_png.is_some());
+        reply.fail("stop");
+        app.receive_generation();
 
         app.generate.reference = true;
         app.submit_generation();
@@ -5255,6 +5251,206 @@ mod tests {
         reply.fail("stop");
         app.receive_generation();
         assert_eq!(app.generate.model, "scripted-edit");
+    }
+
+    #[test]
+    fn switching_models_keeps_the_canvas_preference() {
+        use lascaux_generate::ProviderListing;
+
+        let (mut app, platform) = app();
+        *platform.providers.borrow_mut() = vec![ProviderListing {
+            id: "studio".to_string(),
+            name: "Studio".to_string(),
+            unavailable: None,
+            models: vec![
+                model_choice("both", "Both", true, true),
+                model_choice("prompt", "Prompt", true, false),
+                model_choice("edit", "Edit", false, true),
+            ],
+        }];
+        app.open_generate();
+        frame_uploads(&mut app);
+        app.generate.reference = false;
+        app.generate.model = "edit".to_string();
+        frame_uploads(&mut app);
+        assert!(
+            !app.generate.reference,
+            "an edit-only model must not store canvas sharing as the preference"
+        );
+        app.generate.prompt = "edit this".to_string();
+        app.submit_generation();
+        let (request, reply) = platform.take_generation();
+        assert!(request.reference_png.is_some());
+        assert!(!app.generate.reference);
+        reply.fail("stop");
+        app.receive_generation();
+
+        app.generate.model = "prompt".to_string();
+        frame_uploads(&mut app);
+        assert!(!app.generate.reference);
+        app.generate.prompt = "from words".to_string();
+        app.submit_generation();
+        let (request, reply) = platform.take_generation();
+        assert!(request.reference_png.is_none());
+        reply.fail("stop");
+        app.receive_generation();
+
+        app.generate.reference = true;
+        app.generate.model = "prompt".to_string();
+        frame_uploads(&mut app);
+        assert!(app.generate.reference);
+        app.generate.prompt = "still words".to_string();
+        app.submit_generation();
+        let (request, reply) = platform.take_generation();
+        assert!(
+            request.reference_png.is_none(),
+            "a text-only model does not send the canvas"
+        );
+        assert!(app.generate.reference);
+        reply.fail("stop");
+        app.receive_generation();
+
+        app.generate.model = "both".to_string();
+        frame_uploads(&mut app);
+        assert!(
+            app.generate.reference,
+            "returning to a model that can do either restores the saved preference"
+        );
+        app.generate.prompt = "with the canvas".to_string();
+        app.submit_generation();
+        let (request, reply) = platform.take_generation();
+        assert!(request.reference_png.is_some());
+        reply.fail("stop");
+        app.receive_generation();
+
+        app.generate.reference = false;
+        frame_uploads(&mut app);
+        app.generate.model = "both".to_string();
+        app.generate.prompt = "without the canvas".to_string();
+        app.submit_generation();
+        let (request, _) = platform.take_generation();
+        assert!(request.reference_png.is_none());
+    }
+
+    fn model_choice(
+        id: &str,
+        name: &str,
+        text_to_image: bool,
+        image_to_image: bool,
+    ) -> lascaux_generate::ModelDescriptor {
+        use lascaux_generate::{ModelCapabilities, ModelDescriptor};
+
+        ModelDescriptor {
+            id: id.to_string(),
+            name: name.to_string(),
+            capabilities: ModelCapabilities {
+                text_to_image,
+                image_to_image,
+                max_reference_images: u32::from(image_to_image),
+            },
+        }
+    }
+
+    #[test]
+    fn cancel_stays_enabled_when_another_provider_cannot_run() {
+        use lascaux_generate::ProviderListing;
+
+        let (mut app, platform) = app();
+        *platform.providers.borrow_mut() = vec![
+            ProviderListing {
+                id: "atlas".to_string(),
+                name: "Atlas".to_string(),
+                unavailable: None,
+                models: vec![model_choice("atlas-both", "Atlas Both", true, true)],
+            },
+            ProviderListing {
+                id: "gemini".to_string(),
+                name: "Gemini".to_string(),
+                unavailable: Some("GEMINI_API_KEY is not set".to_string()),
+                models: vec![model_choice("gemini-image", "Gemini Image", true, true)],
+            },
+        ];
+        app.open_generate();
+        frame_uploads(&mut app);
+        app.generate.prompt = "a circle".to_string();
+        app.submit_generation();
+        assert_eq!(platform.generation_count(), 1);
+        assert_eq!(app.generate.note, "Generating…");
+        assert_eq!(app.generate.provider, "atlas");
+
+        frame_uploads(&mut app);
+        let provider_label = label_center(&mut app, "Atlas");
+        click(&mut app, provider_label, egui::Modifiers::NONE);
+        let open_menu = frame_text(&mut app);
+        assert!(
+            !open_menu.contains("Gemini"),
+            "provider selection stays closed during generation: {open_menu}"
+        );
+        let model_label = label_center(&mut app, "Atlas Both");
+        click(&mut app, model_label, egui::Modifiers::NONE);
+        let open_models = frame_text(&mut app);
+        assert!(
+            !open_models.contains("Gemini Image"),
+            "model selection stays closed during generation: {open_models}"
+        );
+        assert_eq!(app.generate.provider, "atlas");
+
+        app.generate.provider = "gemini".to_string();
+        app.generate.model = "gemini-image".to_string();
+        frame_uploads(&mut app);
+        assert!(
+            frame_text(&mut app).contains("GEMINI_API_KEY is not set"),
+            "the unavailable provider is what the panel is showing"
+        );
+        let cancel_label = label_center(&mut app, "Cancel");
+        click(&mut app, cancel_label, egui::Modifiers::NONE);
+        assert_eq!(
+            app.generate.note,
+            "Generation cancelled. The image service may still finish this request and charge for it."
+        );
+        app.generate.prompt = "another".to_string();
+        app.submit_generation();
+        assert_eq!(platform.generation_count(), 1);
+    }
+
+    fn label_center(app: &mut LascauxApp, label: &str) -> egui::Pos2 {
+        let output = run_frame(app);
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|clipped| text_center(&clipped.shape, label))
+            .unwrap_or_else(|| panic!("the Generate panel did not paint {label}"));
+        output.drop_without_applying_deltas();
+        pos
+    }
+
+    fn frame_text(app: &mut LascauxApp) -> String {
+        let output = run_frame(app);
+        let text = painted_text(&output);
+        output.drop_without_applying_deltas();
+        text
+    }
+
+    fn run_frame(app: &mut LascauxApp) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(960.0, 640.0),
+            )),
+            ..Default::default()
+        };
+        let ctx = app.ctx.clone();
+        ctx.run_ui(input, |ui| app.show(ui))
+    }
+
+    fn text_center(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+        match shape {
+            egui::Shape::Text(text) if text.galley.text() == label => {
+                Some(text.visual_bounding_rect().center())
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| text_center(shape, label)),
+            _ => None,
+        }
     }
 
     #[test]
