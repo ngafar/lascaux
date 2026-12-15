@@ -2,16 +2,19 @@
 //!
 //! A successful image stays a preview in this window until Apply as Layer or
 //! Discard. The preview is not a document layer, so it is outside the project,
-//! undo, and the studio snapshot.
+//! undo, and the studio snapshot. An active selection is captured when Generate
+//! is pressed. Its coverage is applied once to the preview, and later selection
+//! changes do not expand that result.
 
 use std::mem::replace;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use lascaux_engine::{Command, LayerId, png_bytes};
+use lascaux_engine::{Command, CoverageMask, LayerId, png_bytes};
 use lascaux_generate::{
-    GenerationRequest, ModelDescriptor, PlanError, ProviderListing, SkipReason, check_request,
-    layer_name_from_prompt, plan_raster,
+    CaptureError, GenerationRequest, GenerationScope, ModelDescriptor, PlanError, ProviderListing,
+    SkipReason, active_selection_is_empty, apply_coverage, capture_coverage, check_request,
+    layer_name_from_prompt, plan_raster, scope_label_for,
 };
 use lascaux_studio::DocumentId;
 
@@ -38,6 +41,7 @@ enum Activity {
     /// Cancel was requested. The worker has not returned, so another submit waits.
     Cancelling {
         id: u64,
+        scope: GenerationScope,
     },
     /// The image is back. Review waits until the active gesture or dialog ends.
     Held(Held),
@@ -55,6 +59,7 @@ const DISCARDED_PREVIEW: &str = "Discarded the preview.";
 const INSERTED: &str = "Inserted a layer.";
 const SIZE_CHANGED: &str = "The preview cannot be applied because the canvas size changed.";
 const STUDIO_REPLACED: &str = "The generation was discarded because the studio was replaced.";
+const EMPTY_SELECTION: &str = "The selection is empty.";
 
 struct Pending {
     id: u64,
@@ -67,6 +72,9 @@ struct Pending {
     height: u32,
     cancel: Arc<AtomicBool>,
     epoch: u64,
+    scope: GenerationScope,
+    /// Partial coverage captured at submit. Shares the selection's allocation.
+    mask: Option<CoverageMask>,
 }
 
 struct Held {
@@ -80,6 +88,8 @@ struct Held {
     height: u32,
     png: Vec<u8>,
     epoch: u64,
+    scope: GenerationScope,
+    mask: Option<CoverageMask>,
 }
 
 struct Preview {
@@ -102,6 +112,8 @@ struct Preview {
     /// Set while the target layer is gone or the canvas size no longer matches.
     problem: Option<String>,
     texture: Option<egui::TextureHandle>,
+    /// Scope captured at submit. The pixels already include that coverage.
+    scope: GenerationScope,
 }
 
 /// Drawn above the target layer. Absent for every other document.
@@ -162,6 +174,36 @@ impl LascauxApp {
             return;
         }
         self.generate.open = true;
+    }
+
+    /// Scope the panel shows. Live before a request, captured once it starts.
+    pub(crate) fn generation_scope_label(&self) -> &'static str {
+        match &self.generate.activity {
+            Activity::Idle => match self.document_id {
+                Some(_) => scope_label_for(self.session().selection()),
+                None => GenerationScope::EntireCanvas.label(),
+            },
+            Activity::Pending(pending) => pending.scope.label(),
+            Activity::Cancelling { scope, .. } => scope.label(),
+            Activity::Held(held) => held.scope.label(),
+            Activity::Preview(preview) => preview.scope.label(),
+        }
+    }
+
+    /// An empty active selection cannot start a provider request.
+    pub(crate) fn selection_blocks_generation(&self) -> bool {
+        self.document_id.is_some() && active_selection_is_empty(self.session().selection())
+    }
+
+    /// Allocation of a mask still waiting to be applied, when it shares the selection.
+    #[cfg(test)]
+    pub(crate) fn captured_mask_allocation(&self) -> Option<usize> {
+        let mask = match &self.generate.activity {
+            Activity::Pending(pending) => pending.mask.as_ref(),
+            Activity::Held(held) => held.mask.as_ref(),
+            Activity::Idle | Activity::Cancelling { .. } | Activity::Preview(_) => None,
+        };
+        mask.map(CoverageMask::allocation)
     }
 
     /// Overlay for `document` when the panel is open and Show Preview is on.
@@ -240,6 +282,13 @@ impl LascauxApp {
             let document = self.session().document();
             (document.width(), document.height())
         };
+        let captured = match capture_coverage(self.session().selection()) {
+            Ok(captured) => captured,
+            Err(CaptureError::EmptySelection) => {
+                self.reject_generation(EMPTY_SELECTION);
+                return;
+            }
+        };
         // The checkbox remembers what the artist asked for. A model that cannot
         // use a reference, or that cannot run without one, adjusts this request only.
         let send_reference = effective_reference(
@@ -282,6 +331,8 @@ impl LascauxApp {
             height,
             cancel: Arc::clone(&cancel),
             epoch: self.studio_epoch,
+            scope: captured.scope,
+            mask: captured.mask,
         });
         self.generate.note = "Generating…".to_string();
         self.platform.start_generation(
@@ -304,14 +355,17 @@ impl LascauxApp {
                 pending.cancel.store(true, Ordering::Relaxed);
                 // The worker is still running. Stay busy until its reply arrives
                 // so a new request cannot start. The socket is not aborted.
-                self.generate.activity = Activity::Cancelling { id: pending.id };
+                self.generate.activity = Activity::Cancelling {
+                    id: pending.id,
+                    scope: pending.scope,
+                };
                 self.generate.note = CANCELLED_IN_FLIGHT.to_string();
             }
             Activity::Held(_) => {
                 self.generate.note = CANCELLED_HELD.to_string();
             }
-            Activity::Cancelling { id } => {
-                self.generate.activity = Activity::Cancelling { id };
+            Activity::Cancelling { id, scope } => {
+                self.generate.activity = Activity::Cancelling { id, scope };
             }
             Activity::Preview(preview) => {
                 self.generate.activity = Activity::Preview(preview);
@@ -410,7 +464,7 @@ impl LascauxApp {
     }
 
     fn complete_generation(&mut self, done: GenerationDone) {
-        if let Activity::Cancelling { id } = self.generate.activity
+        if let Activity::Cancelling { id, .. } = self.generate.activity
             && id == done.id
         {
             self.generate.activity = Activity::Idle;
@@ -452,6 +506,8 @@ impl LascauxApp {
             height: pending.height,
             png,
             epoch: pending.epoch,
+            scope: pending.scope,
+            mask: pending.mask,
         });
     }
 
@@ -497,13 +553,20 @@ impl LascauxApp {
             self.reject_generation(skip_message(SkipReason::StaleDocument));
             return;
         }
-        let planned = match plan_raster(&held.prompt, &held.png, held.width, held.height) {
+        let mut planned = match plan_raster(&held.prompt, &held.png, held.width, held.height) {
             Ok(planned) => planned,
             Err(error) => {
                 self.reject_generation(plan_message(error));
                 return;
             }
         };
+        if let Some(mask) = &held.mask {
+            // Once, into the stored raster. Later frames reuse these pixels.
+            if apply_coverage(&mut planned.pixels, planned.width, planned.height, mask).is_err() {
+                self.reject_generation(plan_message(PlanError::MalformedImage));
+                return;
+            }
+        }
         let mut preview = Preview {
             token: held.id,
             document: held.document,
@@ -522,6 +585,7 @@ impl LascauxApp {
             epoch: held.epoch,
             problem: None,
             texture: None,
+            scope: held.scope,
         };
         let problem = self.preview_problem(&preview).map(str::to_string);
         if let Some(message) = &problem {
@@ -824,6 +888,8 @@ pub(crate) fn show(app: &mut LascauxApp, ctx: &egui::Context) {
     let mut shown_reference =
         effective_reference(app.generate.reference, allows_prompt, allows_reference);
     let review = app.preview_review(ctx);
+    let scope_label = app.generation_scope_label();
+    let selection_empty = app.selection_blocks_generation();
     let mut shown_preview = review.as_ref().is_some_and(|review| review.visible);
     let mut opacity_percent = review
         .as_ref()
@@ -894,9 +960,16 @@ pub(crate) fn show(app: &mut LascauxApp, ctx: &egui::Context) {
                     ui.checkbox(&mut shown_reference, "Use current canvas as reference");
                 });
             });
+            ui.label(scope_label);
+            if selection_empty {
+                ui.label(EMPTY_SELECTION);
+            }
             ui.horizontal(|ui| {
                 if ui
-                    .add_enabled(inputs_ready && !busy, egui::Button::new("Generate"))
+                    .add_enabled(
+                        inputs_ready && !busy && !selection_empty,
+                        egui::Button::new("Generate"),
+                    )
                     .clicked()
                 {
                     submit = true;

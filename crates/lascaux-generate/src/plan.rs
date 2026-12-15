@@ -1,6 +1,6 @@
 //! Pure planning for one generated image. No network.
 
-use lascaux_core::{LayerId, PngError, raster_from_png};
+use lascaux_core::{CoverageMask, LayerId, PngError, Selection, raster_from_png};
 
 /// Identity of the open document for one generation.
 ///
@@ -54,6 +54,143 @@ pub enum PlanError {
     EmptyPrompt,
     #[error("the image service returned a file that is not a usable image")]
     MalformedImage,
+}
+
+/// How much of the canvas a generation may change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GenerationScope {
+    /// No active selection, or a mask that covers every pixel.
+    EntireCanvas,
+    /// An active mask that leaves at least one pixel below full coverage.
+    CurrentSelection,
+}
+
+impl GenerationScope {
+    /// Panel text for this scope.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::EntireCanvas => "Entire canvas",
+            Self::CurrentSelection => "Current selection",
+        }
+    }
+}
+
+/// Coverage captured with one generation request.
+///
+/// `mask` is absent when every pixel is fully covered. When it is present, it
+/// shares its sample allocation with the selection it was captured from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CapturedCoverage {
+    pub scope: GenerationScope,
+    pub mask: Option<CoverageMask>,
+}
+
+/// The active selection does not cover any pixel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum CaptureError {
+    #[error("the selection is empty")]
+    EmptySelection,
+}
+
+/// Captures the selection that will limit one generation.
+///
+/// [`Selection::Inactive`] and a mask of all 255 cover the whole canvas and
+/// keep no mask. A mask of all 0 is [`CaptureError::EmptySelection`]. Any other
+/// active mask is cloned by its shared allocation, so later selection edits do
+/// not change the captured samples.
+pub fn capture_coverage(selection: &Selection) -> Result<CapturedCoverage, CaptureError> {
+    let Selection::Active(mask) = selection else {
+        return Ok(CapturedCoverage {
+            scope: GenerationScope::EntireCanvas,
+            mask: None,
+        });
+    };
+    match coverage_extent(mask.samples()) {
+        CoverageExtent::Empty => Err(CaptureError::EmptySelection),
+        CoverageExtent::Full => Ok(CapturedCoverage {
+            scope: GenerationScope::EntireCanvas,
+            mask: None,
+        }),
+        CoverageExtent::Partial => Ok(CapturedCoverage {
+            scope: GenerationScope::CurrentSelection,
+            mask: Some(mask.clone()),
+        }),
+    }
+}
+
+/// Scope label for the selection the artist sees before a request starts.
+///
+/// An empty active selection still reads as the current selection. The panel
+/// uses that to explain why Generate is disabled.
+pub fn scope_label_for(selection: &Selection) -> &'static str {
+    match selection {
+        Selection::Inactive => GenerationScope::EntireCanvas.label(),
+        Selection::Active(mask) => match coverage_extent(mask.samples()) {
+            CoverageExtent::Full => GenerationScope::EntireCanvas.label(),
+            CoverageExtent::Empty | CoverageExtent::Partial => {
+                GenerationScope::CurrentSelection.label()
+            }
+        },
+    }
+}
+
+/// An active mask whose samples are all 0. Inactive is not empty.
+pub fn active_selection_is_empty(selection: &Selection) -> bool {
+    match selection {
+        Selection::Inactive => false,
+        Selection::Active(mask) => coverage_extent(mask.samples()) == CoverageExtent::Empty,
+    }
+}
+
+/// Scales each generated alpha by 8-bit coverage, once.
+///
+/// `output_alpha = (generated_alpha * coverage + 127) / 255`, computed in
+/// `u32` so the product cannot overflow. Coverage 0 stores alpha 0. Coverage
+/// 255 stores the generated alpha, including 0. Red, green, and blue stay as
+/// the provider returned them. `width` and `height` are the canvas the pixels
+/// already cover. A mask of a different size is [`PlanError::MalformedImage`]
+/// and leaves `pixels` unchanged.
+pub fn apply_coverage(
+    pixels: &mut [[u8; 4]],
+    width: u32,
+    height: u32,
+    mask: &CoverageMask,
+) -> Result<(), PlanError> {
+    if mask.width() != width || mask.height() != height || pixels.len() != mask.samples().len() {
+        return Err(PlanError::MalformedImage);
+    }
+    for (pixel, coverage) in pixels.iter_mut().zip(mask.samples()) {
+        let alpha = (u32::from(pixel[3]) * u32::from(*coverage) + 127) / 255;
+        pixel[3] = u8::try_from(alpha).expect("coverage-scaled alpha fits in one byte");
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CoverageExtent {
+    Empty,
+    Full,
+    Partial,
+}
+
+fn coverage_extent(samples: &[u8]) -> CoverageExtent {
+    let mut saw_zero = false;
+    let mut saw_full = false;
+    for sample in samples {
+        match *sample {
+            0 => saw_zero = true,
+            255 => saw_full = true,
+            _ => return CoverageExtent::Partial,
+        }
+        if saw_zero && saw_full {
+            return CoverageExtent::Partial;
+        }
+    }
+    if saw_full {
+        CoverageExtent::Full
+    } else {
+        CoverageExtent::Empty
+    }
 }
 
 /// One raster ready for `InsertRasterLayer`.
@@ -141,7 +278,7 @@ fn malformed(_error: PngError) -> PlanError {
 
 #[cfg(test)]
 mod tests {
-    use lascaux_core::{Document, LayerId, Rgba, png_bytes};
+    use lascaux_core::{CoverageMask, Document, LayerId, Rgba, Selection, png_bytes};
 
     use super::*;
 
@@ -246,5 +383,117 @@ mod tests {
             target_still_valid(epoch, epoch, above, [LayerId::from_raw(2)]),
             Err(SkipReason::MissingLayer)
         );
+    }
+
+    #[test]
+    fn coverage_capture_shares_a_partial_mask_and_drops_a_full_one() {
+        use lascaux_core::{full, invert, polygon, rectangle};
+
+        assert_eq!(
+            capture_coverage(&Selection::Inactive).unwrap().scope,
+            GenerationScope::EntireCanvas
+        );
+        assert!(
+            capture_coverage(&Selection::Inactive)
+                .unwrap()
+                .mask
+                .is_none()
+        );
+        assert_eq!(scope_label_for(&Selection::Inactive), "Entire canvas");
+        assert!(!active_selection_is_empty(&Selection::Inactive));
+
+        let all = full(2, 2);
+        let selected = Selection::Active(all.clone());
+        let captured = capture_coverage(&selected).unwrap();
+        assert_eq!(captured.scope, GenerationScope::EntireCanvas);
+        assert!(captured.mask.is_none());
+        assert_eq!(scope_label_for(&selected), "Entire canvas");
+
+        let rect = rectangle(4, 3, 1, 1, 2, 1).unwrap();
+        let selected = Selection::Active(rect.clone());
+        let captured = capture_coverage(&selected).unwrap();
+        assert_eq!(captured.scope, GenerationScope::CurrentSelection);
+        assert_eq!(scope_label_for(&selected), "Current selection");
+        let kept = captured.mask.expect("a partial mask is kept");
+        assert!(kept.shares_allocation(&rect));
+        assert_eq!(kept.coverage(1, 1), 255);
+        assert_eq!(kept.coverage(0, 0), 0);
+
+        let lasso = polygon(3, 3, &[[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]]).unwrap();
+        let selected = Selection::Active(lasso.clone());
+        let captured = capture_coverage(&selected).unwrap();
+        assert!(
+            captured
+                .mask
+                .expect("lasso coverage is partial")
+                .shares_allocation(&lasso)
+        );
+
+        let inverted = invert(&rect);
+        let selected = Selection::Active(inverted.clone());
+        let captured = capture_coverage(&selected).unwrap();
+        assert_eq!(captured.scope, GenerationScope::CurrentSelection);
+        let kept = captured.mask.expect("an inverted rectangle is partial");
+        assert!(kept.shares_allocation(&inverted));
+        assert_eq!(kept.coverage(1, 1), 0);
+        assert_eq!(scope_label_for(&selected), "Current selection");
+
+        let empty = rectangle(4, 4, 10, 10, 2, 2).unwrap();
+        let selected = Selection::Active(empty);
+        assert_eq!(
+            capture_coverage(&selected),
+            Err(CaptureError::EmptySelection)
+        );
+        assert!(active_selection_is_empty(&selected));
+        assert_eq!(scope_label_for(&selected), "Current selection");
+    }
+
+    #[test]
+    fn coverage_scales_alpha_once_and_leaves_a_full_mask_unchanged() {
+        use lascaux_core::{full, rectangle};
+
+        let mut pixels = vec![
+            [9, 8, 7, 0],
+            [9, 8, 7, 1],
+            [9, 8, 7, 127],
+            [9, 8, 7, 128],
+            [9, 8, 7, 254],
+            [9, 8, 7, 255],
+        ];
+        let original = pixels.clone();
+        let mask = full(6, 1);
+        apply_coverage(&mut pixels, 6, 1, &mask).unwrap();
+        assert_eq!(pixels, original);
+
+        let mut partial = vec![[4, 5, 6, 255], [4, 5, 6, 200], [4, 5, 6, 10], [1, 2, 3, 0]];
+        let mask = CoverageMask::try_from_samples(4, 1, &[0, 128, 10, 255]).unwrap();
+        apply_coverage(&mut partial, 4, 1, &mask).unwrap();
+        assert_eq!(partial[0], [4, 5, 6, 0]);
+        assert_eq!(partial[1], [4, 5, 6, 100]);
+        assert_eq!(partial[2], [4, 5, 6, 0]);
+        assert_eq!(partial[3], [1, 2, 3, 0]);
+
+        let mut again = partial.clone();
+        apply_coverage(&mut again, 4, 1, &mask).unwrap();
+        assert_ne!(
+            again, partial,
+            "a second pass would change partial coverage, so the caller applies it once"
+        );
+
+        let rect = rectangle(2, 2, 0, 0, 1, 2).unwrap();
+        let mut canvas = vec![[8, 0, 0, 180]; 4];
+        apply_coverage(&mut canvas, 2, 2, &rect).unwrap();
+        assert_eq!(canvas[0], [8, 0, 0, 180]);
+        assert_eq!(canvas[1], [8, 0, 0, 0]);
+        assert_eq!(canvas[2], [8, 0, 0, 180]);
+        assert_eq!(canvas[3], [8, 0, 0, 0]);
+
+        let mut mismatched = vec![[1, 2, 3, 255]; 4];
+        let before = mismatched.clone();
+        assert_eq!(
+            apply_coverage(&mut mismatched, 2, 2, &full(1, 1)),
+            Err(PlanError::MalformedImage)
+        );
+        assert_eq!(mismatched, before);
     }
 }
