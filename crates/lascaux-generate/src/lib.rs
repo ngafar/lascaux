@@ -3,15 +3,17 @@
 //! A [`ProviderRegistry`] lists built-in providers. Callers choose a provider
 //! and a model, then hand the canvas to that provider. Request formatting,
 //! credentials, and service sizes stay inside the provider. The browser build
-//! of this crate has no HTTP client. OpenAI credentials stay in the desktop
-//! and CLI processes, which read `OPENAI_API_KEY` when a request starts.
-//! Nothing in this crate writes that value into a document, a command, or a
-//! log line.
+//! of this crate has no HTTP client. Credentials stay in the desktop and CLI
+//! processes, which read `OPENAI_API_KEY` or `GEMINI_API_KEY` when a request
+//! starts. Nothing in this crate writes that value into a document, a command,
+//! or a log line.
 
+mod gemini;
 mod openai;
 mod plan;
 mod registry;
 
+pub use gemini::GeminiProvider;
 pub use openai::OpenAiProvider;
 pub use plan::{
     DocumentEpoch, PlanError, PlannedRaster, SkipReason, layer_name_from_prompt, plan_raster,
