@@ -5404,6 +5404,479 @@ mod tests {
         assert_eq!(app.generate.note, "Preview ready.");
     }
 
+    fn filled(width: u32, height: u32, pixel: Rgba) -> Document {
+        let mut document = Document::new(width, height).unwrap();
+        let id = document.layer_ids().next().unwrap();
+        for y in 0..height {
+            for x in 0..width {
+                document.set_pixel(id, x, y, pixel).unwrap();
+            }
+        }
+        document
+    }
+
+    fn composite_pixel(bytes: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
+        let index = (y * width + x) as usize * 4;
+        [
+            bytes[index],
+            bytes[index + 1],
+            bytes[index + 2],
+            bytes[index + 3],
+        ]
+    }
+
+    fn active_mask(app: &LascauxApp) -> lascaux_engine::CoverageMask {
+        match app.session().selection() {
+            Selection::Active(mask) => mask.clone(),
+            Selection::Inactive => panic!("selection is inactive"),
+        }
+    }
+
+    #[test]
+    fn an_inactive_selection_and_select_all_leave_the_raster_unchanged() {
+        let (mut app, platform) = app();
+        let color = Rgba {
+            r: 9,
+            g: 8,
+            b: 7,
+            a: 255,
+        };
+        let png = colored_png(1, 1, color);
+        assert_eq!(app.generation_scope_label(), "Entire canvas");
+        let (_request, reply) = begin_generation(&mut app, &platform, "whole");
+        finish_generation(&mut app, reply, png.clone());
+        assert_eq!(app.generation_scope_label(), "Entire canvas");
+        let mut unmasked = Vec::new();
+        for y in 0..4 {
+            for x in 0..4 {
+                unmasked.push(overlay_pixel(&app, x, y));
+            }
+        }
+        assert!(unmasked.iter().all(|pixel| *pixel == [9, 8, 7, 255]));
+        app.discard_preview();
+
+        app.select_all();
+        assert_eq!(app.generation_scope_label(), "Entire canvas");
+        let (_request, reply) = begin_generation(&mut app, &platform, "whole");
+        assert!(app.captured_mask_allocation().is_none());
+        finish_generation(&mut app, reply, png.clone());
+        for y in 0..4 {
+            for x in 0..4 {
+                assert_eq!(overlay_pixel(&app, x, y), [9, 8, 7, 255]);
+            }
+        }
+        app.discard_preview();
+
+        app.execute(Command::SelectRectangle {
+            x: 0,
+            y: 0,
+            width: 4,
+            height: 4,
+            mode: SelectionMode::Replace,
+        });
+        assert_eq!(app.generation_scope_label(), "Entire canvas");
+        let (_request, reply) = begin_generation(&mut app, &platform, "whole");
+        assert!(app.captured_mask_allocation().is_none());
+        finish_generation(&mut app, reply, png);
+        for y in 0..4 {
+            for x in 0..4 {
+                assert_eq!(overlay_pixel(&app, x, y), unmasked[(y * 4 + x) as usize]);
+            }
+        }
+        let selection = app.session().selection().clone();
+        app.apply_preview();
+        let inserted = app.active();
+        for y in 0..4 {
+            for x in 0..4 {
+                assert_eq!(
+                    app.session().document().pixel(inserted, x, y).unwrap(),
+                    Some(color)
+                );
+            }
+        }
+        assert_eq!(app.session().selection(), &selection);
+        app.undo();
+        assert_eq!(app.session().document().layer_ids().count(), 1);
+        assert_eq!(app.session().selection(), &selection);
+        assert_eq!(platform.generation_count(), 0);
+        app.redo();
+        assert_eq!(
+            app.session().document().pixel(inserted, 3, 3).unwrap(),
+            Some(color)
+        );
+        assert_eq!(platform.generation_count(), 0);
+    }
+
+    #[test]
+    fn a_captured_selection_keeps_outside_pixels_identical_after_apply() {
+        let (mut app, platform) = app();
+        let background = Rgba {
+            r: 20,
+            g: 30,
+            b: 40,
+            a: 255,
+        };
+        let generated = Rgba {
+            r: 200,
+            g: 10,
+            b: 10,
+            a: 255,
+        };
+        app.install(filled(4, 4, background), "solid.png".into(), false);
+        app.execute(Command::SelectRectangle {
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 4,
+            mode: SelectionMode::Replace,
+        });
+        let captured = active_mask(&app);
+        assert_eq!(captured.coverage(0, 0), 255);
+        assert_eq!(captured.coverage(2, 0), 0);
+        let allocation = captured.allocation();
+        app.generate.reference = true;
+        let full_png = png_bytes(app.session().document()).unwrap();
+        let (request, reply) = begin_generation(&mut app, &platform, "left half");
+        assert_eq!(request.reference_png.as_deref(), Some(full_png.as_slice()));
+        assert_eq!((request.width, request.height), (4, 4));
+        assert_eq!(app.captured_mask_allocation(), Some(allocation));
+        assert_eq!(app.generation_scope_label(), "Current selection");
+        app.select_all();
+        assert_ne!(active_mask(&app).allocation(), allocation);
+        assert_eq!(app.captured_mask_allocation(), Some(allocation));
+        assert_eq!(app.generation_scope_label(), "Current selection");
+        finish_generation(&mut app, reply, colored_png(1, 1, generated));
+        assert!(app.captured_mask_allocation().is_none());
+        assert!(matches!(app.session().selection(), Selection::Active(_)));
+        assert_eq!(active_mask(&app).coverage(2, 0), 255);
+        for y in 0..4 {
+            for x in 0..4 {
+                let alpha = if captured.coverage(x, y) == 255 {
+                    255
+                } else {
+                    0
+                };
+                assert_eq!(
+                    overlay_pixel(&app, x, y),
+                    [generated.r, generated.g, generated.b, alpha],
+                    "pixel {x},{y} follows the captured mask, not the selection now"
+                );
+            }
+        }
+        let mut masked = Vec::new();
+        for y in 0..4 {
+            for x in 0..4 {
+                masked.push(overlay_pixel(&app, x, y));
+            }
+        }
+        app.deselect();
+        assert!(matches!(app.session().selection(), Selection::Inactive));
+        assert_eq!(app.generation_scope_label(), "Current selection");
+        for (index, pixel) in masked.iter().enumerate() {
+            let x = (index % 4) as u32;
+            let y = (index / 4) as u32;
+            assert_eq!(overlay_pixel(&app, x, y), *pixel);
+        }
+        let _ = frame_text(&mut app);
+        let painted = frame_text(&mut app);
+        assert!(
+            painted.contains("Current selection"),
+            "the panel keeps the captured scope: {painted}"
+        );
+        assert!(
+            !painted.contains("Entire canvas"),
+            "a cleared selection does not expand the label: {painted}"
+        );
+
+        app.set_preview_opacity(0.5);
+        let id = app.document_id.unwrap();
+        let overlay = app.canvas_overlay(id).unwrap();
+        let expected = app
+            .session()
+            .document()
+            .composite_with_insert(overlay.above, overlay.pixels.as_slice(), overlay.opacity)
+            .unwrap();
+        let before = app.session().document().composite_rgba8();
+        let bottom = app.session().document().layer_ids().next().unwrap();
+        let bottom_pixel = app.session().document().pixel(bottom, 0, 0).unwrap();
+        let selection = app.session().selection().clone();
+        app.apply_preview();
+        let inserted = app.active();
+        assert_eq!(app.session().document().layer_ids().count(), 2);
+        assert_eq!(app.session().document().composite_rgba8(), expected);
+        assert_eq!(
+            app.session().document().opacity(inserted).unwrap().value(),
+            0.5
+        );
+        assert_eq!(
+            app.session().document().pixel(bottom, 0, 0).unwrap(),
+            bottom_pixel
+        );
+        assert_eq!(app.session().selection(), &selection);
+        for y in 0..4 {
+            for x in 0..4 {
+                let layer = app
+                    .session()
+                    .document()
+                    .pixel(inserted, x, y)
+                    .unwrap()
+                    .unwrap();
+                if captured.coverage(x, y) == 0 {
+                    assert_eq!(layer.a, 0, "outside pixel {x},{y} stays transparent");
+                    assert_eq!(
+                        composite_pixel(&app.session().document().composite_rgba8(), 4, x, y),
+                        composite_pixel(&before, 4, x, y),
+                        "outside pixel {x},{y} matches the document from before apply"
+                    );
+                } else {
+                    assert_eq!(layer.a, 255);
+                    assert_eq!([layer.r, layer.g, layer.b], [200, 10, 10]);
+                }
+            }
+        }
+        app.undo();
+        assert_eq!(app.session().document().layer_ids().count(), 1);
+        assert_eq!(app.session().document().composite_rgba8(), before);
+        assert_eq!(app.session().selection(), &selection);
+        assert_eq!(platform.generation_count(), 0);
+        app.redo();
+        assert_eq!(app.session().document().composite_rgba8(), expected);
+        assert_eq!(app.session().selection(), &selection);
+        assert_eq!(platform.generation_count(), 0);
+    }
+
+    #[test]
+    fn a_lasso_and_an_inverse_keep_unselected_pixels_identical() {
+        let (mut app, platform) = app();
+        let background = Rgba {
+            r: 5,
+            g: 6,
+            b: 7,
+            a: 255,
+        };
+        let generated = Rgba {
+            r: 1,
+            g: 2,
+            b: 3,
+            a: 255,
+        };
+        app.install(filled(4, 4, background), "solid.png".into(), false);
+        app.execute(Command::SelectPolygon {
+            points: vec![[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]],
+            mode: SelectionMode::Replace,
+        });
+        let lasso = active_mask(&app);
+        assert_eq!(lasso.coverage(0, 0), 255);
+        assert_eq!(lasso.coverage(1, 1), 255);
+        assert_eq!(lasso.coverage(2, 0), 0);
+        assert_eq!(lasso.coverage(0, 2), 0);
+        let (_request, reply) = begin_generation(&mut app, &platform, "lasso");
+        finish_generation(&mut app, reply, colored_png(1, 1, generated));
+        let before = app.session().document().composite_rgba8();
+        let selection = app.session().selection().clone();
+        app.apply_preview();
+        let inserted = app.active();
+        assert_eq!(app.session().selection(), &selection);
+        let after = app.session().document().composite_rgba8();
+        for y in 0..4 {
+            for x in 0..4 {
+                let layer = app
+                    .session()
+                    .document()
+                    .pixel(inserted, x, y)
+                    .unwrap()
+                    .unwrap();
+                if lasso.coverage(x, y) == 0 {
+                    assert_eq!(layer.a, 0);
+                    assert_eq!(
+                        composite_pixel(&after, 4, x, y),
+                        composite_pixel(&before, 4, x, y)
+                    );
+                } else {
+                    assert_eq!(layer, generated);
+                    assert_eq!(
+                        composite_pixel(&after, 4, x, y),
+                        [generated.r, generated.g, generated.b, generated.a]
+                    );
+                }
+            }
+        }
+        app.undo();
+        assert_eq!(app.session().document().composite_rgba8(), before);
+
+        app.execute(Command::InvertSelection);
+        let inverted = active_mask(&app);
+        assert_eq!(inverted.coverage(0, 0), 0);
+        assert_eq!(inverted.coverage(2, 0), 255);
+        let (_request, reply) = begin_generation(&mut app, &platform, "inverse");
+        finish_generation(&mut app, reply, colored_png(1, 1, generated));
+        let before = app.session().document().composite_rgba8();
+        let selection = app.session().selection().clone();
+        let id = app.document_id.unwrap();
+        let overlay = app.canvas_overlay(id).unwrap();
+        let expected = app
+            .session()
+            .document()
+            .composite_with_insert(overlay.above, overlay.pixels.as_slice(), overlay.opacity)
+            .unwrap();
+        app.apply_preview();
+        assert_eq!(app.session().document().composite_rgba8(), expected);
+        assert_eq!(app.session().selection(), &selection);
+        let inserted = app.active();
+        let after = app.session().document().composite_rgba8();
+        for y in 0..4 {
+            for x in 0..4 {
+                if inverted.coverage(x, y) == 0 {
+                    assert_eq!(
+                        app.session()
+                            .document()
+                            .pixel(inserted, x, y)
+                            .unwrap()
+                            .unwrap()
+                            .a,
+                        0
+                    );
+                    assert_eq!(
+                        composite_pixel(&after, 4, x, y),
+                        composite_pixel(&before, 4, x, y),
+                        "pixel {x},{y} outside the inverted selection"
+                    );
+                }
+            }
+        }
+        app.undo();
+        assert_eq!(app.session().document().layer_ids().count(), 1);
+        assert_eq!(app.session().selection(), &selection);
+        app.redo();
+        assert_eq!(app.session().document().composite_rgba8(), expected);
+        assert_eq!(platform.generation_count(), 0);
+    }
+
+    #[test]
+    fn an_empty_selection_disables_generate_and_does_not_call_the_provider() {
+        let (mut app, platform) = app();
+        let revision = app.session().revision();
+        let pixels = current(&app);
+        app.open_generate();
+        app.generate.prompt = "blocked".to_string();
+        frame_uploads(&mut app);
+        let _ = frame_text(&mut app);
+        let open = frame_text(&mut app);
+        assert!(open.contains("Entire canvas"), "{open}");
+        assert!(!open.contains("The selection is empty."), "{open}");
+        let enabled = *label_centers(&mut app, "Generate")
+            .iter()
+            .max_by(|left, right| left.y.total_cmp(&right.y))
+            .expect("the Generate button is painted");
+        click(&mut app, enabled, egui::Modifiers::NONE);
+        assert_eq!(platform.generation_count(), 1);
+        app.cancel_generation();
+        let (_request, reply) = platform.take_generation();
+        reply.fail("generation was cancelled");
+        app.receive_generation();
+        assert_eq!(platform.generation_count(), 0);
+
+        app.execute(Command::SelectRectangle {
+            x: 100,
+            y: 100,
+            width: 2,
+            height: 2,
+            mode: SelectionMode::Replace,
+        });
+        assert!(app.selection_blocks_generation());
+        assert_eq!(app.generation_scope_label(), "Current selection");
+        let _ = frame_text(&mut app);
+        let blocked = frame_text(&mut app);
+        assert!(blocked.contains("Current selection"), "{blocked}");
+        assert!(blocked.contains("The selection is empty."), "{blocked}");
+        let disabled = *label_centers(&mut app, "Generate")
+            .iter()
+            .max_by(|left, right| left.y.total_cmp(&right.y))
+            .expect("the Generate button is painted");
+        click(&mut app, disabled, egui::Modifiers::NONE);
+        assert_eq!(platform.generation_count(), 0);
+        app.submit_generation();
+        assert_eq!(platform.generation_count(), 0);
+        assert_eq!(app.generate.note, "The selection is empty.");
+        assert_eq!(app.status(), "The selection is empty.");
+        assert_eq!(app.session().revision(), revision);
+        assert_eq!(current(&app), pixels);
+
+        app.deselect();
+        assert!(!app.selection_blocks_generation());
+        assert_eq!(app.generation_scope_label(), "Entire canvas");
+        app.select_all();
+        assert_eq!(app.generation_scope_label(), "Entire canvas");
+        assert!(!app.selection_blocks_generation());
+    }
+
+    #[test]
+    fn live_coverage_is_classified_once_per_mask_and_the_empty_warning_waits() {
+        let (mut app, platform) = app();
+        app.open_generate();
+        app.execute(Command::SelectRectangle {
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 4,
+            mode: SelectionMode::Replace,
+        });
+        let (label, empty) = app.panel_scope();
+        assert_eq!(label, "Current selection");
+        assert!(!empty);
+        let allocation = app.cached_live_allocation().expect("the mask is cached");
+        assert_eq!(allocation, active_mask(&app).allocation());
+        let (label, empty) = app.panel_scope();
+        assert_eq!((label, empty), ("Current selection", false));
+        assert_eq!(app.cached_live_allocation(), Some(allocation));
+
+        let (_request, reply) = begin_generation(&mut app, &platform, "wing");
+        app.execute(Command::SelectRectangle {
+            x: 100,
+            y: 100,
+            width: 2,
+            height: 2,
+            mode: SelectionMode::Replace,
+        });
+        let (label, empty) = app.panel_scope();
+        assert_eq!((label, empty), ("Current selection", false));
+        let _ = frame_text(&mut app);
+        let pending = frame_text(&mut app);
+        assert!(pending.contains("Current selection"), "{pending}");
+        assert!(!pending.contains("The selection is empty."), "{pending}");
+        finish_generation(
+            &mut app,
+            reply,
+            colored_png(
+                1,
+                1,
+                Rgba {
+                    r: 200,
+                    g: 10,
+                    b: 10,
+                    a: 255,
+                },
+            ),
+        );
+        let _ = frame_text(&mut app);
+        let preview = frame_text(&mut app);
+        assert!(preview.contains("Current selection"), "{preview}");
+        assert!(!preview.contains("The selection is empty."), "{preview}");
+        assert!(preview.contains("Apply as Layer"), "{preview}");
+
+        app.discard_preview();
+        let (label, empty) = app.panel_scope();
+        assert_eq!((label, empty), ("Current selection", true));
+        assert_ne!(app.cached_live_allocation(), Some(allocation));
+        assert_eq!(
+            app.cached_live_allocation(),
+            Some(active_mask(&app).allocation())
+        );
+        let _ = frame_text(&mut app);
+        let idle = frame_text(&mut app);
+        assert!(idle.contains("The selection is empty."), "{idle}");
+    }
+
     #[test]
     fn the_panel_follows_the_scripted_provider_capabilities() {
         use std::sync::Arc;

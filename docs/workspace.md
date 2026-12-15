@@ -14,7 +14,7 @@ The workspace is a bounded desktop. Each thing on it is a window: the toolbar, t
 | Shared tools | `LascauxApp` | the current tool, the brush, the selection mode. They do not move when the focused painting changes |
 | Transient gesture | `World` plus `LascauxApp` | a title drag, an edge drag, or a stroke, pan, or selection. The world remembers which window owns it until the pointer comes up |
 | Transient GPU | the focused and other visible `Canvas` values | the texture, the checkerboard, and the selection outline. A hidden or fully off-screen view drops them. An unchanged revision is not uploaded again |
-| Generation preview | `LascauxApp` | the raster, the target document and layer, the prompt, the provider and model, visibility, and opacity. It is drawn only on that document, and it is not a layer until Apply |
+| Generation preview | `LascauxApp` | the raster, the target document and layer, the prompt, the provider and model, visibility, opacity, and the coverage captured with the request. It is drawn only on that document, and it is not a layer until Apply |
 
 `World` can hold two views of one document. The window does not open the second one.
 
