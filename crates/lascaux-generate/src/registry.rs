@@ -31,10 +31,12 @@ impl ProviderRegistry {
         }
     }
 
-    /// OpenAI, then any later built-in. The browser entry cannot call the network.
+    /// OpenAI, then Gemini. OpenAI stays first, so it remains the default.
+    /// The browser entry cannot call the network.
     pub fn builtin() -> Self {
         let mut registry = Self::new();
         registry.register(Arc::new(crate::OpenAiProvider::builtin()));
+        registry.register(Arc::new(crate::GeminiProvider::builtin()));
         registry
     }
 
@@ -220,7 +222,7 @@ mod tests {
         registry.register(Arc::clone(&scripted) as Arc<dyn ImageProvider>);
 
         let listed = registry.list();
-        assert_eq!(listed.len(), 2);
+        assert_eq!(listed.len(), 3);
         assert_eq!(listed[0].id, "openai");
         assert_eq!(listed[0].name, "OpenAI");
         assert_eq!(listed[0].models[0].id, "gpt-image-2.5-flare");
@@ -228,9 +230,12 @@ mod tests {
         assert!(openai.text_to_image && openai.image_to_image);
         assert_eq!(openai.max_reference_images, 1);
 
-        assert_eq!(listed[1].id, "scripted");
-        let prompt = &listed[1].models[0];
-        let edit = &listed[1].models[1];
+        assert_eq!(listed[1].id, "gemini");
+        assert_eq!(listed[1].models[0].id, "gemini-nano-banana-3");
+
+        assert_eq!(listed[2].id, "scripted");
+        let prompt = &listed[2].models[0];
+        let edit = &listed[2].models[1];
         assert_eq!(prompt.id, "scripted-prompt");
         assert!(prompt.capabilities.text_to_image);
         assert!(!prompt.capabilities.image_to_image);
@@ -245,6 +250,8 @@ mod tests {
         let described = registry.describe();
         assert!(described.contains("openai OpenAI"), "{described}");
         assert!(described.contains("gpt-image-2.5-flare"), "{described}");
+        assert!(described.contains("gemini Gemini"), "{described}");
+        assert!(described.contains("gemini-nano-banana-3"), "{described}");
         assert!(described.contains("scripted-edit"), "{described}");
         assert!(described.contains("references 2"), "{described}");
 

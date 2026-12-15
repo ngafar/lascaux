@@ -1190,6 +1190,7 @@ fn generate_without_a_key_writes_nothing() {
             "out.lascaux",
         ])
         .env_remove("OPENAI_API_KEY")
+        .env_remove("GEMINI_API_KEY")
         .output()
         .unwrap();
     assert!(!output.status.success());
@@ -1207,6 +1208,7 @@ fn providers_lists_models_and_unknown_names_write_nothing() {
         .current_dir(scratch.path())
         .args(["providers"])
         .env_remove("OPENAI_API_KEY")
+        .env_remove("GEMINI_API_KEY")
         .output()
         .unwrap();
     assert!(
@@ -1222,6 +1224,12 @@ fn providers_lists_models_and_unknown_names_write_nothing() {
     assert!(stdout.contains("image-to-image"), "{stdout}");
     assert!(stdout.contains("references 1"), "{stdout}");
     assert!(stdout.contains("OPENAI_API_KEY is not set"), "{stdout}");
+    assert!(stdout.contains("gemini Gemini"), "{stdout}");
+    assert!(stdout.contains("gemini-nano-banana-3"), "{stdout}");
+    assert!(stdout.contains("Nano Banana 3"), "{stdout}");
+    assert!(stdout.contains("gemini-nano-banana-2.1"), "{stdout}");
+    assert!(stdout.contains("gemini-3-pro-image"), "{stdout}");
+    assert!(stdout.contains("GEMINI_API_KEY is not set"), "{stdout}");
     assert!(!stdout.contains("sk-"), "{stdout}");
 
     let unknown_provider = Command::new(env!("CARGO_BIN_EXE_lascaux-cli"))
@@ -1237,6 +1245,7 @@ fn providers_lists_models_and_unknown_names_write_nothing() {
             "out.lascaux",
         ])
         .env_remove("OPENAI_API_KEY")
+        .env_remove("GEMINI_API_KEY")
         .output()
         .unwrap();
     assert!(!unknown_provider.status.success());
@@ -1257,11 +1266,36 @@ fn providers_lists_models_and_unknown_names_write_nothing() {
             "out.lascaux",
         ])
         .env_remove("OPENAI_API_KEY")
+        .env_remove("GEMINI_API_KEY")
         .output()
         .unwrap();
     assert!(!unknown_model.status.success());
     let stderr = String::from_utf8_lossy(&unknown_model.stderr);
     assert!(stderr.contains("unknown model missing"), "{stderr}");
+    assert!(!stderr.contains("OPENAI_API_KEY"), "{stderr}");
+    assert!(!scratch.path().join("out.lascaux").exists());
+
+    let gemini = Command::new(env!("CARGO_BIN_EXE_lascaux-cli"))
+        .current_dir(scratch.path())
+        .args([
+            "generate",
+            "in.png",
+            "--prompt",
+            "a red circle",
+            "--provider",
+            "gemini",
+            "--model",
+            "gemini-nano-banana-2.1",
+            "-o",
+            "out.lascaux",
+        ])
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("GEMINI_API_KEY")
+        .output()
+        .unwrap();
+    assert!(!gemini.status.success());
+    let stderr = String::from_utf8_lossy(&gemini.stderr);
+    assert!(stderr.contains("GEMINI_API_KEY is not set"), "{stderr}");
     assert!(!stderr.contains("OPENAI_API_KEY"), "{stderr}");
     assert!(!scratch.path().join("out.lascaux").exists());
 }
