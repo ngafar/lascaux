@@ -6,9 +6,11 @@ const BUTTON: f32 = 28.0;
 pub(crate) fn show(app: &mut LascauxApp, ui: &mut egui::Ui) {
     let tool = app.tool();
     let mut picked = None;
-    egui::ScrollArea::vertical().show(ui, |ui| {
-        show_buttons(ui, tool, &mut picked);
-    });
+    egui::ScrollArea::vertical()
+        .id_salt("tools")
+        .show(ui, |ui| {
+            show_buttons(ui, tool, &mut picked);
+        });
     if let Some(tool) = picked {
         app.select_tool(tool);
     }
