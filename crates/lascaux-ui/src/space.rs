@@ -139,6 +139,9 @@ fn show_object(app: &mut LascauxApp, ui: &mut egui::Ui, id: ObjectId, origin: eg
                 });
             });
         }
+        ObjectRole::Inspector => {
+            show_contents(ui, body, |ui| super::objects::show_inspector(app, ui));
+        }
         ObjectRole::Artwork => {
             if let Some(view) = app.world.view_of(id) {
                 let drive = drives(app, id, origin, ui);
@@ -170,6 +173,13 @@ fn show_object(app: &mut LascauxApp, ui: &mut egui::Ui, id: ObjectId, origin: eg
         && let Some(pos) = ui.input(|input| input.pointer.interact_pos())
     {
         let _ = app.world.update_gesture(to_world(origin, pos));
+    }
+    if role == ObjectRole::Artwork
+        && let Some(view) = app.world.view_of(id)
+        && let Some(document) = app.world.document_for_view(view)
+        && let Some(object) = app.objects.artwork_for(document)
+    {
+        title_response.context_menu(|ui| super::objects::capability_menu(app, ui, object));
     }
     paint_title(ui, title_drag, &title_for(app, id, role));
 
@@ -207,7 +217,10 @@ fn show_object(app: &mut LascauxApp, ui: &mut egui::Ui, id: ObjectId, origin: eg
                     app.close_view(view);
                 }
             }
-            ObjectRole::Toolbar | ObjectRole::ToolOptions | ObjectRole::Layers => {
+            ObjectRole::Toolbar
+            | ObjectRole::ToolOptions
+            | ObjectRole::Layers
+            | ObjectRole::Inspector => {
                 let _ = app.world.set_visible(id, false);
                 app.sync_focus();
             }
@@ -369,6 +382,7 @@ fn title_for(app: &LascauxApp, id: ObjectId, role: ObjectRole) -> String {
         ObjectRole::Toolbar => "Tools".to_string(),
         ObjectRole::ToolOptions => "Tool".to_string(),
         ObjectRole::Layers => "Layers".to_string(),
+        ObjectRole::Inspector => "Inspector".to_string(),
         ObjectRole::Artwork => app
             .studio
             .documents()

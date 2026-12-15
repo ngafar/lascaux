@@ -2,11 +2,11 @@
 
 The studio is the set of open paintings and the workspace around them. A `.lascaux` file is one painting. Saving a project writes that file. It does not write the studio, and storing the studio does not clear a document's `*`.
 
-[Project bytes](project-format.md) hold layers, pixels, and names for one document. They do not hold the document id, the undo stack, the other open paintings, or the window frames. [Studio runtime](studio.md) owns the sessions. [Workspace](workspace.md) owns the frames.
+[Project bytes](project-format.md) hold layers, pixels, and names for one document. They do not hold the document id, the undo stack, the other open paintings, or the window frames. [Studio runtime](studio.md) owns the sessions. [Workspace](workspace.md) owns the frames. [Objects](objects.md) name the paintings and the brushes.
 
 ## What is stored
 
-The snapshot is version 1. The bytes start with `LASCSTU1`. A JSON manifest names content-addressed blobs. The same pixel buffer or selection mask is stored once.
+The snapshot manifest is version 2. The bytes still start with `LASCSTU1`. A version 1 manifest is read and given an artwork object for each open document. A JSON manifest names content-addressed blobs. The same pixel buffer or selection mask is stored once.
 
 The manifest keeps:
 
@@ -14,9 +14,10 @@ The manifest keeps:
 - each session, including undo and redo, within the shared history budget
 - file name, export name, project name, saved revision, and active layer
 - the external file, as a path or as a browser handle kept beside the snapshot
-- frames, stack order, visibility, and focus
+- frames, stack order, visibility, and focus, including the inspector
 - each view's zoom and pan
 - the shared tool, brush, and selection mode
+- studio objects and which view shows each artwork, as [objects](objects.md) describes
 
 A restored session keeps redo that sits above the current history share until the next edit. `Session::restore` does not trim.
 

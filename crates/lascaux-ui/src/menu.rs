@@ -69,6 +69,29 @@ pub(crate) fn show(app: &mut LascauxApp, ui: &mut egui::Ui) {
                 app.open_generate();
             }
         });
+        ui.menu_button("Object", |ui| {
+            if plain(ui, enabled, "New Brush from Current") {
+                app.capture_brush_from_current();
+            }
+            ui.separator();
+            let ids: Vec<_> = app.objects.ids().collect();
+            if ids.is_empty() {
+                ui.label("No objects");
+            }
+            for id in ids {
+                let Ok(name) = app.objects.name(id) else {
+                    continue;
+                };
+                let kind = app
+                    .objects
+                    .kind(id)
+                    .map(|kind| kind.label())
+                    .unwrap_or("Object");
+                if plain(ui, true, &format!("{kind}: {name}")) {
+                    app.inspect_object(id, false);
+                }
+            }
+        });
         ui.menu_button("View", |ui| {
             if item(ui, has_document, "Fit on Screen", Action::FitOnScreen) {
                 app.view_mut().fit();
@@ -100,6 +123,17 @@ pub(crate) fn show(app: &mut LascauxApp, ui: &mut egui::Ui) {
                 && let Some(view) = open_view
             {
                 app.close_view(view);
+            }
+            let closed = app.objects.closed_views();
+            if !closed.is_empty() {
+                ui.separator();
+                ui.label("Closed views");
+                for id in closed {
+                    let label = app.objects.name(id).unwrap_or("Artwork").to_string();
+                    if plain(ui, true, &label) {
+                        app.show_object(id);
+                    }
+                }
             }
             ui.separator();
             let ids: Vec<_> = app.studio.documents().collect();

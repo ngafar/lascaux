@@ -8,8 +8,7 @@
 //! several live views of the same painting.
 //!
 //! The fields are plain data: ids, rectangles, booleans, and enums. Nothing here
-//! is an egui type or a GPU handle. Step 12 can store this model. This step does
-//! not write it to disk.
+//! is an egui type or a GPU handle. The studio snapshot stores this model.
 
 use serde::{Deserialize, Serialize};
 
@@ -36,6 +35,8 @@ const OPTIONS_CONTENT_HEIGHT: f32 = 36.0;
 const OPTIONS_HEIGHT: f32 = TITLE_BAR + OPTIONS_CONTENT_HEIGHT + FRAME_PAD;
 const OPTIONS_MIN_WIDTH: f32 = 420.0;
 const LAYERS_WIDTH: f32 = 220.0;
+const INSPECTOR_WIDTH: f32 = 260.0;
+const INSPECTOR_HEIGHT: f32 = 280.0;
 
 /// One floating object in the workspace.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -71,6 +72,7 @@ pub enum ObjectRole {
     Toolbar,
     ToolOptions,
     Layers,
+    Inspector,
     Artwork,
 }
 
@@ -340,6 +342,7 @@ impl World {
         let mut toolbar = false;
         let mut options = false;
         let mut layers = false;
+        let mut inspector = false;
         for object in &record.objects {
             if !seen_objects.insert(object.id) || object.id == 0 || object.id >= record.next_object
             {
@@ -372,6 +375,7 @@ impl World {
                         ObjectRole::Toolbar => &mut toolbar,
                         ObjectRole::ToolOptions => &mut options,
                         ObjectRole::Layers => &mut layers,
+                        ObjectRole::Inspector => &mut inspector,
                         ObjectRole::Artwork => unreachable!(),
                     };
                     if *slot {
@@ -383,6 +387,37 @@ impl World {
         }
         if !toolbar || !options || !layers {
             return Err("studio layout is missing a tool window".to_string());
+        }
+        let mut record = record;
+        if !inspector {
+            if record.next_object == 0 {
+                return Err("studio layout has an invalid object id".to_string());
+            }
+            let id = record.next_object;
+            record.next_object = record
+                .next_object
+                .checked_add(1)
+                .ok_or_else(|| "studio layout has an invalid object id".to_string())?;
+            record.next_z = record
+                .next_z
+                .checked_add(1)
+                .ok_or_else(|| "studio layout has an invalid stack".to_string())?;
+            let frame = record_rect(chrome_frame(
+                ObjectRole::Inspector,
+                rect_from(record.bounds),
+            ));
+            record.objects.push(ObjectRecord {
+                id,
+                role: ObjectRole::Inspector,
+                document: None,
+                view: None,
+                frame,
+                visible: true,
+                z: record.next_z,
+                focus_eligible: true,
+                maximized: false,
+                restore: None,
+            });
         }
         if record.objects.iter().any(|object| object.z > record.next_z) {
             return Err("studio layout has an invalid stack".to_string());
@@ -706,6 +741,7 @@ impl World {
             ObjectRole::Toolbar,
             ObjectRole::ToolOptions,
             ObjectRole::Layers,
+            ObjectRole::Inspector,
         ];
         let ids: Vec<_> = tools.iter().filter_map(|role| self.chrome(*role)).collect();
         let bounds = self.bounds;
@@ -743,6 +779,7 @@ impl World {
             ObjectRole::Toolbar,
             ObjectRole::ToolOptions,
             ObjectRole::Layers,
+            ObjectRole::Inspector,
         ] {
             if let Some(id) = self.chrome(role)
                 && let Some(object) = self.object_mut(id)
@@ -802,6 +839,7 @@ impl World {
             ObjectRole::Toolbar,
             ObjectRole::ToolOptions,
             ObjectRole::Layers,
+            ObjectRole::Inspector,
         ] {
             if self.chrome(role).is_none() {
                 let id = self.mint_object();
@@ -827,10 +865,12 @@ impl World {
         let toolbar = chrome_frame(ObjectRole::Toolbar, bounds);
         let options = chrome_frame(ObjectRole::ToolOptions, bounds);
         let layers = chrome_frame(ObjectRole::Layers, bounds);
+        let inspector = chrome_frame(ObjectRole::Inspector, bounds);
         for (role, frame) in [
             (ObjectRole::Toolbar, toolbar),
             (ObjectRole::ToolOptions, options),
             (ObjectRole::Layers, layers),
+            (ObjectRole::Inspector, inspector),
         ] {
             if let Some(id) = self.chrome(role)
                 && let Some(object) = self.object_mut(id)
@@ -998,6 +1038,10 @@ fn chrome_frame(role: ObjectRole, bounds: WorldRect) -> WorldRect {
             let height = (bounds.height - MARGIN * 2.0).max(120.0);
             WorldRect::new(x, MARGIN, LAYERS_WIDTH, height)
         }
+        ObjectRole::Inspector => {
+            let y = (bounds.bottom() - MARGIN - INSPECTOR_HEIGHT).max(MARGIN);
+            WorldRect::new(MARGIN, y, INSPECTOR_WIDTH, INSPECTOR_HEIGHT)
+        }
         ObjectRole::Artwork => content_slot(bounds),
     }
 }
@@ -1015,6 +1059,7 @@ fn minimum_size(role: ObjectRole) -> (f32, f32) {
         ObjectRole::Toolbar => (TOOLBAR_WIDTH, TOOLBAR_HEIGHT),
         ObjectRole::ToolOptions => (OPTIONS_MIN_WIDTH, OPTIONS_HEIGHT),
         ObjectRole::Layers => (160.0, 120.0),
+        ObjectRole::Inspector => (220.0, 180.0),
         ObjectRole::Artwork => (180.0, 140.0),
     }
 }

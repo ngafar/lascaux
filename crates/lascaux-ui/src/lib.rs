@@ -12,6 +12,7 @@ mod dialogs;
 mod generate;
 mod layers;
 mod menu;
+mod objects;
 mod options;
 mod painting;
 mod panels;
@@ -35,9 +36,9 @@ use lascaux_engine::{
 };
 pub use lascaux_studio::DocumentId;
 use lascaux_studio::{
-    CaptureCache, DocumentChrome, EncodedStudio, FileAssociation, ObjectId, Studio, StudioChrome,
-    StudioImage, ToolChrome, ViewChrome, ViewId, World, WorldRect, capture_studio, from_portable,
-    mode_label, restore_studio, to_portable,
+    CaptureCache, Catalog, DocumentChrome, EncodedStudio, FileAssociation, ObjectId,
+    ObjectIdentity, Studio, StudioChrome, StudioImage, ToolChrome, ViewChrome, ViewId, World,
+    WorldRect, capture_studio, from_portable, mode_label, restore_studio, to_portable,
 };
 
 use canvas::Canvas;
@@ -74,6 +75,13 @@ struct LascauxApp {
     studio: Studio,
     /// Frames, stacking, and which view owns the pointer. Not the pixels.
     world: World,
+    /// Artwork and brushes. Independent of the window frames.
+    objects: Catalog,
+    /// The object shown in the inspector.
+    inspected: Option<ObjectIdentity>,
+    /// In-progress rename. Committed through the catalog.
+    name_draft: Option<String>,
+    focus_name: bool,
     document_id: Option<DocumentId>,
     /// One context per open document. Visibility does not change the shape.
     contexts: BTreeMap<DocumentId, DocumentContext>,
@@ -158,6 +166,10 @@ impl LascauxApp {
         let mut app = Self {
             studio: Studio::new(),
             world: World::new(WorldRect::new(0.0, 0.0, 960.0, 600.0)),
+            objects: Catalog::new(),
+            inspected: None,
+            name_draft: None,
+            focus_name: false,
             document_id: None,
             contexts: BTreeMap::new(),
             views: BTreeMap::new(),
@@ -253,8 +265,14 @@ impl LascauxApp {
                 opacity_draft: None,
             },
         );
+        self.objects
+            .insert_artwork(document_id, UNTITLED)
+            .expect("the startup document is not an object yet");
         let opened = self.world.open_view(document_id);
         self.views.insert(opened.view, Canvas::new());
+        if let Some(object) = self.objects.artwork_for(document_id) {
+            let _ = self.objects.set_view(object, Some(opened.view));
+        }
         self.document_id = Some(document_id);
         let _ = self.world.take_changed();
         self.platform.bind_opened_project(document_id, false);
@@ -268,6 +286,10 @@ impl LascauxApp {
     fn apply_restored(&mut self, restored: lascaux_studio::RestoredStudio, bind_files: bool) {
         self.studio = restored.studio;
         self.world = restored.world;
+        self.objects = restored.objects;
+        self.inspected = None;
+        self.name_draft = None;
+        self.focus_name = false;
         self.arranged = true;
         self.contexts.clear();
         self.views.clear();
@@ -347,6 +369,7 @@ impl LascauxApp {
         if let Some(id) = self.document_id {
             let _ = self.studio.switch(id);
         }
+        self.inspected = self.document_id.and_then(|id| self.objects.artwork_for(id));
         let _ = self.world.take_changed();
         self.art_cache = None;
         // A restored backup is a new studio in this window. It does not make
@@ -454,6 +477,7 @@ impl LascauxApp {
             &self.studio,
             &self.world,
             &chrome,
+            &self.objects,
             &mut self.art_cache,
             self.art_stamp,
             self.generation,
@@ -604,14 +628,16 @@ impl LascauxApp {
                 self.debounce = None;
                 let studio = self.studio.clone();
                 let world = self.world.clone();
+                let objects = self.objects.clone();
                 let chrome = self.current_chrome();
                 let sender = self.pack_sender.clone();
                 let ctx = ctx.clone();
                 thread::spawn(move || {
                     let mut cache = None;
-                    let encoded =
-                        capture_studio(&studio, &world, &chrome, &mut cache, stamp, generation)
-                            .map_err(|error| error.to_string());
+                    let encoded = capture_studio(
+                        &studio, &world, &chrome, &objects, &mut cache, stamp, generation,
+                    )
+                    .map_err(|error| error.to_string());
                     let message = match (encoded, cache) {
                         (Ok(encoded), Some(packed)) => PackedStudio {
                             generation,
@@ -1560,6 +1586,9 @@ impl LascauxApp {
                 opacity_draft: None,
             },
         );
+        self.objects
+            .insert_artwork(id, self.contexts[&id].file_name.clone())
+            .expect("a new document has no artwork yet");
         self.attach_view(id);
         self.modal = Modal::None;
         self.platform.bind_opened_project(id, project);
@@ -1567,10 +1596,24 @@ impl LascauxApp {
     }
 
     fn attach_view(&mut self, id: DocumentId) {
-        let opened = self.world.open_view(id);
-        let mut canvas = Canvas::new();
-        canvas.fit();
-        self.views.insert(opened.view, canvas);
+        let Some(object) = self.objects.artwork_for(id) else {
+            let opened = self.world.open_view(id);
+            let mut canvas = Canvas::new();
+            canvas.fit();
+            self.views.insert(opened.view, canvas);
+            self.sync_focus();
+            return;
+        };
+        if self.world.artwork_for(id).is_none() {
+            let _ = self.objects.set_view(object, None);
+        }
+        if let Ok(opened) = self.objects.show(object, &mut self.world) {
+            self.views.entry(opened.view).or_insert_with(|| {
+                let mut canvas = Canvas::new();
+                canvas.fit();
+                canvas
+            });
+        }
         self.sync_focus();
     }
 
@@ -1611,6 +1654,10 @@ impl LascauxApp {
         if !self.studio.is_open(id) {
             return;
         }
+        if let Some(object) = self.objects.artwork_for(id) {
+            self.finish_delete(object);
+            return;
+        }
         self.cancel_gestures();
         self.world.end_gesture();
         for view in self.world.close_document(id) {
@@ -1635,10 +1682,15 @@ impl LascauxApp {
         }
         self.cancel_gestures();
         self.world.end_gesture();
-        if self.world.close_view(view).is_ok() {
+        if let Some(object) = self.objects.object_for_view(view) {
+            if let Ok(closed) = self.objects.close_view(object, &mut self.world) {
+                self.views.remove(&closed);
+            }
+        } else if self.world.close_view(view).is_ok() {
             self.views.remove(&view);
         }
         self.sync_focus();
+        self.mark_chrome();
     }
 
     fn focus_object(&mut self, id: ObjectId) {
@@ -1706,6 +1758,10 @@ impl LascauxApp {
     }
 
     fn document_title(&self, id: DocumentId) -> String {
+        let object_name = self
+            .objects
+            .artwork_for(id)
+            .and_then(|object| self.objects.name(object).ok().map(str::to_string));
         let context = self
             .contexts
             .get(&id)
@@ -1716,7 +1772,8 @@ impl LascauxApp {
             .expect("the document is open")
             .revision();
         let star = if revision != context.saved { "*" } else { "" };
-        format!("{}{star}", context.file_name)
+        let name = object_name.as_deref().unwrap_or(context.file_name.as_str());
+        format!("{name}{star}")
     }
 
     pub(crate) fn discard_prompt(&self) -> String {
@@ -2128,6 +2185,7 @@ mod tests {
         requests: Rc<RefCell<Vec<Request>>>,
         unsaved: Rc<Cell<bool>>,
         bind_count: Rc<Cell<u32>>,
+        last_bind: Rc<Cell<Option<(u64, bool)>>>,
         /// When set, the shell reports that generation is unavailable.
         generation_blocked: Rc<Cell<bool>>,
     }
@@ -2155,8 +2213,9 @@ mod tests {
                 .push(Request::Save { save, bytes, reply });
         }
 
-        fn bind_opened_project(&self, _document: super::DocumentId, _bound: bool) {
+        fn bind_opened_project(&self, document: super::DocumentId, bound: bool) {
             self.bind_count.set(self.bind_count.get() + 1);
+            self.last_bind.set(Some((document.raw(), bound)));
         }
 
         fn set_unsaved(&self, unsaved: bool) {
@@ -6003,5 +6062,116 @@ mod tests {
             ),
         );
         assert_eq!(app.session().document().layer_ids().count(), before);
+    }
+
+    #[test]
+    fn activating_a_brush_leaves_the_saved_object_and_focuses_the_inspector() {
+        let (mut app, _) = app();
+        app.brush.size = 9.0;
+        app.brush.color = [1, 2, 3];
+        app.brush.opacity = 0.25;
+        app.select_tool(Tool::Eraser);
+        app.capture_brush_from_current();
+        let id = app.inspected.expect("capturing a brush inspects it");
+        let saved = app.objects.activate(id).unwrap();
+        app.brush.size = 40.0;
+        app.brush.color = [9, 9, 9];
+        app.activate_object(id);
+        assert_eq!(app.brush.size, saved.size);
+        assert_eq!(app.brush.color, saved.color);
+        assert_eq!(app.brush.opacity, saved.opacity);
+        assert_eq!(app.objects.activate(id).unwrap(), saved);
+        assert_eq!(app.tool, Tool::Eraser);
+        let inspector = app
+            .world
+            .chrome(lascaux_studio::ObjectRole::Inspector)
+            .unwrap();
+        assert_eq!(app.world.focused(), Some(inspector));
+        assert!(app.world.focused_document().is_some());
+        assert!(app.world.is_visible(inspector));
+    }
+
+    #[test]
+    fn duplicating_artwork_does_not_reuse_the_source_file() {
+        let (mut app, platform) = app();
+        app.install(
+            Document::new(2, 2).unwrap(),
+            "source.lascaux".to_string(),
+            true,
+        );
+        let source = app.document_id.unwrap();
+        let object = app.objects.artwork_for(source).unwrap();
+        let source_pixels = app.studio.session(source).unwrap().document().clone();
+        app.duplicate_object(object);
+        let copy = app.document_id.unwrap();
+        assert_ne!(copy, source);
+        assert!(app.studio.is_open(source));
+        assert_eq!(
+            app.contexts[&source].project_name.as_deref(),
+            Some("source.lascaux")
+        );
+        assert!(app.contexts[&copy].project_name.is_none());
+        assert_eq!(platform.last_bind.get(), Some((copy.raw(), false)));
+        app.rotate();
+        assert_eq!(
+            app.studio.session(source).unwrap().document().width(),
+            source_pixels.width()
+        );
+        assert_ne!(
+            app.studio.session(copy).unwrap().revision(),
+            app.studio.session(source).unwrap().revision()
+        );
+    }
+
+    #[test]
+    fn two_documents_and_a_brush_come_back_from_restart_and_backup() {
+        let store = MemoryStudio::default();
+        let mut app = store.clone().open();
+        app.install(Document::new(4, 2).unwrap(), "one.png".to_string(), false);
+        let first = app.document_id.unwrap();
+        app.install(Document::new(3, 3).unwrap(), "two.png".to_string(), false);
+        let second = app.document_id.unwrap();
+        let view = app.world.views_of(second).next().unwrap();
+        app.close_view(view);
+        app.brush.size = 7.0;
+        app.brush.color = [4, 5, 6];
+        app.capture_brush_from_current();
+        app.brush.size = 18.0;
+        app.flush_studio().unwrap();
+
+        let mut again = store.relaunch();
+        assert_eq!(again.studio.documents().count(), 2);
+        assert_eq!(again.world.views_of(second).count(), 0);
+        assert!(again.world.views_of(first).next().is_some());
+        assert_eq!(again.brush.size, 18.0);
+        let brush = again
+            .objects
+            .ids()
+            .find(|id| again.objects.kind(*id).unwrap() == lascaux_studio::ObjectType::Brush)
+            .unwrap();
+        assert_eq!(again.objects.activate(brush).unwrap().size, 7.0);
+        assert_eq!(again.objects.activate(brush).unwrap().color, [4, 5, 6]);
+        let closed = again.objects.artwork_for(second).unwrap();
+        assert!(again.objects.closed_views().contains(&closed));
+        again.show_object(closed);
+        assert_eq!(again.world.views_of(second).count(), 1);
+        assert_eq!(again.world.focused_document(), Some(second));
+
+        again.brush.size = 7.0;
+        let closed_view = again.world.views_of(second).next().unwrap();
+        again.close_view(closed_view);
+        again.flush_studio().unwrap();
+        again.backup_studio();
+        again.receive_file_events();
+        let bytes = store.backup_bytes.borrow().clone().unwrap();
+        let restored =
+            lascaux_studio::restore_studio(&lascaux_studio::from_portable(&bytes).unwrap())
+                .unwrap();
+        assert_eq!(restored.studio.documents().count(), 2);
+        assert_eq!(restored.world.views_of(second).count(), 0);
+        assert!(restored.objects.ids().any(|id| {
+            restored.objects.kind(id).unwrap() == lascaux_studio::ObjectType::Brush
+                && restored.objects.activate(id).unwrap().size == 7.0
+        }));
     }
 }

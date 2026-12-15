@@ -5,6 +5,7 @@
 //! files. Zoom and pan stay on the view in the frontend. See `docs/studio.md`
 //! and `docs/workspace.md`.
 
+mod objects;
 mod residency;
 mod world;
 
@@ -220,6 +221,10 @@ impl Studio {
     }
 }
 
+pub use objects::{
+    ArtworkDuplicate, BrushSpec, Capability, Catalog, Inspection, ObjectError, ObjectIdentity,
+    ObjectType, Property, PropertyId, PropertyValue, Removed,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use residency::DirectoryStore;
 pub use residency::{

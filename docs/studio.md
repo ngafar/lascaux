@@ -21,6 +21,7 @@ A save copies its destination when the request starts. Closing that document doe
 | State | Owner | Examples |
 | --- | --- | --- |
 | Document | `Session` inside `Studio` | pixels, layers, selection, undo, redo, revision |
+| Objects | `Catalog` in `lascaux-studio` | identity, type, name, brush settings, which view shows an artwork. See [docs/objects.md](objects.md) |
 | Document identity | `Studio` | `DocumentId`, open order from `documents` |
 | World | `World` | frames, stack order, visibility, focus, gesture ownership. See [docs/workspace.md](workspace.md) |
 | View | one `Canvas` per `ViewId` | zoom, pan, and the texture while that view is visible. A hidden view keeps zoom and pan and releases its texture |
@@ -33,4 +34,4 @@ The studio crate does not depend on egui, a window, a browser, or file storage. 
 
 ## Later
 
-The open studio is stored by the shell, as [studio residency](residency.md) describes. An object system, inspectors, scripting, and instruments are not part of this runtime. `Studio::documents` is the open order. Zoom and pan stay on the view, outside the session. The world model is plain data, and the snapshot stores those frames without egui types or GPU handles.
+The open studio is stored by the shell, as [studio residency](residency.md) describes. [Objects](objects.md) name the open paintings and the saved brushes. Scripting and instruments are not part of this runtime. `Studio::documents` is the open order. Zoom and pan stay on the view, outside the session. The world model is plain data, and the snapshot stores those frames without egui types or GPU handles.

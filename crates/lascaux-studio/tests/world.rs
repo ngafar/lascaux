@@ -277,6 +277,7 @@ fn reset_layout_shows_tools_and_restores_the_default_frames() {
         ObjectRole::Toolbar,
         ObjectRole::ToolOptions,
         ObjectRole::Layers,
+        ObjectRole::Inspector,
     ] {
         let left = world.frame(world.chrome(role).unwrap()).unwrap();
         let right = fresh.frame(fresh.chrome(role).unwrap()).unwrap();

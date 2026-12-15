@@ -17,10 +17,13 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+use crate::objects::{BrushSpec, Catalog, ObjectError, ObjectType, StoredObject};
 use crate::world::{World, WorldRecord};
 use crate::{DocumentId, Studio};
 
-const FORMAT_VERSION: u32 = 1;
+/// Manifests this build writes. Version 1 is still read and gains artwork objects.
+const FORMAT_VERSION: u32 = 2;
+const READABLE_VERSIONS: &[u32] = &[1, 2];
 const MAGIC: &[u8; 8] = b"LASCSTU1";
 const MAX_NAME: usize = 4096;
 const MAX_MANIFEST: usize = 32 * 1024 * 1024;
@@ -105,6 +108,7 @@ pub struct RestoredStudio {
     pub studio: Studio,
     pub world: World,
     pub chrome: StudioChrome,
+    pub objects: Catalog,
 }
 
 /// Manifest plus the pixel and mask blobs it names.
@@ -160,6 +164,7 @@ pub fn capture_studio(
     studio: &Studio,
     world: &World,
     chrome: &StudioChrome,
+    objects: &Catalog,
     cache: &mut Option<CaptureCache>,
     art_stamp: u64,
     generation: u64,
@@ -177,6 +182,7 @@ pub fn capture_studio(
             };
             (documents, blobs)
         });
+    objects.check_open(studio, world).map_err(object_error)?;
     let (documents, blobs) = if let Some(reused) = reused {
         reused
     } else {
@@ -215,6 +221,7 @@ pub fn capture_studio(
             brush_opacity: chrome.tools.brush_opacity,
             selection_mode: chrome.tools.selection_mode.clone(),
         },
+        objects: objects_manifest(objects),
     };
     let bytes = serde_json::to_vec(&manifest).map_err(|_| ResidencyError::Corrupt)?;
     if bytes.is_empty() || bytes.len() > MAX_MANIFEST {
@@ -270,7 +277,8 @@ pub fn restore_studio(image: &StudioImage) -> Result<RestoredStudio, ResidencyEr
         active,
         sessions,
     );
-    let world = World::from_record(manifest.world).map_err(ResidencyError::Message)?;
+    let world = World::from_record(manifest.world.clone()).map_err(ResidencyError::Message)?;
+    let objects = restore_objects(&manifest, &studio, &world)?;
     let views = manifest
         .views
         .into_iter()
@@ -296,6 +304,7 @@ pub fn restore_studio(image: &StudioImage) -> Result<RestoredStudio, ResidencyEr
                 selection_mode: manifest.tools.selection_mode,
             },
         },
+        objects,
     })
 }
 
@@ -778,7 +787,8 @@ fn parse_manifest(bytes: &[u8]) -> Result<Manifest, ResidencyError> {
         .get("format_version")
         .and_then(|version| version.as_u64())
         .ok_or(ResidencyError::Corrupt)?;
-    if version != u64::from(FORMAT_VERSION) {
+    let version = u32::try_from(version).map_err(|_| ResidencyError::UnsupportedVersion)?;
+    if !READABLE_VERSIONS.contains(&version) {
         return Err(ResidencyError::UnsupportedVersion);
     }
     let manifest: Manifest = serde_json::from_value(value).map_err(|_| ResidencyError::Corrupt)?;
@@ -875,6 +885,83 @@ fn mode_name(name: &str) -> bool {
     matches!(name, "replace" | "add" | "subtract" | "intersect")
 }
 
+fn objects_manifest(catalog: &Catalog) -> ObjectsManifest {
+    ObjectsManifest {
+        next_id: catalog.next_id(),
+        items: catalog
+            .to_stored()
+            .into_iter()
+            .map(|object| ObjectItemManifest {
+                id: object.id,
+                kind: match object.kind {
+                    ObjectType::Artwork => "artwork".to_string(),
+                    ObjectType::Brush => "brush".to_string(),
+                },
+                name: object.name,
+                document: object.document,
+                view: object.view,
+                size: object.brush.map(|brush| brush.size),
+                color: object.brush.map(|brush| brush.color),
+                opacity: object.brush.map(|brush| brush.opacity),
+            })
+            .collect(),
+    }
+}
+
+fn restore_objects(
+    manifest: &Manifest,
+    studio: &Studio,
+    world: &World,
+) -> Result<Catalog, ResidencyError> {
+    if manifest.format_version == 1 {
+        let names = manifest
+            .documents
+            .iter()
+            .map(|document| {
+                (
+                    DocumentId::from_raw(document.id),
+                    document.file_name.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut catalog = Catalog::artwork_for_documents(studio, &names).map_err(object_error)?;
+        catalog.bind_open_views(world);
+        return Ok(catalog);
+    }
+    let mut items = Vec::with_capacity(manifest.objects.items.len());
+    for item in &manifest.objects.items {
+        let kind = match item.kind.as_str() {
+            "artwork" => ObjectType::Artwork,
+            "brush" => ObjectType::Brush,
+            _ => return Err(ResidencyError::Corrupt),
+        };
+        let brush = match (item.size, item.color, item.opacity) {
+            (None, None, None) => None,
+            (Some(size), Some(color), Some(opacity)) => Some(BrushSpec {
+                size,
+                color,
+                opacity,
+            }),
+            _ => return Err(ResidencyError::Corrupt),
+        };
+        items.push(StoredObject {
+            id: item.id,
+            kind,
+            name: item.name.clone(),
+            document: item.document,
+            view: item.view,
+            brush,
+        });
+    }
+    let catalog = Catalog::from_stored(manifest.objects.next_id, items).map_err(object_error)?;
+    catalog.check_open(studio, world).map_err(object_error)?;
+    Ok(catalog)
+}
+
+fn object_error(error: ObjectError) -> ResidencyError {
+    ResidencyError::Message(error.to_string())
+}
+
 fn association_record(association: &FileAssociation) -> AssociationManifest {
     match association {
         FileAssociation::None => AssociationManifest {
@@ -959,6 +1046,9 @@ struct Manifest {
     world: WorldRecord,
     views: Vec<ViewManifest>,
     tools: ToolManifest,
+    /// Absent on a version 1 snapshot. Those documents become artwork on restore.
+    #[serde(default)]
+    objects: ObjectsManifest,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1037,6 +1127,46 @@ struct ToolManifest {
     brush_color: [u8; 3],
     brush_opacity: f32,
     selection_mode: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ObjectsManifest {
+    #[serde(default = "default_object_id")]
+    next_id: u64,
+    #[serde(default)]
+    items: Vec<ObjectItemManifest>,
+}
+
+impl Default for ObjectsManifest {
+    fn default() -> Self {
+        Self {
+            next_id: default_object_id(),
+            items: Vec::new(),
+        }
+    }
+}
+
+fn default_object_id() -> u64 {
+    1
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ObjectItemManifest {
+    id: u64,
+    kind: String,
+    name: String,
+    #[serde(default)]
+    document: Option<u64>,
+    #[serde(default)]
+    view: Option<u64>,
+    #[serde(default)]
+    size: Option<f32>,
+    #[serde(default)]
+    color: Option<[u8; 3]>,
+    #[serde(default)]
+    opacity: Option<f32>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -1,6 +1,6 @@
 # Workspace
 
-The workspace is a bounded desktop. Each thing on it is a window: the toolbar, the tool options, the layers panel, and one view of each open painting. The windows overlap. The one under the pointer is the one on top. The frames are stored with the studio and are not a docking system. [Studio runtime](studio.md) still owns the sessions. [Studio residency](residency.md) says what is stored.
+The workspace is a bounded desktop. Each thing on it is a window: the toolbar, the tool options, the layers panel, the inspector, and one view of each open painting. The windows overlap. The one under the pointer is the one on top. The frames are stored with the studio and are not a docking system. [Studio runtime](studio.md) still owns the sessions. [Objects](objects.md) name the paintings and the brushes. Moving or resizing a frame does not change an object's name or properties. [Studio residency](residency.md) says what is stored.
 
 ## What owns which state
 
@@ -9,6 +9,7 @@ The workspace is a bounded desktop. Each thing on it is a window: the toolbar, t
 | Document | `Session` inside `Studio` | pixels, layers, selection, undo, redo, revision |
 | Document identity | `Studio` | `DocumentId`. A file does not store it |
 | World | `World` in `lascaux-studio` | frame, stack order, visibility, focus, which object owns the pointer. No egui types and no GPU handles |
+| Objects | `Catalog` in `lascaux-studio` | identity, type, name, brush settings, and which view shows an artwork. The frame is not part of the object |
 | View | `ViewId` in the world, zoom and pan on a `Canvas` | one view per painting for now. The ids are a separate sequence from `DocumentId`, so a later step can open a second view |
 | Document chrome | one context per open document | file name, saved revision, status, active layer, drafts |
 | Shared tools | `LascauxApp` | the current tool, the brush, the selection mode. They do not move when the focused painting changes |
