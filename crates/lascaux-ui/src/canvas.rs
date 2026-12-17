@@ -485,9 +485,17 @@ impl Canvas {
                     if let Some(pos) = response.hover_pos().or(response.interact_pointer_pos()) {
                         let radius = paint.painting.diameter(*paint.settings) * 0.5 * view.zoom()
                             / screen.pixels_per_point;
+                        // Clamp to a minimum so the contrasting ring is always large
+                        // enough to be visible on both light and dark backgrounds.
+                        let radius = radius.max(3.0);
                         ui.painter().circle_stroke(
                             pos,
-                            radius.max(0.5),
+                            radius,
+                            egui::Stroke::new(1.5, egui::Color32::BLACK),
+                        );
+                        ui.painter().circle_stroke(
+                            pos,
+                            radius - 1.0,
                             egui::Stroke::new(1.0, egui::Color32::WHITE),
                         );
                     }
