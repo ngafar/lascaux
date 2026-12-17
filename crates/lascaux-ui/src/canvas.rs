@@ -485,34 +485,19 @@ impl Canvas {
                     if let Some(pos) = response.hover_pos().or(response.interact_pointer_pos()) {
                         let radius = paint.painting.diameter(*paint.settings) * 0.5 * view.zoom()
                             / screen.pixels_per_point;
-                        let radius = radius.max(0.5);
-                        if radius >= 1.5 {
-                            // Scale with brush size: dark outer + light inner ring.
-                            ui.painter().circle_stroke(
-                                pos,
-                                radius,
-                                egui::Stroke::new(1.5, egui::Color32::BLACK),
-                            );
-                            ui.painter().circle_stroke(
-                                pos,
-                                radius - 1.0,
-                                egui::Stroke::new(1.0, egui::Color32::WHITE),
-                            );
-                        } else {
-                            // Fixed-size contrasting marker: stays visible at
-                            // tiny brush sizes where a scaled ring would be
-                            // too small to see on either background.
-                            ui.painter().circle_stroke(
-                                pos,
-                                3.0,
-                                egui::Stroke::new(1.5, egui::Color32::BLACK),
-                            );
-                            ui.painter().circle_stroke(
-                                pos,
-                                2.0,
-                                egui::Stroke::new(1.0, egui::Color32::WHITE),
-                            );
-                        }
+                        // Clamp to a minimum so the contrasting ring is always large
+                        // enough to be visible on both light and dark backgrounds.
+                        let radius = radius.max(3.0);
+                        ui.painter().circle_stroke(
+                            pos,
+                            radius,
+                            egui::Stroke::new(1.5, egui::Color32::BLACK),
+                        );
+                        ui.painter().circle_stroke(
+                            pos,
+                            radius - 1.0,
+                            egui::Stroke::new(1.0, egui::Color32::WHITE),
+                        );
                     }
                 }
                 Tool::Hand if response.dragged() => {
