@@ -493,11 +493,15 @@ impl Canvas {
                             radius,
                             egui::Stroke::new(1.5, egui::Color32::BLACK),
                         );
-                        ui.painter().circle_stroke(
-                            pos,
-                            radius - 1.0,
-                            egui::Stroke::new(1.0, egui::Color32::WHITE),
-                        );
+                        // Only draw the inner white ring when the radius is large enough
+                        // to avoid a degenerate (zero/negative) inner circle.
+                        if radius >= 1.5 {
+                            ui.painter().circle_stroke(
+                                pos,
+                                radius - 1.0,
+                                egui::Stroke::new(1.0, egui::Color32::WHITE),
+                            );
+                        }
                     }
                 }
                 Tool::Hand if response.dragged() => {
