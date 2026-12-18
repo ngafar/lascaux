@@ -293,6 +293,58 @@ fn workflow_rejects_a_positional_array() {
 }
 
 #[test]
+fn workflow_rejects_trailing_garbage() {
+    let scratch = Scratch::new("workflow-trailing-garbage");
+    write_sample(scratch.path());
+    // A workflow is a single JSON object. Anything after the closing brace is
+    // trailing garbage and must be rejected rather than silently ignored.
+    fs::write(
+        scratch.path().join("workflow.json"),
+        r#"{"input":"in.png","commands":[],"output":"out.png"} trailing garbage"#,
+    )
+    .unwrap();
+    let output = lascaux(scratch.path(), &["run", "workflow.json"]);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("trailing characters"), "{stderr}");
+    assert!(!scratch.path().join("out.png").exists());
+}
+
+#[test]
+fn workflow_rejects_concatenated_objects() {
+    let scratch = Scratch::new("workflow-concatenated");
+    write_sample(scratch.path());
+    // Two JSON objects in a row are not one workflow; the second object is
+    // trailing input and must be rejected.
+    fs::write(
+        scratch.path().join("workflow.json"),
+        r#"{"input":"in.png","commands":[],"output":"out.png"}{"input":"in.png","commands":[],"output":"out.png"}"#,
+    )
+    .unwrap();
+    let output = lascaux(scratch.path(), &["run", "workflow.json"]);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("trailing characters"), "{stderr}");
+    assert!(!scratch.path().join("out.png").exists());
+}
+
+#[test]
+fn workflow_accepts_trailing_whitespace() {
+    let scratch = Scratch::new("workflow-trailing-whitespace");
+    let source = write_sample(scratch.path());
+    // A file that ends in newlines and spaces is valid; trailing whitespace is
+    // not trailing garbage.
+    fs::write(
+        scratch.path().join("workflow.json"),
+        "{\n  \"input\": \"in.png\",\n  \"commands\": [],\n  \"output\": \"out.png\"\n}\n\t  \n",
+    )
+    .unwrap();
+    assert_matches(scratch.path(), &source, &["run", "workflow.json"], &[]);
+}
+
+#[test]
 fn execute_and_workflow_reject_the_same_bad_command() {
     let scratch = Scratch::new("strict-parity");
     write_sample(scratch.path());

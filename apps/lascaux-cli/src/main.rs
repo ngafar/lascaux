@@ -419,9 +419,18 @@ fn run_workflow(path: &Path) -> Result<(), CliError> {
 }
 
 fn parse_workflow(text: &str) -> Result<Workflow, CliError> {
-    serde_json::Deserializer::from_str(text)
+    let mut deserializer = serde_json::Deserializer::from_str(text);
+    let workflow = deserializer
         .deserialize_map(WorkflowObject)
-        .map_err(|error| CliError::Workflow(error.to_string()))
+        .map_err(|error| CliError::Workflow(error.to_string()))?;
+    // `deserialize_map` stops at the object's closing brace, so anything after
+    // it would be silently ignored. `end` requires the input to be exhausted --
+    // trailing whitespace is fine, but trailing garbage or a second concatenated
+    // object is rejected.
+    deserializer
+        .end()
+        .map_err(|error| CliError::Workflow(error.to_string()))?;
+    Ok(workflow)
 }
 
 fn list_layers(input: &Path, commands: Vec<String>) -> Result<(), CliError> {
