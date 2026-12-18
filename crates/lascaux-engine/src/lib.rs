@@ -1,19 +1,21 @@
 //! Commands, sessions, and history.
 
+use std::fmt;
 use std::mem::replace;
 
 use lascaux_core::{
     combine, full as full_mask, gaussian_blur, invert, polygon, rectangle, resize,
     retained_mask_bytes, retained_pixel_bytes, rotate_clockwise,
 };
-use serde::{Deserialize, Serialize};
+use serde::de::{MapAccess, Visitor};
+use serde::{Deserializer, Serialize, de};
 use thiserror::Error;
 
 pub use lascaux_core::{
-    CoverageMask, Document, DocumentError, LayerId, Opacity, PaintError, PngError, PreviewPatch,
-    ProjectError, Rgba, Selection, SelectionError, SelectionMode, SharedLayer, Stroke,
-    StrokePreview, StrokeStyle, StrokeTool, document_from_png, document_from_project, paint_stroke,
-    png_bytes, png_preserves_layers, project_bytes, raster_from_png,
+    CoverageMask, Document, DocumentError, LayerId, MAX_PIXELS, Opacity, PaintError, PngError,
+    PreviewPatch, ProjectError, Rgba, Selection, SelectionError, SelectionMode, SharedLayer,
+    Stroke, StrokePreview, StrokeStyle, StrokeTool, document_from_png, document_from_project,
+    paint_stroke, png_bytes, png_preserves_layers, project_bytes, raster_from_png,
 };
 
 /// Failure from running or parsing a command.
@@ -41,7 +43,7 @@ pub enum EngineError {
 /// `opacity`, default 1), `paint_stroke`,
 /// `select_rectangle`, `select_polygon`, `select_all`, `deselect`, `invert_selection`,
 /// `undo`, or `redo`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Command {
     Resize {
@@ -95,10 +97,7 @@ pub enum Command {
         pixels: Vec<[u8; 4]>,
         name: String,
         /// Layer opacity from 0 through 1. Omitted JSON means fully opaque.
-        #[serde(
-            default = "default_layer_opacity",
-            skip_serializing_if = "layer_opacity_is_opaque"
-        )]
+        #[serde(skip_serializing_if = "layer_opacity_is_opaque")]
         opacity: f32,
     },
     /// One whole stroke. `tool` is `brush` or `eraser`. A brush requires `color`
@@ -108,7 +107,7 @@ pub enum Command {
         id: LayerId,
         #[serde(with = "stroke_tool")]
         tool: StrokeTool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(skip_serializing_if = "Option::is_none")]
         color: Option<[u8; 3]>,
         size: f32,
         opacity: f32,
@@ -189,52 +188,116 @@ mod stroke_tool {
 
 /// Parses one command object.
 ///
-/// Unknown fields and an unknown `type` return [`EngineError::InvalidCommand`].
+/// Unknown, missing, and duplicate fields, an unknown `type`, and a
+/// non-object all return [`EngineError::InvalidCommand`]. Parsing reads the
+/// `type` tag first, then streams the matching variant's fields straight from
+/// the input, so an `insert_raster_layer`'s pixels are read while bounded by
+/// [`MAX_PIXELS`] instead of first materializing a generic JSON tree.
 pub fn command_from_json(json: &str) -> Result<Command, EngineError> {
-    let value: serde_json::Value = serde_json::from_str(json).map_err(invalid_command)?;
-    let command = Command::deserialize(&value).map_err(invalid_command)?;
-    let Some(fields) = value.as_object() else {
-        return Err(EngineError::InvalidCommand(
-            "command json must be an object".to_string(),
-        ));
-    };
-    let allowed: &[&str] = match &command {
-        Command::Resize { .. } => &["type", "width", "height"],
-        Command::Rotate { .. } => &["type", "degrees"],
-        Command::GaussianBlur { .. } => &["type", "radius"],
-        Command::AddLayer => &["type"],
-        Command::DeleteLayer { .. } | Command::DuplicateLayer { .. } => &["type", "id"],
-        Command::RenameLayer { .. } => &["type", "id", "name"],
-        Command::MoveLayer { .. } => &["type", "id", "index"],
-        Command::SetLayerVisibility { .. } => &["type", "id", "visible"],
-        Command::SetLayerOpacity { .. } => &["type", "id", "opacity"],
-        Command::InsertRasterLayer { .. } => {
-            return if insert_raster_fields_ok(fields) {
-                Ok(command)
-            } else {
-                Err(EngineError::InvalidCommand(
-                    "command json has unknown or missing fields".to_string(),
-                ))
-            };
+    let tag = command_tag(json).map_err(invalid_command)?;
+    build_command(&tag, json)
+}
+
+/// Reads a command object's `type` tag, skipping the other fields.
+///
+/// The tag selects the variant that [`build_command`] parses next. Skipping a
+/// field does not materialize it, so a raster's pixels are never buffered in
+/// an intermediate tree; [`build_command`] reads them straight into the vector
+/// [`pixels`] bounds.
+fn command_tag(json: &str) -> Result<String, serde_json::Error> {
+    struct Tag;
+
+    impl<'de> Visitor<'de> for Tag {
+        type Value = String;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+            formatter.write_str("a command object with a type field")
         }
-        Command::PaintStroke {
-            tool: StrokeTool::Brush,
-            ..
-        } => &["type", "id", "tool", "color", "size", "opacity", "points"],
-        Command::PaintStroke {
-            tool: StrokeTool::Eraser,
-            ..
-        } => &["type", "id", "tool", "size", "opacity", "points"],
-        Command::SelectRectangle { .. } => &["type", "x", "y", "width", "height", "mode"],
-        Command::SelectPolygon { .. } => &["type", "points", "mode"],
-        Command::SelectAll | Command::Deselect | Command::InvertSelection => &["type"],
-        Command::Undo | Command::Redo => &["type"],
-    };
-    if fields.len() != allowed.len() || allowed.iter().any(|key| !fields.contains_key(*key)) {
-        return Err(EngineError::InvalidCommand(
-            "command json has unknown or missing fields".to_string(),
-        ));
+
+        fn visit_map<A>(self, mut map: A) -> Result<String, A::Error>
+        where
+            A: MapAccess<'de>,
+        {
+            // The map must be consumed in full: serde_json's `deserialize_map`
+            // checks the object is closed once the visitor returns, so leaving
+            // fields unread would read as a trailing comma.
+            let mut tag = None;
+            while let Some(key) = map.next_key::<String>()? {
+                if key == "type" {
+                    tag = Some(map.next_value()?);
+                } else {
+                    map.next_value::<de::IgnoredAny>()?;
+                }
+            }
+            tag.ok_or_else(|| de::Error::missing_field("type"))
+        }
     }
+
+    serde_json::Deserializer::from_str(json).deserialize_map(Tag)
+}
+
+/// Every [`Command`] variant's `type` value, in declaration order.
+///
+/// Keep in sync with the enum's `rename_all = "snake_case"` names.
+const COMMAND_TAGS: &[&str] = &[
+    "resize",
+    "rotate",
+    "gaussian_blur",
+    "add_layer",
+    "delete_layer",
+    "duplicate_layer",
+    "rename_layer",
+    "move_layer",
+    "set_layer_visibility",
+    "set_layer_opacity",
+    "insert_raster_layer",
+    "paint_stroke",
+    "select_rectangle",
+    "select_polygon",
+    "select_all",
+    "deselect",
+    "invert_selection",
+    "undo",
+    "redo",
+];
+
+/// Parses the fields of the variant whose `type` tag is `tag`.
+fn build_command(tag: &str, json: &str) -> Result<Command, EngineError> {
+    match tag {
+        "resize" => Ok(parse_variant::<wire::Resize>(json)?.into()),
+        "rotate" => Ok(parse_variant::<wire::Rotate>(json)?.into()),
+        "gaussian_blur" => Ok(parse_variant::<wire::GaussianBlur>(json)?.into()),
+        "delete_layer" => Ok(parse_variant::<wire::DeleteLayer>(json)?.into()),
+        "duplicate_layer" => Ok(parse_variant::<wire::DuplicateLayer>(json)?.into()),
+        "rename_layer" => Ok(parse_variant::<wire::RenameLayer>(json)?.into()),
+        "move_layer" => Ok(parse_variant::<wire::MoveLayer>(json)?.into()),
+        "set_layer_visibility" => Ok(parse_variant::<wire::SetLayerVisibility>(json)?.into()),
+        "set_layer_opacity" => Ok(parse_variant::<wire::SetLayerOpacity>(json)?.into()),
+        "insert_raster_layer" => Ok(parse_variant::<wire::InsertRasterLayer>(json)?.into()),
+        "paint_stroke" => parse_variant::<wire::PaintStroke>(json)?.try_into(),
+        "select_rectangle" => Ok(parse_variant::<wire::SelectRectangle>(json)?.into()),
+        "select_polygon" => Ok(parse_variant::<wire::SelectPolygon>(json)?.into()),
+        "add_layer" => unit_command(json, Command::AddLayer),
+        "select_all" => unit_command(json, Command::SelectAll),
+        "deselect" => unit_command(json, Command::Deselect),
+        "invert_selection" => unit_command(json, Command::InvertSelection),
+        "undo" => unit_command(json, Command::Undo),
+        "redo" => unit_command(json, Command::Redo),
+        other => Err(EngineError::InvalidCommand(unknown_variant(other))),
+    }
+}
+
+/// Parses one variant's wire shape.
+fn parse_variant<T>(json: &str) -> Result<T, EngineError>
+where
+    T: de::DeserializeOwned,
+{
+    serde_json::from_str::<T>(json).map_err(invalid_command)
+}
+
+/// Parses a unit variant, whose wire shape accepts only the `type` field.
+fn unit_command(json: &str, command: Command) -> Result<Command, EngineError> {
+    parse_variant::<wire::Unit>(json)?;
     Ok(command)
 }
 
@@ -242,23 +305,433 @@ fn invalid_command(error: serde_json::Error) -> EngineError {
     EngineError::InvalidCommand(error.to_string())
 }
 
-fn default_layer_opacity() -> f32 {
-    1.0
+/// The message serde's internally tagged enum gives for an unknown `type`.
+fn unknown_variant(tag: &str) -> String {
+    let expected = COMMAND_TAGS
+        .iter()
+        .map(|tag| format!("`{tag}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("unknown variant `{tag}`, expected one of {expected}")
+}
+
+/// Reads pixel tuples while bounding the count at [`MAX_PIXELS`], the raster
+/// limit the core enforces when a document accepts the raster. The bound
+/// keeps an oversized payload from allocating a vector larger than any
+/// document could store.
+mod pixels {
+    use lascaux_core::MAX_PIXELS;
+    use serde::Deserializer;
+    use serde::de::{SeqAccess, Visitor};
+    use std::fmt;
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<[u8; 4]>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct Bounded;
+
+        impl<'de> Visitor<'de> for Bounded {
+            type Value = Vec<[u8; 4]>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("an array of [r, g, b, a] tuples")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                // 64_000_000 fits every `usize` this crate builds for.
+                let limit = MAX_PIXELS as usize;
+                let capacity = seq.size_hint().unwrap_or(0).min(limit);
+                let mut pixels = Vec::with_capacity(capacity);
+                while let Some(pixel) = seq.next_element()? {
+                    if pixels.len() == limit {
+                        return Err(<A::Error as serde::de::Error>::custom(format!(
+                            "pixels exceed the maximum of {MAX_PIXELS}"
+                        )));
+                    }
+                    pixels.push(pixel);
+                }
+                Ok(pixels)
+            }
+        }
+
+        deserializer.deserialize_seq(Bounded)
+    }
+}
+
+/// Reads the `color` field of a stroke, keeping `null` distinct from absent.
+///
+/// The color rule depends on `tool`, which serde attributes cannot express,
+/// so the check stays explicit in the stroke's conversion: a brush requires
+/// `color`, and the eraser does not accept it.
+mod paint_stroke {
+    use serde::de::value::SeqAccessDeserializer;
+    use serde::de::{self, SeqAccess, Visitor};
+    use serde::{Deserialize, Deserializer};
+    use std::fmt;
+
+    /// The `color` field of a stroke, keeping `null` distinct from absent.
+    #[derive(Default)]
+    pub enum Color {
+        /// The field was not present.
+        #[default]
+        Absent,
+        /// The field was `null`.
+        Null,
+        /// The field was an `[r, g, b]` array.
+        Value([u8; 3]),
+    }
+
+    /// Reads the `color` field. Serde only calls this when the field is
+    /// present, so [`Color::Absent`] comes from the field's default.
+    pub fn deserialize_color<'de, D>(deserializer: D) -> Result<Color, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(ColorVisitor)
+    }
+
+    struct ColorVisitor;
+
+    impl<'de> Visitor<'de> for ColorVisitor {
+        type Value = Color;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+            formatter.write_str("an [r, g, b] color or null")
+        }
+
+        fn visit_seq<A>(self, seq: A) -> Result<Color, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            let color = <[u8; 3]>::deserialize(SeqAccessDeserializer::new(seq))?;
+            Ok(Color::Value(color))
+        }
+
+        fn visit_unit<E>(self) -> Result<Color, E>
+        where
+            E: de::Error,
+        {
+            Ok(Color::Null)
+        }
+    }
 }
 
 fn layer_opacity_is_opaque(opacity: &f32) -> bool {
     *opacity == 1.0
 }
 
-/// `opacity` may be omitted. Every other field is required, and unknown fields fail.
-fn insert_raster_fields_ok(fields: &serde_json::Map<String, serde_json::Value>) -> bool {
-    const REQUIRED: &[&str] = &[
-        "type", "above", "x", "y", "width", "height", "pixels", "name",
-    ];
-    REQUIRED.iter().all(|key| fields.contains_key(*key))
-        && fields
-            .keys()
-            .all(|key| REQUIRED.contains(&key.as_str()) || key == "opacity")
+/// Wire shapes for [`Command`]'s variants.
+///
+/// Each shape mirrors one variant's fields, and `type` is captured as
+/// [`IgnoredAny`] so `deny_unknown_fields` stays strict about the rest.
+/// Parsing a variant into its shape streams the fields straight from the
+/// input: the internally tagged enum would instead buffer the whole object,
+/// including a raster's pixels, before any field deserializer ran.
+mod wire {
+    use super::{
+        Command, EngineError, LayerId, SelectionMode, StrokeTool, layer_id, paint_stroke, pixels,
+        stroke_tool,
+    };
+    use serde::Deserialize;
+    use serde::de::IgnoredAny;
+
+    fn default_layer_opacity() -> f32 {
+        1.0
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Resize {
+        #[serde(rename = "type")]
+        _type: IgnoredAny,
+        width: u32,
+        height: u32,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Rotate {
+        #[serde(rename = "type")]
+        _type: IgnoredAny,
+        degrees: f32,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct GaussianBlur {
+        #[serde(rename = "type")]
+        _type: IgnoredAny,
+        radius: f32,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct DeleteLayer {
+        #[serde(rename = "type")]
+        _type: IgnoredAny,
+        #[serde(with = "layer_id")]
+        id: LayerId,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct DuplicateLayer {
+        #[serde(rename = "type")]
+        _type: IgnoredAny,
+        #[serde(with = "layer_id")]
+        id: LayerId,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct RenameLayer {
+        #[serde(rename = "type")]
+        _type: IgnoredAny,
+        #[serde(with = "layer_id")]
+        id: LayerId,
+        name: String,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct MoveLayer {
+        #[serde(rename = "type")]
+        _type: IgnoredAny,
+        #[serde(with = "layer_id")]
+        id: LayerId,
+        index: u32,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct SetLayerVisibility {
+        #[serde(rename = "type")]
+        _type: IgnoredAny,
+        #[serde(with = "layer_id")]
+        id: LayerId,
+        visible: bool,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct SetLayerOpacity {
+        #[serde(rename = "type")]
+        _type: IgnoredAny,
+        #[serde(with = "layer_id")]
+        id: LayerId,
+        opacity: f32,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct InsertRasterLayer {
+        #[serde(rename = "type")]
+        _type: IgnoredAny,
+        #[serde(with = "layer_id")]
+        above: LayerId,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        #[serde(deserialize_with = "pixels::deserialize")]
+        pixels: Vec<[u8; 4]>,
+        name: String,
+        #[serde(default = "default_layer_opacity")]
+        opacity: f32,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct PaintStroke {
+        #[serde(rename = "type")]
+        _type: IgnoredAny,
+        #[serde(with = "layer_id")]
+        id: LayerId,
+        #[serde(with = "stroke_tool")]
+        tool: StrokeTool,
+        #[serde(default, deserialize_with = "paint_stroke::deserialize_color")]
+        color: paint_stroke::Color,
+        size: f32,
+        opacity: f32,
+        points: Vec<[f32; 2]>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct SelectRectangle {
+        #[serde(rename = "type")]
+        _type: IgnoredAny,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        mode: SelectionMode,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct SelectPolygon {
+        #[serde(rename = "type")]
+        _type: IgnoredAny,
+        points: Vec<[f32; 2]>,
+        mode: SelectionMode,
+    }
+
+    /// A unit variant: only `type` is valid, so any other field is unknown.
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Unit {
+        #[serde(rename = "type")]
+        _type: IgnoredAny,
+    }
+
+    impl From<Resize> for Command {
+        fn from(wire: Resize) -> Command {
+            Command::Resize {
+                width: wire.width,
+                height: wire.height,
+            }
+        }
+    }
+
+    impl From<Rotate> for Command {
+        fn from(wire: Rotate) -> Command {
+            Command::Rotate {
+                degrees: wire.degrees,
+            }
+        }
+    }
+
+    impl From<GaussianBlur> for Command {
+        fn from(wire: GaussianBlur) -> Command {
+            Command::GaussianBlur {
+                radius: wire.radius,
+            }
+        }
+    }
+
+    impl From<DeleteLayer> for Command {
+        fn from(wire: DeleteLayer) -> Command {
+            Command::DeleteLayer { id: wire.id }
+        }
+    }
+
+    impl From<DuplicateLayer> for Command {
+        fn from(wire: DuplicateLayer) -> Command {
+            Command::DuplicateLayer { id: wire.id }
+        }
+    }
+
+    impl From<RenameLayer> for Command {
+        fn from(wire: RenameLayer) -> Command {
+            Command::RenameLayer {
+                id: wire.id,
+                name: wire.name,
+            }
+        }
+    }
+
+    impl From<MoveLayer> for Command {
+        fn from(wire: MoveLayer) -> Command {
+            Command::MoveLayer {
+                id: wire.id,
+                index: wire.index,
+            }
+        }
+    }
+
+    impl From<SetLayerVisibility> for Command {
+        fn from(wire: SetLayerVisibility) -> Command {
+            Command::SetLayerVisibility {
+                id: wire.id,
+                visible: wire.visible,
+            }
+        }
+    }
+
+    impl From<SetLayerOpacity> for Command {
+        fn from(wire: SetLayerOpacity) -> Command {
+            Command::SetLayerOpacity {
+                id: wire.id,
+                opacity: wire.opacity,
+            }
+        }
+    }
+
+    impl From<InsertRasterLayer> for Command {
+        fn from(wire: InsertRasterLayer) -> Command {
+            Command::InsertRasterLayer {
+                above: wire.above,
+                x: wire.x,
+                y: wire.y,
+                width: wire.width,
+                height: wire.height,
+                pixels: wire.pixels,
+                name: wire.name,
+                opacity: wire.opacity,
+            }
+        }
+    }
+
+    impl From<SelectRectangle> for Command {
+        fn from(wire: SelectRectangle) -> Command {
+            Command::SelectRectangle {
+                x: wire.x,
+                y: wire.y,
+                width: wire.width,
+                height: wire.height,
+                mode: wire.mode,
+            }
+        }
+    }
+
+    impl From<SelectPolygon> for Command {
+        fn from(wire: SelectPolygon) -> Command {
+            Command::SelectPolygon {
+                points: wire.points,
+                mode: wire.mode,
+            }
+        }
+    }
+
+    /// Applies the stroke's color rule: a brush requires `color`, and the
+    /// eraser does not accept it, including an explicit `null`.
+    impl TryFrom<PaintStroke> for Command {
+        type Error = EngineError;
+
+        fn try_from(wire: PaintStroke) -> Result<Command, EngineError> {
+            let color = match wire.tool {
+                StrokeTool::Brush => match wire.color {
+                    paint_stroke::Color::Value(color) => Some(color),
+                    _ => {
+                        return Err(EngineError::InvalidCommand(
+                            "a brush stroke requires color".to_string(),
+                        ));
+                    }
+                },
+                StrokeTool::Eraser => {
+                    if !matches!(wire.color, paint_stroke::Color::Absent) {
+                        return Err(EngineError::InvalidCommand(
+                            "an eraser stroke does not accept color".to_string(),
+                        ));
+                    }
+                    None
+                }
+            };
+            Ok(Command::PaintStroke {
+                id: wire.id,
+                tool: wire.tool,
+                color,
+                size: wire.size,
+                opacity: wire.opacity,
+                points: wire.points,
+            })
+        }
+    }
 }
 
 /// One revision of a session's document.

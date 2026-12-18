@@ -5,7 +5,11 @@ use std::sync::Arc;
 
 use thiserror::Error;
 
-const MAX_PIXELS: u64 = 64_000_000;
+/// The largest pixel count a document, raster, or PNG canvas may hold.
+///
+/// Exceeding it returns [`DocumentError::TooManyPixels`] or
+/// [`crate::PngError::TooManyPixels`].
+pub const MAX_PIXELS: u64 = 64_000_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum DocumentError {

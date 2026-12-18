@@ -13,7 +13,8 @@ path = "src/main.rs"
 lascaux-engine = { path = "../../crates/lascaux-engine" }
 lascaux-generate = { path = "../../crates/lascaux-generate" }
 clap = { version = "4", features = ["derive"] }
-serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
 thiserror = "2"
 
 [dev-dependencies]
