@@ -1,7 +1,9 @@
+use std::time::Instant;
+
 use lascaux_engine::{
-    Command, DEFAULT_HISTORY_BUDGET, Document, DocumentError, EngineError, LayerId, PaintError,
-    Revision, Rgba, Selection, SelectionError, SelectionMode, Session, Stroke, StrokeTool,
-    command_from_json, paint_stroke, png_bytes,
+    Command, DEFAULT_HISTORY_BUDGET, Document, DocumentError, EngineError, LayerId, MAX_PIXELS,
+    PaintError, Revision, Rgba, Selection, SelectionError, SelectionMode, Session, Stroke,
+    StrokeTool, command_from_json, paint_stroke, png_bytes,
 };
 
 fn rgba(r: u8, g: u8, b: u8, a: u8) -> Rgba {
@@ -506,6 +508,171 @@ fn command_from_json_rejects_unknown_fields_and_types() {
             "{json}"
         );
     }
+}
+
+#[test]
+fn command_from_json_rejects_missing_and_duplicate_fields() {
+    let missing = [
+        r#"{"type":"resize","width":1}"#,
+        r#"{"type":"rename_layer","id":4}"#,
+        r#"{"type":"insert_raster_layer","above":0,"x":0,"y":0,"width":1,"height":1,"name":"Dot"}"#,
+        r#"{"type":"paint_stroke","id":1,"tool":"eraser","size":1,"opacity":1}"#,
+        r#"{"type":"select_polygon","mode":"replace"}"#,
+    ];
+    for json in missing {
+        let EngineError::InvalidCommand(message) = command_from_json(json).unwrap_err() else {
+            panic!("{json}");
+        };
+        assert!(message.contains("missing field"), "{json}: {message}");
+    }
+
+    let duplicates = [
+        r#"{"type":"resize","width":1,"width":2,"height":1}"#,
+        r#"{"type":"rename_layer","id":4,"id":5,"name":"Sky"}"#,
+        r#"{"type":"insert_raster_layer","above":0,"x":0,"y":0,"width":1,"height":1,"pixels":[[0,0,0,255]],"name":"Dot","opacity":0.5,"opacity":1}"#,
+    ];
+    for json in duplicates {
+        let EngineError::InvalidCommand(message) = command_from_json(json).unwrap_err() else {
+            panic!("{json}");
+        };
+        assert!(message.contains("duplicate field"), "{json}: {message}");
+    }
+}
+
+#[test]
+fn parameterless_undo_and_redo_parse_and_run() {
+    let undo = command_from_json(r#"{"type":"undo"}"#).unwrap();
+    let redo = command_from_json(r#"{"type":"redo"}"#).unwrap();
+    assert_eq!(undo, Command::Undo);
+    assert_eq!(redo, Command::Redo);
+
+    let mut session = Session::new(document_with(&[&[rgba(1, 2, 3, 255)]]));
+    session
+        .execute(command_from_json(r#"{"type":"add_layer"}"#).unwrap())
+        .unwrap();
+    assert_eq!(session.document().layer_ids().count(), 2);
+
+    session.execute(undo).unwrap();
+    assert_eq!(session.document().layer_ids().count(), 1);
+    session.execute(redo).unwrap();
+    assert_eq!(session.document().layer_ids().count(), 2);
+
+    for json in [
+        r#"{"type":"undo","steps":1}"#,
+        r#"{"type":"redo","steps":1}"#,
+        r#"{"type":"add_layer","name":"x"}"#,
+        r#"{"type":"deselect","reason":"none"}"#,
+    ] {
+        assert!(
+            matches!(command_from_json(json), Err(EngineError::InvalidCommand(_))),
+            "{json}"
+        );
+    }
+}
+
+#[test]
+fn insert_raster_pixels_parse_directly_into_tuples() {
+    let size = 256u32;
+    let mut session = Session::new(Document::new(size, size).unwrap());
+    let bottom = only_id(session.document());
+    let json = raster_layer_json(size, bottom.raw());
+    let command = command_from_json(&json).unwrap();
+    let Command::InsertRasterLayer {
+        width,
+        height,
+        pixels,
+        ..
+    } = &command
+    else {
+        panic!("{command:?}");
+    };
+    assert_eq!((*width, *height), (size, size));
+    assert_eq!(pixels.len(), (size * size) as usize);
+    assert_eq!(pixels[0], [9, 8, 7, 255]);
+
+    session.execute(command).unwrap();
+    let imported = other_id(session.document(), bottom);
+    assert_eq!(
+        session.document().pixel(imported, 0, 0).unwrap(),
+        Some(rgba(9, 8, 7, 255))
+    );
+    assert_eq!(
+        session
+            .document()
+            .pixel(imported, size - 1, size - 1)
+            .unwrap(),
+        Some(rgba(9, 8, 7, 255))
+    );
+}
+
+#[test]
+#[ignore]
+fn insert_raster_json_peak_memory() {
+    // Prints one line per size so peak memory can be compared across runs:
+    //   cargo test -p lascaux-engine -- --ignored insert_raster_json_peak_memory --nocapture
+    // VmHWM is the process high-water mark, so run this test alone.
+    println!("size\tpixels\tjson_bytes\ttyped_bytes\tparse_ms\tpeak_rss_kb");
+    for size in [64u32, 512, 2048, 4096] {
+        let json = raster_layer_json(size, 1);
+        let start = Instant::now();
+        let command = command_from_json(&json).unwrap();
+        let parse_ms = start.elapsed().as_secs_f64() * 1_000.0;
+        let pixels = match &command {
+            Command::InsertRasterLayer { pixels, .. } => pixels.len(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(pixels, (size * size) as usize);
+        println!(
+            "{size}\t{pixels}\t{}\t{}\t{parse_ms:.1}\t{}",
+            json.len(),
+            pixels * std::mem::size_of::<[u8; 4]>(),
+            peak_rss_kb()
+                .map(|kb| kb.to_string())
+                .unwrap_or_else(|| "n/a".to_string()),
+        );
+    }
+
+    // A payload past the core's raster limit fails during parsing, before the
+    // typed vector can grow past what any document could hold.
+    let mut json = String::with_capacity(((MAX_PIXELS + 1) * 12) as usize + 128);
+    json.push_str(
+        r#"{"type":"insert_raster_layer","above":0,"x":0,"y":0,"width":1,"height":1,"pixels":["#,
+    );
+    json.push_str("[9,8,7,255]");
+    for _ in 1..=MAX_PIXELS {
+        json.push_str(",[9,8,7,255]");
+    }
+    json.push_str(r#"],"name":"TooBig"}"#);
+    let error = command_from_json(&json).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains(&format!("pixels exceed the maximum of {MAX_PIXELS}")),
+        "{error}"
+    );
+}
+
+fn raster_layer_json(size: u32, above: u64) -> String {
+    let tuples = (size * size) as usize;
+    let mut json = String::with_capacity(tuples * 12 + 128);
+    json.push_str(&format!(
+        r#"{{"type":"insert_raster_layer","above":{above},"x":0,"y":0,"width":{size},"height":{size},"pixels":["#
+    ));
+    json.push_str("[9,8,7,255]");
+    for _ in 1..tuples {
+        json.push_str(",[9,8,7,255]");
+    }
+    json.push_str(r#"],"name":"Raster"}"#);
+    json
+}
+
+fn peak_rss_kb() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    status.lines().find_map(|line| {
+        line.strip_prefix("VmHWM:")
+            .and_then(|value| value.trim().strip_suffix(" kB"))
+            .and_then(|value| value.parse().ok())
+    })
 }
 
 #[test]

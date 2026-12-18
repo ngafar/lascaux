@@ -205,6 +205,176 @@ fn workflow_rotate_and_blur_matches_session_png() {
 }
 
 #[test]
+fn execute_rejects_unknown_missing_and_duplicate_fields() {
+    let scratch = Scratch::new("strict-execute");
+    write_sample(scratch.path());
+    let cases = [
+        (
+            r#"{"type":"resize","width":1,"height":1,"mode":"nearest"}"#,
+            "unknown field `mode`",
+        ),
+        (r#"{"type":"resize","width":1}"#, "missing field `height`"),
+        (
+            r#"{"type":"resize","width":1,"width":2,"height":1}"#,
+            "duplicate field `width`",
+        ),
+        (r#"{"type":"undo","steps":1}"#, "unknown field `steps`"),
+        (
+            r#"{"type":"insert_raster_layer","above":0,"x":0,"y":0,"width":1,"height":1,"pixels":[[0,0,0,255]],"name":"Dot","extra":1}"#,
+            "unknown field `extra`",
+        ),
+    ];
+    for (json, reason) in cases {
+        let output = lascaux(
+            scratch.path(),
+            &["execute", "in.png", "--command", json, "-o", "out.png"],
+        );
+        assert!(!output.status.success(), "{json}");
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(reason), "{json}: {stderr}");
+        assert!(!scratch.path().join("out.png").exists());
+    }
+}
+
+#[test]
+fn workflow_rejects_unknown_missing_and_duplicate_fields() {
+    let scratch = Scratch::new("strict-workflow");
+    write_sample(scratch.path());
+    let cases = [
+        (
+            r#"{"input":"in.png","commands":[],"output":"out.png","extra":1}"#,
+            "unknown field `extra`",
+        ),
+        (
+            r#"{"input":"in.png","commands":[]}"#,
+            "missing field `output`",
+        ),
+        (
+            r#"{"input":"in.png","commands":[{"type":"resize","width":1,"width":2,"height":1}],"output":"out.png"}"#,
+            "duplicate field `width`",
+        ),
+        (
+            r#"{"input":"in.png","commands":[{"type":"undo","steps":1}],"output":"out.png"}"#,
+            "unknown field `steps`",
+        ),
+    ];
+    for (workflow, reason) in cases {
+        fs::write(scratch.path().join("workflow.json"), workflow).unwrap();
+        let output = lascaux(scratch.path(), &["run", "workflow.json"]);
+        assert!(!output.status.success(), "{workflow}");
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(reason), "{workflow}: {stderr}");
+        assert!(!scratch.path().join("out.png").exists());
+    }
+}
+
+#[test]
+fn execute_and_workflow_reject_the_same_bad_command() {
+    let scratch = Scratch::new("strict-parity");
+    write_sample(scratch.path());
+    let command = r#"{"type":"paint_stroke","id":1,"tool":"eraser","color":[0,0,0],"size":1,"opacity":1,"points":[[0.5,0.5]]}"#;
+    let execute = lascaux(
+        scratch.path(),
+        &["execute", "in.png", "--command", command, "-o", "out.png"],
+    );
+    fs::write(
+        scratch.path().join("workflow.json"),
+        format!(r#"{{"input":"in.png","commands":[{command}],"output":"out.png"}}"#),
+    )
+    .unwrap();
+    let workflow = lascaux(scratch.path(), &["run", "workflow.json"]);
+    assert!(!execute.status.success());
+    assert!(!workflow.status.success());
+    assert!(execute.stdout.is_empty());
+    assert!(workflow.stdout.is_empty());
+    assert!(!scratch.path().join("out.png").exists());
+    // Both paths report the same reason, minus the wrapper and the position,
+    // which differs because the command sits at another offset in a workflow.
+    let reason = |stderr: &[u8]| {
+        String::from_utf8_lossy(stderr)
+            .trim_end()
+            .trim_start_matches("invalid command json: ")
+            .trim_start_matches("invalid workflow json: ")
+            .split(" at line ")
+            .next()
+            .unwrap()
+            .to_string()
+    };
+    let expected = "an eraser stroke does not accept color";
+    assert_eq!(reason(&execute.stderr), expected);
+    assert_eq!(reason(&workflow.stderr), expected);
+}
+
+#[test]
+fn workflow_runs_parameterless_undo_and_redo() {
+    let scratch = Scratch::new("undo-redo-workflow");
+    let source = write_sample(scratch.path());
+    fs::write(
+        scratch.path().join("workflow.json"),
+        r#"{
+  "input": "in.png",
+  "commands": [
+    { "type": "add_layer" },
+    { "type": "undo" },
+    { "type": "redo" },
+    { "type": "undo" }
+  ],
+  "output": "out.png"
+}
+"#,
+    )
+    .unwrap();
+    assert_matches(scratch.path(), &source, &["run", "workflow.json"], &[]);
+}
+
+#[test]
+fn workflow_insert_raster_layer_accepts_opacity() {
+    let scratch = Scratch::new("workflow-raster-opacity");
+    let source = write_sample(scratch.path());
+    let opened = document_from_png(&source).unwrap();
+    let bottom = opened.layer_ids().next().unwrap();
+    let workflow = format!(
+        r#"{{
+  "input": "in.png",
+  "commands": [
+    {{
+      "type": "insert_raster_layer",
+      "above": {},
+      "x": 0,
+      "y": 0,
+      "width": 1,
+      "height": 1,
+      "pixels": [[200, 100, 50, 255]],
+      "name": "Dot",
+      "opacity": 0.5
+    }}
+  ],
+  "output": "out.png"
+}}
+"#,
+        bottom.raw(),
+    );
+    fs::write(scratch.path().join("workflow.json"), workflow).unwrap();
+    assert_matches(
+        scratch.path(),
+        &source,
+        &["run", "workflow.json"],
+        &[Edit::InsertRasterLayer {
+            above: bottom,
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+            pixels: vec![[200, 100, 50, 255]],
+            name: "Dot".into(),
+            opacity: 0.5,
+        }],
+    );
+}
+
+#[test]
 fn resize_zero_width_does_not_create_output() {
     let scratch = Scratch::new("zero-width");
     let source = write_sample(scratch.path());

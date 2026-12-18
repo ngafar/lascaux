@@ -13,7 +13,8 @@ use lascaux_generate::{
     GenerationRequest, ProviderError, ProviderRegistry, generate_with, layer_name_from_prompt,
     plan_raster,
 };
-use serde_json::{Map, Value, json};
+use serde::Deserialize;
+use serde_json::json;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -143,6 +144,12 @@ enum CliCommand {
     Providers,
 }
 
+/// One workflow file: an input, the commands to run in order, and an output.
+///
+/// Unknown fields fail, and every field is required. Each command parses
+/// with the same strict rules as `execute --command`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Workflow {
     input: PathBuf,
     commands: Vec<Command>,
@@ -383,40 +390,7 @@ fn run_workflow(path: &Path) -> Result<(), CliError> {
 }
 
 fn parse_workflow(text: &str) -> Result<Workflow, CliError> {
-    let value: Value =
-        serde_json::from_str(text).map_err(|error| CliError::Workflow(error.to_string()))?;
-    let Some(fields) = value.as_object() else {
-        return Err(CliError::Workflow(
-            "workflow json must be an object".to_string(),
-        ));
-    };
-    let allowed = ["input", "commands", "output"];
-    if fields.len() != allowed.len() || allowed.iter().any(|key| !fields.contains_key(*key)) {
-        return Err(CliError::Workflow(
-            "workflow json has unknown or missing fields".to_string(),
-        ));
-    }
-    let input = PathBuf::from(required_str(fields, "input")?);
-    let output = PathBuf::from(required_str(fields, "output")?);
-    let Some(listed) = fields.get("commands").and_then(Value::as_array) else {
-        return Err(CliError::Workflow("commands must be an array".to_string()));
-    };
-    let mut commands = Vec::with_capacity(listed.len());
-    for command in listed {
-        commands.push(command_from_json(&command.to_string())?);
-    }
-    Ok(Workflow {
-        input,
-        commands,
-        output,
-    })
-}
-
-fn required_str<'a>(fields: &'a Map<String, Value>, key: &str) -> Result<&'a str, CliError> {
-    fields
-        .get(key)
-        .and_then(Value::as_str)
-        .ok_or_else(|| CliError::Workflow(format!("{key} must be a string")))
+    serde_json::from_str(text).map_err(|error| CliError::Workflow(error.to_string()))
 }
 
 fn list_layers(input: &Path, commands: Vec<String>) -> Result<(), CliError> {

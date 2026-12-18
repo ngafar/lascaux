@@ -1,19 +1,21 @@
 //! Commands, sessions, and history.
 
+use std::fmt;
 use std::mem::replace;
 
 use lascaux_core::{
     combine, full as full_mask, gaussian_blur, invert, polygon, rectangle, resize,
     retained_mask_bytes, retained_pixel_bytes, rotate_clockwise,
 };
-use serde::{Deserialize, Serialize};
+use serde::de::{MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize, de};
 use thiserror::Error;
 
 pub use lascaux_core::{
-    CoverageMask, Document, DocumentError, LayerId, Opacity, PaintError, PngError, PreviewPatch,
-    ProjectError, Rgba, Selection, SelectionError, SelectionMode, SharedLayer, Stroke,
-    StrokePreview, StrokeStyle, StrokeTool, document_from_png, document_from_project, paint_stroke,
-    png_bytes, png_preserves_layers, project_bytes, raster_from_png,
+    CoverageMask, Document, DocumentError, LayerId, MAX_PIXELS, Opacity, PaintError, PngError,
+    PreviewPatch, ProjectError, Rgba, Selection, SelectionError, SelectionMode, SharedLayer,
+    Stroke, StrokePreview, StrokeStyle, StrokeTool, document_from_png, document_from_project,
+    paint_stroke, png_bytes, png_preserves_layers, project_bytes, raster_from_png,
 };
 
 /// Failure from running or parsing a command.
@@ -42,7 +44,7 @@ pub enum EngineError {
 /// `select_rectangle`, `select_polygon`, `select_all`, `deselect`, `invert_selection`,
 /// `undo`, or `redo`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
     Resize {
         width: u32,
@@ -54,6 +56,7 @@ pub enum Command {
     GaussianBlur {
         radius: f32,
     },
+    #[serde(deserialize_with = "no_extra_fields")]
     AddLayer,
     DeleteLayer {
         #[serde(with = "layer_id")]
@@ -92,6 +95,7 @@ pub enum Command {
         y: i32,
         width: u32,
         height: u32,
+        #[serde(deserialize_with = "pixels::deserialize")]
         pixels: Vec<[u8; 4]>,
         name: String,
         /// Layer opacity from 0 through 1. Omitted JSON means fully opaque.
@@ -103,6 +107,7 @@ pub enum Command {
     },
     /// One whole stroke. `tool` is `brush` or `eraser`. A brush requires `color`
     /// as `[r, g, b]`. `points` are `[x, y]` document coordinates.
+    #[serde(deserialize_with = "paint_stroke::deserialize")]
     PaintStroke {
         #[serde(with = "layer_id")]
         id: LayerId,
@@ -128,10 +133,15 @@ pub enum Command {
         points: Vec<[f32; 2]>,
         mode: SelectionMode,
     },
+    #[serde(deserialize_with = "no_extra_fields")]
     SelectAll,
+    #[serde(deserialize_with = "no_extra_fields")]
     Deselect,
+    #[serde(deserialize_with = "no_extra_fields")]
     InvertSelection,
+    #[serde(deserialize_with = "no_extra_fields")]
     Undo,
+    #[serde(deserialize_with = "no_extra_fields")]
     Redo,
 }
 
@@ -189,57 +199,152 @@ mod stroke_tool {
 
 /// Parses one command object.
 ///
-/// Unknown fields and an unknown `type` return [`EngineError::InvalidCommand`].
+/// Unknown, missing, and duplicate fields, an unknown `type`, and a
+/// non-object all return [`EngineError::InvalidCommand`]. The pixels of an
+/// `insert_raster_layer` are read while bounded by [`MAX_PIXELS`], so an
+/// oversized payload fails here instead of materializing a vector no
+/// document could hold.
 pub fn command_from_json(json: &str) -> Result<Command, EngineError> {
-    let value: serde_json::Value = serde_json::from_str(json).map_err(invalid_command)?;
-    let command = Command::deserialize(&value).map_err(invalid_command)?;
-    let Some(fields) = value.as_object() else {
-        return Err(EngineError::InvalidCommand(
-            "command json must be an object".to_string(),
-        ));
-    };
-    let allowed: &[&str] = match &command {
-        Command::Resize { .. } => &["type", "width", "height"],
-        Command::Rotate { .. } => &["type", "degrees"],
-        Command::GaussianBlur { .. } => &["type", "radius"],
-        Command::AddLayer => &["type"],
-        Command::DeleteLayer { .. } | Command::DuplicateLayer { .. } => &["type", "id"],
-        Command::RenameLayer { .. } => &["type", "id", "name"],
-        Command::MoveLayer { .. } => &["type", "id", "index"],
-        Command::SetLayerVisibility { .. } => &["type", "id", "visible"],
-        Command::SetLayerOpacity { .. } => &["type", "id", "opacity"],
-        Command::InsertRasterLayer { .. } => {
-            return if insert_raster_fields_ok(fields) {
-                Ok(command)
-            } else {
-                Err(EngineError::InvalidCommand(
-                    "command json has unknown or missing fields".to_string(),
-                ))
-            };
-        }
-        Command::PaintStroke {
-            tool: StrokeTool::Brush,
-            ..
-        } => &["type", "id", "tool", "color", "size", "opacity", "points"],
-        Command::PaintStroke {
-            tool: StrokeTool::Eraser,
-            ..
-        } => &["type", "id", "tool", "size", "opacity", "points"],
-        Command::SelectRectangle { .. } => &["type", "x", "y", "width", "height", "mode"],
-        Command::SelectPolygon { .. } => &["type", "points", "mode"],
-        Command::SelectAll | Command::Deselect | Command::InvertSelection => &["type"],
-        Command::Undo | Command::Redo => &["type"],
-    };
-    if fields.len() != allowed.len() || allowed.iter().any(|key| !fields.contains_key(*key)) {
-        return Err(EngineError::InvalidCommand(
-            "command json has unknown or missing fields".to_string(),
-        ));
-    }
-    Ok(command)
+    serde_json::from_str(json).map_err(invalid_command)
 }
 
 fn invalid_command(error: serde_json::Error) -> EngineError {
     EngineError::InvalidCommand(error.to_string())
+}
+
+/// Accepts a unit variant only when `type` was the sole field.
+///
+/// `deny_unknown_fields` does not reach the unit variants of an internally
+/// tagged enum, so this check keeps `{"type":"undo","steps":1}` invalid.
+fn no_extra_fields<'de, D>(deserializer: D) -> Result<(), D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct TagOnly;
+
+    impl<'de> Visitor<'de> for TagOnly {
+        type Value = ();
+
+        fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+            formatter.write_str("an object with only a type field")
+        }
+
+        fn visit_map<A>(self, mut map: A) -> Result<(), A::Error>
+        where
+            A: MapAccess<'de>,
+        {
+            match map.next_entry::<String, de::IgnoredAny>()? {
+                Some((key, _)) => Err(de::Error::custom(format!("unknown field `{key}`"))),
+                None => Ok(()),
+            }
+        }
+    }
+
+    deserializer.deserialize_map(TagOnly)
+}
+
+/// Reads pixel tuples while bounding the count at [`MAX_PIXELS`], the raster
+/// limit the core enforces when a document accepts the raster. The bound
+/// keeps an oversized payload from allocating a vector larger than any
+/// document could store.
+mod pixels {
+    use lascaux_core::MAX_PIXELS;
+    use serde::Deserializer;
+    use serde::de::{SeqAccess, Visitor};
+    use std::fmt;
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<[u8; 4]>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct Bounded;
+
+        impl<'de> Visitor<'de> for Bounded {
+            type Value = Vec<[u8; 4]>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("an array of [r, g, b, a] tuples")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                // 64_000_000 fits every `usize` this crate builds for.
+                let limit = MAX_PIXELS as usize;
+                let capacity = seq.size_hint().unwrap_or(0).min(limit);
+                let mut pixels = Vec::with_capacity(capacity);
+                while let Some(pixel) = seq.next_element()? {
+                    if pixels.len() == limit {
+                        return Err(<A::Error as serde::de::Error>::custom(format!(
+                            "pixels exceed the maximum of {MAX_PIXELS}"
+                        )));
+                    }
+                    pixels.push(pixel);
+                }
+                Ok(pixels)
+            }
+        }
+
+        deserializer.deserialize_seq(Bounded)
+    }
+}
+
+/// Reads one stroke. The color rule depends on `tool`, which serde
+/// attributes cannot express, so this check stays explicit: a brush
+/// requires `color`, and the eraser does not accept it.
+mod paint_stroke {
+    use serde::{Deserialize, Deserializer, de};
+
+    use super::{LayerId, StrokeTool, layer_id, stroke_tool};
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Fields {
+        #[serde(with = "layer_id")]
+        id: LayerId,
+        #[serde(with = "stroke_tool")]
+        tool: StrokeTool,
+        #[serde(default)]
+        color: Option<[u8; 3]>,
+        size: f32,
+        opacity: f32,
+        points: Vec<[f32; 2]>,
+    }
+
+    /// The tuple shape serde's variant-level `deserialize_with` expects:
+    /// one field per variant field, in declaration order.
+    type Wrapped = (
+        LayerId,
+        StrokeTool,
+        Option<[u8; 3]>,
+        f32,
+        f32,
+        Vec<[f32; 2]>,
+    );
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Wrapped, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let fields = Fields::deserialize(deserializer)?;
+        match fields.tool {
+            StrokeTool::Brush if fields.color.is_none() => {
+                Err(de::Error::custom("a brush stroke requires color"))
+            }
+            StrokeTool::Eraser if fields.color.is_some() => {
+                Err(de::Error::custom("an eraser stroke does not accept color"))
+            }
+            _ => Ok((
+                fields.id,
+                fields.tool,
+                fields.color,
+                fields.size,
+                fields.opacity,
+                fields.points,
+            )),
+        }
+    }
 }
 
 fn default_layer_opacity() -> f32 {
@@ -248,17 +353,6 @@ fn default_layer_opacity() -> f32 {
 
 fn layer_opacity_is_opaque(opacity: &f32) -> bool {
     *opacity == 1.0
-}
-
-/// `opacity` may be omitted. Every other field is required, and unknown fields fail.
-fn insert_raster_fields_ok(fields: &serde_json::Map<String, serde_json::Value>) -> bool {
-    const REQUIRED: &[&str] = &[
-        "type", "above", "x", "y", "width", "height", "pixels", "name",
-    ];
-    REQUIRED.iter().all(|key| fields.contains_key(*key))
-        && fields
-            .keys()
-            .all(|key| REQUIRED.contains(&key.as_str()) || key == "opacity")
 }
 
 /// One revision of a session's document.
