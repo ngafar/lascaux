@@ -1,6 +1,7 @@
 //! Document model, image operations, and PNG bytes.
 
 mod document;
+mod operations;
 mod paint;
 mod png;
 mod project;
@@ -10,9 +11,9 @@ mod selection;
 mod preview_bench;
 
 pub use document::{
-    Document, DocumentError, LayerId, MAX_PIXELS, Opacity, Rgba, SharedLayer, gaussian_blur,
-    resize, retained_pixel_bytes, rotate_clockwise,
+    Document, DocumentError, LayerId, MAX_PIXELS, Opacity, Rgba, SharedLayer, retained_pixel_bytes,
 };
+pub use operations::{gaussian_blur, resize, rotate_clockwise};
 pub use paint::{
     PaintError, PreviewPatch, Stroke, StrokePreview, StrokeStyle, StrokeTool, paint_stroke,
 };
