@@ -1,7 +1,7 @@
 use super::LascauxApp;
 use super::canvas::Tool;
 
-const BUTTON: f32 = 28.0;
+pub(crate) const BUTTON: f32 = 28.0;
 
 pub(crate) fn show(app: &mut LascauxApp, ui: &mut egui::Ui) {
     let tool = app.tool();

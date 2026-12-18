@@ -368,9 +368,13 @@ fn show_contents(
     if !clip.is_positive() {
         return;
     }
+    // The scope id is explicit so a widget keeps its id when this window is
+    // raised and drawn later in the frame. An id salt would mix in how many
+    // widgets the frame had already allocated, and egui would read the press
+    // as landing on a widget that no longer exists.
     ui.scope_builder(
         egui::UiBuilder::new()
-            .id_salt(("lascaux-panel", id.raw()))
+            .scope_id(egui::Id::unique(("lascaux-panel", id.raw())))
             .max_rect(body),
         |ui| {
             ui.shrink_clip_rect(clip);

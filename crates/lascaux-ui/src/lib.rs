@@ -6483,6 +6483,86 @@ mod tests {
         assert_eq!(app.document_id, Some(small));
     }
 
+    /// The center of one tool icon in the tools window, counted from the top.
+    fn tool_icon(app: &LascauxApp, row: usize) -> egui::Pos2 {
+        let toolbar = app
+            .world
+            .chrome(lascaux_studio::ObjectRole::Toolbar)
+            .expect("the tools window is open");
+        let frame = app
+            .world
+            .frame(toolbar)
+            .expect("the tools window has a frame");
+        let button = super::toolbar::BUTTON;
+        let pitch = button + app.ctx.global_style().spacing.item_spacing.y;
+        app.workspace_origin
+            + egui::vec2(
+                frame.x + 4.0 + button / 2.0,
+                frame.y + lascaux_studio::TITLE_BAR + row as f32 * pitch + button / 2.0,
+            )
+    }
+
+    /// A tool icon takes the press and the release in one click, even when the
+    /// click is what raises the tools window. Raising draws it later in the
+    /// frame, and a widget id that moved would drop the press.
+    #[test]
+    fn one_click_on_a_tool_icon_picks_the_tool() {
+        let icons = [
+            (0usize, Tool::Brush),
+            (1, Tool::Eraser),
+            (2, Tool::Marquee),
+            (3, Tool::Lasso),
+            (4, Tool::Hand),
+            (5, Tool::Zoom),
+        ];
+        for (row, tool) in icons {
+            let (mut app, _platform) = app();
+            app.install(
+                Document::new(300, 200).unwrap(),
+                "wide.png".to_string(),
+                false,
+            );
+            // The artwork is in front, so the click raises the tools window.
+            app.select_tool(match tool {
+                Tool::Brush => Tool::Zoom,
+                _ => Tool::Brush,
+            });
+            frame_uploads(&mut app);
+
+            let icon = tool_icon(&app, row);
+            click(&mut app, icon, egui::Modifiers::NONE);
+
+            let toolbar = app.world.chrome(lascaux_studio::ObjectRole::Toolbar);
+            assert_eq!(app.tool(), tool, "icon {row} did not pick {tool:?}");
+            assert_eq!(
+                app.world.focused(),
+                toolbar,
+                "icon {row} lost the tools window"
+            );
+        }
+    }
+
+    /// The same click that raises the artwork window also starts the stroke.
+    #[test]
+    fn one_stroke_paints_an_artwork_that_starts_behind() {
+        let (mut app, _platform) = placed_app();
+        press(&mut app, egui::Key::B, egui::Modifiers::NONE);
+        let layers = app
+            .world
+            .chrome(lascaux_studio::ObjectRole::Layers)
+            .expect("the layers window is open");
+        app.focus_object(layers);
+        frame_uploads(&mut app);
+
+        let (_, screen) = placement(&app);
+        let from = screen.rect.center();
+        let before = current(&app);
+
+        drag(&mut app, from, from + egui::vec2(48.0, -12.0), false);
+
+        assert_ne!(current(&app), before, "the first stroke was lost");
+    }
+
     #[test]
     fn the_default_layout_can_change_the_brush() {
         let (mut app, _platform) = app();
