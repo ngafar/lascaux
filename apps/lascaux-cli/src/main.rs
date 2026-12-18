@@ -1,3 +1,4 @@
+use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -13,8 +14,9 @@ use lascaux_generate::{
     GenerationRequest, ProviderError, ProviderRegistry, generate_with, layer_name_from_prompt,
     plan_raster,
 };
-use serde::Deserialize;
-use serde_json::json;
+use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
+use serde::{Deserialize, Deserializer};
+use serde_json::{json, value::RawValue};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -152,8 +154,30 @@ enum CliCommand {
 #[serde(deny_unknown_fields)]
 struct Workflow {
     input: PathBuf,
-    commands: Vec<Command>,
+    commands: Vec<Box<RawValue>>,
     output: PathBuf,
+}
+
+/// Reads a workflow only from a JSON object.
+///
+/// The derived `Workflow` deserializer would also accept a positional array
+/// such as `["in.png", [], "out.png"]`. This gate rejects that shape before
+/// any field is read, so the object-only wire format stays the only contract.
+struct WorkflowObject;
+
+impl<'de> Visitor<'de> for WorkflowObject {
+    type Value = Workflow;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("a workflow object")
+    }
+
+    fn visit_map<A>(self, map: A) -> Result<Workflow, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        Workflow::deserialize(MapAccessDeserializer::new(map))
+    }
 }
 
 fn main() -> ExitCode {
@@ -386,11 +410,18 @@ fn run_workflow(path: &Path) -> Result<(), CliError> {
         source,
     })?;
     let workflow = parse_workflow(&text)?;
-    edit(&workflow.input, workflow.commands, &workflow.output, None)
+    let commands = workflow
+        .commands
+        .into_iter()
+        .map(|raw| command_from_json(raw.get()))
+        .collect::<Result<Vec<Command>, EngineError>>()?;
+    edit(&workflow.input, commands, &workflow.output, None)
 }
 
 fn parse_workflow(text: &str) -> Result<Workflow, CliError> {
-    serde_json::from_str(text).map_err(|error| CliError::Workflow(error.to_string()))
+    serde_json::Deserializer::from_str(text)
+        .deserialize_map(WorkflowObject)
+        .map_err(|error| CliError::Workflow(error.to_string()))
 }
 
 fn list_layers(input: &Path, commands: Vec<String>) -> Result<(), CliError> {

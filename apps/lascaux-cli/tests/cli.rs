@@ -271,6 +271,28 @@ fn workflow_rejects_unknown_missing_and_duplicate_fields() {
 }
 
 #[test]
+fn workflow_rejects_a_positional_array() {
+    let scratch = Scratch::new("workflow-positional-array");
+    write_sample(scratch.path());
+    // A workflow must be a JSON object. The positional array form is not part
+    // of the wire contract, so it is rejected before any field is read.
+    fs::write(
+        scratch.path().join("workflow.json"),
+        r#"["in.png", [{"type":"undo"}], "out.png"]"#,
+    )
+    .unwrap();
+    let output = lascaux(scratch.path(), &["run", "workflow.json"]);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("invalid type: sequence, expected a workflow object"),
+        "{stderr}"
+    );
+    assert!(!scratch.path().join("out.png").exists());
+}
+
+#[test]
 fn execute_and_workflow_reject_the_same_bad_command() {
     let scratch = Scratch::new("strict-parity");
     write_sample(scratch.path());

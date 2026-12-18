@@ -1466,6 +1466,25 @@ fn paint_stroke_json_round_trips_and_rejects_a_brush_without_color() {
 }
 
 #[test]
+fn paint_stroke_rejects_an_explicit_null_color() {
+    // `color: null` is distinct from an absent `color`. A brush requires an
+    // `[r, g, b]` array, and the eraser does not accept `color` at all, so an
+    // explicit `null` is invalid for both tools.
+    for tool in ["brush", "eraser"] {
+        let json = format!(
+            r#"{{"type":"paint_stroke","id":3,"tool":"{tool}","color":null,"size":1,"opacity":1,"points":[[0.5,0.5]]}}"#
+        );
+        assert!(
+            matches!(
+                command_from_json(&json),
+                Err(EngineError::InvalidCommand(_))
+            ),
+            "{json}"
+        );
+    }
+}
+
+#[test]
 fn an_excessive_stroke_does_not_change_history() {
     let mut session = Session::new(Document::new(4, 1).unwrap());
     let id = only_id(session.document());
